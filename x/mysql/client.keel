@@ -8,12 +8,28 @@ import auth
 import stmt
 
 import std.bytes.{ByteBuffer}
+import std.fmt.{fmt_i64}
 import std.mem.{ArenaMgr, ArenaRef, UnsafeCell}
 import std.net.{TcpStream}
 import std.tls.{TlsClientConfig, TlsStream, TlsErr}
 
 const MYSQL_IN_TRANS: u16 = 0x0001
 const MYSQL_MORE_RESULTS: u16 = 0x0008
+
+fn mysql_valid_time_zone(offset_seconds: i32) -> bool {
+    return offset_seconds >= -(13 * 3600 + 59 * 60) && offset_seconds <= 14 * 3600 &&
+        offset_seconds % 60 == 0
+}
+
+fn mysql_time_zone_sql(offset_seconds: i32) -> String {
+    let sign = if offset_seconds < 0 { "-" } else { "+" }
+    let absolute = if offset_seconds < 0 { -offset_seconds } else { offset_seconds }
+    let hours = absolute / 3600
+    let minutes = absolute / 60 % 60
+    let hour_text = if hours < 10 { "0" ++ fmt_i64(hours as i64) } else { fmt_i64(hours as i64) }
+    let minute_text = if minutes < 10 { "0" ++ fmt_i64(minutes as i64) } else { fmt_i64(minutes as i64) }
+    return "SET time_zone = '" ++ sign ++ hour_text ++ ":" ++ minute_text ++ "'"
+}
 
 struct MysqlSession {
     wire: Option[MysqlWire],
@@ -22,6 +38,7 @@ struct MysqlSession {
     stmt_clock: u64,
     stream: Option[MysqlStreamState],
     stream_generation: u64,
+    time_zone_offset: i32,
 }
 
 struct MysqlConn {
@@ -73,7 +90,10 @@ fn mysql_connection(tcp: TcpStream, limit: i64) -> Result[MysqlSessionSlot, Mysq
     }
     let address = reference.address() as i64
     with (mem: arena) {
-        let session = MysqlSession { wire: Some(MysqlWire.Tcp(tcp)), status: 0, statements: None, stmt_clock: 0, stream: None, stream_generation: 0 }
+        let session = MysqlSession {
+            wire: Some(MysqlWire.Tcp(tcp)), status: 0, statements: None, stmt_clock: 0, stream: None,
+            stream_generation: 0, time_zone_offset: 0,
+        }
         let conn = MysqlConn {
             reader: MysqlReader.create(limit),
             session: UnsafeCell[MysqlSession].create(session),
@@ -150,6 +170,35 @@ impl MysqlClient {
         return Ok(rows)
     }
 
+    // TIMESTAMP text follows the MySQL session time zone. This helper sets
+    // both sides and keeps UTC as the default assumption for existing sessions.
+    pub fn set_time_zone_offset(self, offset_seconds: i32) -> Result[void, MysqlError] {
+        if !mysql_valid_time_zone(offset_seconds) {
+            return Err(mysql_protocol("MySQL time zone must be a whole-minute offset from -13:59 to +14:00"))
+        }
+        let slot = self.slot orelse { return Err(mysql_closed()) }
+        let conn = try slot.acquire()
+        defer slot.release()
+        let wire = try conn.wire()
+        conn.set_time_zone(wire, offset_seconds) catch |error| {
+            conn.on_error(error.kind)
+            return Err(error)
+        }
+        return Ok(void)
+    }
+
+    pub fn with_time_zone_offset(self, offset_seconds: i32) -> Result[MysqlClient, MysqlError] {
+        try self.set_time_zone_offset(offset_seconds)
+        return Ok(self)
+    }
+
+    pub fn time_zone_offset(self) -> Result[i32, MysqlError] {
+        let slot = self.slot orelse { return Err(mysql_closed()) }
+        let conn = try slot.acquire()
+        defer slot.release()
+        return Ok(conn.session.get().time_zone_offset)
+    }
+
     pub fn exec(self, sql: String) -> Result[MysqlExecResult, MysqlError] {
         let rows = try self.query(sql)
         defer rows.destroy()
@@ -209,7 +258,10 @@ impl MysqlConn {
         let arena = self.arena
         self.discard_stream()
         self.discard_statements()
-        self.session.set(MysqlSession { wire: None, status: 0, statements: None, stmt_clock: 0, stream: None, stream_generation: 0 })
+        self.session.set(MysqlSession {
+            wire: None, status: 0, statements: None, stmt_clock: 0, stream: None, stream_generation: 0,
+            time_zone_offset: 0,
+        })
         arena.destroy()
         if let Some(stream) = wire { stream.close(graceful) }
     }
@@ -217,6 +269,21 @@ impl MysqlConn {
     fn status(self, status: u16) -> void {
         let mut state = self.session.get()
         state.status = status
+        self.session.set(state)
+    }
+
+    fn set_time_zone(self, wire: MysqlWire, offset_seconds: i32) -> Result[void, MysqlError] {
+        try self.sql(wire, 3, mysql_time_zone_sql(offset_seconds))
+        try self.expect_ok(wire)
+        let mut state = self.session.get()
+        state.time_zone_offset = offset_seconds
+        self.session.set(state)
+        return Ok(void)
+    }
+
+    fn reset_time_zone_offset(self) -> void {
+        let mut state = self.session.get()
+        state.time_zone_offset = 0
         self.session.set(state)
     }
 
@@ -356,12 +423,12 @@ impl MysqlConn {
         let header = try self.result_header(wire)
         match header {
             MysqlResultHeader.Done(result) => {
-                let mut rows = try MysqlRows.create(0)
+                let mut rows = try MysqlRows.create(0, self.session.get().time_zone_offset)
                 rows.result = result
                 return Ok(rows)
             },
             MysqlResultHeader.Columns(count) => {
-                let rows = try MysqlRows.create(count)
+                let rows = try MysqlRows.create(count, self.session.get().time_zone_offset)
                 let collected = self.read_rows(wire, rows, count, binary) catch |error| {
                     rows.destroy()
                     return Err(error)

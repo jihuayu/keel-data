@@ -50,6 +50,7 @@ impl MysqlClient {
             conn.on_error(error.kind)
             return Err(error)
         }
+        conn.reset_time_zone_offset()
         conn.discard_statements()
         return Ok(void)
     }

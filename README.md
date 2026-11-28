@@ -15,6 +15,14 @@ All packages depend strictly on public `std.*` APIs (zero `std.internal` imports
 | `x.redis` | Redis RESP2/RESP3 client and pool with TLS, pipelining, and Pub/Sub |
 | `x.kafka` | Kafka producer and consumer-group client with broker discovery and record-batch compression |
 
+## Session time zones
+
+MySQL renders `TIMESTAMP` values in the session time zone. The scanner assumes
+UTC until `set_time_zone_offset(offset_seconds)` or
+`with_time_zone_offset(offset_seconds)` is called; either helper updates the
+server session and records the offset on subsequent result sets. `DATETIME`
+values are wall-clock values and are not shifted by that setting.
+
 ## Requirements
 
 - An installed `keelc` toolchain (`>= 0.2.0`) providing the standard library and native runtime (`libkeel_rt`).

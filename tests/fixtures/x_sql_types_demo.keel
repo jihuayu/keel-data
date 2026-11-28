@@ -6,7 +6,7 @@ import x.mysql.{MysqlClient, MysqlConfig, MysqlParam, MysqlRows}
 import x.pg.{PgClient, PgConfig, PgErrorKind, PgParam, PgRows}
 import std.bytes.{ByteBuffer, Bytes}
 import std.collections.{Vec}
-import std.encoding.{hex_decode}
+import std.encoding.{ByteString, hex_decode}
 import std.net.{NetErr, TcpListener, TcpStream}
 import std.task.{TaskMgr, monotonic_now_ns}
 import std.text.{repeat}
@@ -611,6 +611,25 @@ fn mysql_mock_command(peer: TcpStream, opcode: u8) -> Result[void, NetErr] {
     return Ok(void)
 }
 
+fn mysql_mock_set_time_zone(peer: TcpStream, expected: String) -> Result[void, NetErr] {
+    let request = try mysql_mock_read(peer, 0)
+    defer request.destroy()
+    let sql = ByteString.from_str(expected)
+    if request.at(0) != Some(3 as u8) || request.len() != sql.len() + 1 { return Err(NetErr.IoFailed) }
+    let mut i = 0
+    while i < sql.len() {
+        if request.at(i + 1) != sql.at(i) { return Err(NetErr.IoFailed) }
+        i += 1
+    }
+    let out = wire_bytes()
+    let body = wire_bytes()
+    defer out.destroy()
+    defer body.destroy()
+    mysql_mock_hex(body, "00000002000000")
+    mysql_mock_packet(out, 1, body)
+    return wire_send(peer, out)
+}
+
 fn mysql_mock_hex(out: ByteBuffer, text: String) -> void {
     let bytes = hex_decode(text) catch |_| { assert_msg(false, "MySQL fixture hex"); return }
     for i in 0..bytes.len() { wire_byte(out, bytes.at(i) orelse 0) }
@@ -733,11 +752,16 @@ fn mysql_mock(peer: TcpStream) -> Result[void, NetErr] {
     try wire_send(peer, out)
     try mysql_mock_command(peer, 23)
     try mysql_mock_reply(peer, true)
+    try mysql_mock_set_time_zone(peer, "SET time_zone = '+08:00'")
+    try mysql_mock_command(peer, 3)
+    try mysql_mock_reply(peer, false)
+    try mysql_mock_command(peer, 23)
+    try mysql_mock_reply(peer, true)
     return mysql_mock_command(peer, 25)
 }
 
 fn check_mysql_rows(rows: MysqlRows) -> Result[void, ScanErr] {
-    assert(rows.row_count() == 1)
+    assert(rows.row_count() == 1 && rows.time_zone_offset() == 0)
     let row = rows.sql_row(0) orelse { return Err(ScanErr.IndexOutOfBounds) }
     assert(row.column_count() == 13 && row.column_index("id") == Some(5))
     assert((try row.get_decimal(0)).eq(decimal("-12345678901234567890123456789.123456")))
@@ -753,6 +777,19 @@ fn check_mysql_rows(rows: MysqlRows) -> Result[void, ScanErr] {
     assert(match row.get_date(11) { Err(ScanErr.Temporal(TemporalErr.InvalidDate)) => true, _ => false })
     assert(match row.get_decimal(9) { Err(ScanErr.TypeMismatch) => true, _ => false })
     assert(match row.get_uuid(13) { Err(ScanErr.IndexOutOfBounds) => true, _ => false })
+    return Ok(void)
+}
+
+fn check_mysql_offset_rows(rows: MysqlRows) -> Result[void, ScanErr] {
+    assert(rows.row_count() == 1 && rows.time_zone_offset() == 28800)
+    let row = rows.sql_row(0) orelse { return Err(ScanErr.IndexOutOfBounds) }
+    let instant = try row.get_timestamp(3)
+    assert(instant.offset_seconds() == Some(28800 as i32))
+    assert(instant.to_string() == "2024-02-29T23:01:02.123456+08:00")
+    assert(instant.to_utc().to_string() == "2024-02-29T15:01:02.123456Z")
+    let civil = try row.get_timestamp(4)
+    assert(civil.offset_seconds() == Some(0 as i32))
+    assert(civil.to_string() == "2024-03-01T00:00:00.000001Z")
     return Ok(void)
 }
 
@@ -777,6 +814,15 @@ fn check_mysql() -> Result[void, ScanErr] {
     let binary = stmt.query(params) catch |error| { error.destroy(); return Err(ScanErr.DriverError) }
     defer binary.destroy()
     try check_mysql_rows(binary)
+    client.set_time_zone_offset(28800) catch |error| { error.destroy(); return Err(ScanErr.DriverError) }
+    let offset = client.time_zone_offset() catch |error| { error.destroy(); return Err(ScanErr.DriverError) }
+    assert(offset == 28800)
+    let text_offset = client.query("SELECT text_values") catch |error| { error.destroy(); return Err(ScanErr.DriverError) }
+    defer text_offset.destroy()
+    try check_mysql_offset_rows(text_offset)
+    let binary_offset = stmt.query(params) catch |error| { error.destroy(); return Err(ScanErr.DriverError) }
+    defer binary_offset.destroy()
+    try check_mysql_offset_rows(binary_offset)
     stmt.close() catch |error| { error.destroy(); return Err(ScanErr.DriverError) }
     client.close() catch |error| { error.destroy(); return Err(ScanErr.DriverError) }
     assert(mgr.join(monotonic_now_ns() + 5000000000))

@@ -5,8 +5,8 @@ package x.mysql
 import types
 
 import std.json.{JsonCursor}
-import std.text.{parse_i64}
-import x.sql.{Date, Decimal, ScanErr, SqlRow, SqlRowView, SqlScanner, SqlValue, Time, Timestamp}
+import std.text.{byte_at, byte_slice, parse_i64}
+import x.sql.{Date, Decimal, ScanErr, SqlRow, SqlRowView, SqlScanner, SqlValue, TemporalErr, Time, Timestamp}
 
 pub struct MysqlResultRow {
     rows: MysqlRows,
@@ -29,11 +29,25 @@ impl SqlRow for MysqlResultRow {
     pub fn value_at(self, index: i64) -> Result[SqlValue, ScanErr] {
         let column = self.rows.columns.get(index) orelse { return Err(ScanErr.IndexOutOfBounds) }
         let cell = self.rows.cell(self.index, index) orelse { return Ok(SqlValue.Null) }
-        return mysql_scan_cell(column, cell)
+        return mysql_scan_cell(column, cell, self.rows.time_zone_offset())
     }
 }
 
-fn mysql_scan_cell(column: MysqlColumn, cell: MysqlValue) -> Result[SqlValue, ScanErr] {
+fn mysql_scan_civil_timestamp(text: String, offset_seconds: i32) -> Result[Timestamp, ScanErr] {
+    if text.len < 19 { return Err(ScanErr.Temporal(TemporalErr.InvalidSyntax)) }
+    let separator = byte_at(text, 10)
+    if separator != 32 && separator != 84 && separator != 116 {
+        return Err(ScanErr.Temporal(TemporalErr.InvalidSyntax))
+    }
+    let date = Date.parse(byte_slice(text, 0, 10)) catch |error| { return Err(ScanErr.Temporal(error)) }
+    let clock = Time.parse(byte_slice(text, 11, text.len)) catch |error| { return Err(ScanErr.Temporal(error)) }
+    let stamp = Timestamp.from_date_time(date, clock, Some(offset_seconds)) catch |error| {
+        return Err(ScanErr.Temporal(error))
+    }
+    return Ok(stamp)
+}
+
+fn mysql_scan_cell(column: MysqlColumn, cell: MysqlValue, time_zone_offset: i32) -> Result[SqlValue, ScanErr] {
     let text = cell.text orelse { return Ok(SqlValue.Bytes(cell.bytes)) }
     let value = SqlValue.Text(text)
     return match column.field_type {
@@ -48,7 +62,14 @@ fn mysql_scan_cell(column: MysqlColumn, cell: MysqlValue) -> Result[SqlValue, Sc
             cursor.expect_eof() catch |_| { return Err(ScanErr.InvalidValue) }
             Ok(SqlValue.Float(number))
         },
-        7 | 12 => Ok(SqlValue.Timestamp(try Timestamp.scan_value(value))),
+        7 => {
+            // TIMESTAMP is rendered in the session time zone.
+            Ok(SqlValue.Timestamp(try mysql_scan_civil_timestamp(text, time_zone_offset)))
+        },
+        12 => {
+            // DATETIME has no zone; preserve its wall clock as UTC.
+            Ok(SqlValue.Timestamp(try mysql_scan_civil_timestamp(text, 0)))
+        },
         10 | 14 => Ok(SqlValue.Date(try Date.scan_value(value))),
         11 => Ok(SqlValue.Time(try Time.scan_value(value))),
         16 | 242 | 255 => Ok(SqlValue.Bytes(cell.bytes)),
