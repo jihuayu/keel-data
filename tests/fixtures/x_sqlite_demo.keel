@@ -2,7 +2,6 @@
 
 import std.bytes.{Bytes, ByteBuffer}
 import std.collections.{Vec}
-import std.internal.rt.{keel_bytes_data, keel_sqlite_backend_status, keel_sqlite_text_view}
 import std.mem.{ArenaMgr}
 import x.sqlite
 
@@ -474,8 +473,12 @@ fn run() -> Result[void, SqliteError] {
         }
         defer template.destroy()
         template.push_byte(0) catch |_| { require("terminate fixture path", false) }
-        require("make fixture directory", unsafe { mkdtemp(keel_bytes_data(template.runtime_handle())) } != 0)
-        let dir = unsafe { keel_sqlite_text_view(template.runtime_handle()) }
+        require("make fixture directory", unsafe { mkdtemp(template.as_mut_ptr()) } != 0)
+        template.set_len(template.len() - 1)
+        let dir = template.to_str() catch |_| {
+            require("read fixture directory", false)
+            return Ok(void)
+        }
         defer { require("remove empty fixture directory", unsafe { rmdir(dir) } == 0) }
         let path = dir ++ "/demo.sqlite3"
         // A read-only final connection can leave WAL sidecars after close.
@@ -504,9 +507,13 @@ fn run() -> Result[void, SqliteError] {
 }
 
 fn main() -> i64 {
-    if unsafe { keel_sqlite_backend_status() } != 0 {
-        println("SQLite3 runtime library unavailable")
-        return 77
+    let probe = SqliteDb.open(":memory:") catch |error| {
+        println(error.message)
+        return if error.kind == SqliteErrorKind.BackendUnavailable { 77 } else { 1 }
+    }
+    probe.close() catch |error| {
+        println(error.message)
+        return 1
     }
     run() catch |error| {
         println(error.message)

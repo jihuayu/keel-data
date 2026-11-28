@@ -1,27 +1,26 @@
-#include "keel/runtime/rt_sqlite_dyn.h"
+#include "rt_sqlite_dyn.h"
 
 #if defined(__wasm__)
-#define KEEL_RT_WASM_INTERNAL
-#include "keel/runtime/rt_wasm.h"
+#define SQLITE_WASM_ABI __attribute__((visibility("default")))
 
 #define STUB0(type, name, value) \
-    KEEL_WASM_ABI type keel_sqlite_##name(void) { return value; }
+    SQLITE_WASM_ABI type keel_sqlite_##name(void) { return value; }
 #define STUB1(type, name, a, value) \
-    KEEL_WASM_ABI type keel_sqlite_##name(int64_t a) { (void)a; return value; }
+    SQLITE_WASM_ABI type keel_sqlite_##name(int64_t a) { (void)a; return value; }
 #define STUB2(type, name, a, b, value) \
-    KEEL_WASM_ABI type keel_sqlite_##name(int64_t a, int64_t b) { (void)a; (void)b; return value; }
+    SQLITE_WASM_ABI type keel_sqlite_##name(int64_t a, int64_t b) { (void)a; (void)b; return value; }
 #define BIND_STUB(name, type) \
-    KEEL_WASM_ABI int32_t keel_sqlite_bind_##name(int64_t stmt, int64_t index, type value) { \
+    SQLITE_WASM_ABI int32_t keel_sqlite_bind_##name(int64_t stmt, int64_t index, type value) { \
         (void)stmt; (void)index; (void)value; return KEEL_SQLITE_UNAVAILABLE; \
     }
 
 #define COLUMN_STUB(name) \
-    KEEL_WASM_ABI int32_t keel_sqlite_column_##name##_into(int64_t stmt, int64_t col, int64_t buffer) { \
+    SQLITE_WASM_ABI int32_t keel_sqlite_column_##name##_into(int64_t stmt, int64_t col, int64_t buffer) { \
         (void)stmt; (void)col; (void)buffer; return -1; \
     }
 
 STUB0(int32_t, backend_status, KEEL_SQLITE_UNAVAILABLE)
-KEEL_WASM_ABI int64_t keel_sqlite_open(const char* path, int32_t flags) {
+SQLITE_WASM_ABI int64_t keel_sqlite_open(const char* path, int32_t flags) {
     (void)path; (void)flags; return 0;
 }
 STUB1(int32_t, is_open, db, 0)
@@ -32,32 +31,32 @@ STUB1(int32_t, errcode, db, KEEL_SQLITE_UNAVAILABLE)
 STUB1(int32_t, extended_errcode, db, KEEL_SQLITE_UNAVAILABLE)
 STUB1(const char*, errmsg, db, "SQLite backend unavailable")
 STUB1(const char*, error_message, db, "SQLite backend unavailable")
-KEEL_WASM_ABI const char* keel_sqlite_status_message(int32_t status) {
+SQLITE_WASM_ABI const char* keel_sqlite_status_message(int32_t status) {
     (void)status; return "SQLite backend unavailable";
 }
 STUB1(int32_t, get_autocommit, db, 0)
 STUB1(int32_t, reset_session, db, KEEL_SQLITE_UNAVAILABLE)
 STUB1(int32_t, interrupt, db, KEEL_SQLITE_UNAVAILABLE)
-KEEL_WASM_ABI int32_t keel_sqlite_wal_checkpoint(int64_t db, int32_t mode, keel_sqlite_checkpoint_frames_t* frames) {
+SQLITE_WASM_ABI int32_t keel_sqlite_wal_checkpoint(int64_t db, int32_t mode, keel_sqlite_checkpoint_frames_t* frames) {
     (void)db; (void)mode;
     if (frames) *frames = (keel_sqlite_checkpoint_frames_t){-1, -1};
     return KEEL_SQLITE_UNAVAILABLE;
 }
-KEEL_WASM_ABI int32_t keel_sqlite_backup_to(int64_t db, const char* dest_path) {
+SQLITE_WASM_ABI int32_t keel_sqlite_backup_to(int64_t db, const char* dest_path) {
     (void)db; (void)dest_path; return KEEL_SQLITE_UNAVAILABLE;
 }
 STUB1(int64_t, changes, db, 0)
 STUB1(int64_t, total_changes, db, 0)
 STUB1(int64_t, last_insert_rowid, db, 0)
-KEEL_WASM_ABI int64_t keel_sqlite_prepare(int64_t db, const char* sql) {
+SQLITE_WASM_ABI int64_t keel_sqlite_prepare(int64_t db, const char* sql) {
     (void)db; (void)sql; return 0;
 }
-KEEL_WASM_ABI int64_t keel_sqlite_prepare_next(int64_t db, const char* sql, int64_t offset) {
+SQLITE_WASM_ABI int64_t keel_sqlite_prepare_next(int64_t db, const char* sql, int64_t offset) {
     (void)db; (void)sql; (void)offset; return 0;
 }
 STUB1(int64_t, next_offset, stmt, 0)
 STUB1(int32_t, bind_parameter_count, stmt, 0)
-KEEL_WASM_ABI int32_t keel_sqlite_bind_parameter_index(int64_t stmt, const char* name) {
+SQLITE_WASM_ABI int32_t keel_sqlite_bind_parameter_index(int64_t stmt, const char* name) {
     (void)stmt; (void)name; return 0;
 }
 STUB2(int32_t, bind_null, stmt, index, KEEL_SQLITE_UNAVAILABLE)
@@ -81,36 +80,36 @@ STUB2(double, column_double, stmt, col, 0)
 COLUMN_STUB(text)
 COLUMN_STUB(blob)
 STUB1(const char*, text_view, buffer, "")
-KEEL_WASM_ABI int64_t keel_sqlite_blob_open(int64_t db, const char* db_name, const char* table,
+SQLITE_WASM_ABI int64_t keel_sqlite_blob_open(int64_t db, const char* db_name, const char* table,
                                            const char* column, int64_t rowid, int32_t read_write) {
     (void)db; (void)db_name; (void)table; (void)column; (void)rowid; (void)read_write; return 0;
 }
 STUB1(int32_t, blob_is_open, blob, 0)
 STUB1(int64_t, blob_bytes, blob, KEEL_SQLITE_UNAVAILABLE)
-KEEL_WASM_ABI int32_t keel_sqlite_blob_read(int64_t blob, int64_t offset, int64_t size, int64_t buffer) {
+SQLITE_WASM_ABI int32_t keel_sqlite_blob_read(int64_t blob, int64_t offset, int64_t size, int64_t buffer) {
     (void)blob; (void)offset; (void)size; (void)buffer; return KEEL_SQLITE_UNAVAILABLE;
 }
-KEEL_WASM_ABI int32_t keel_sqlite_blob_write(int64_t blob, int64_t offset, int64_t buffer) {
+SQLITE_WASM_ABI int32_t keel_sqlite_blob_write(int64_t blob, int64_t offset, int64_t buffer) {
     (void)blob; (void)offset; (void)buffer; return KEEL_SQLITE_UNAVAILABLE;
 }
 STUB1(int32_t, blob_close, blob, KEEL_SQLITE_UNAVAILABLE)
 
 #else
 
-#include "keel/runtime/rt_audit_internal.h"
-#include "keel/runtime/rt_collections.h"
-#include "keel/runtime/rt_internal.h"
-#include "keel/runtime/rt_types.h"
-
 #include <limits.h>
+#include <stdbool.h>
+#include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #if defined(_WIN32)
+#include <windows.h>
 typedef HMODULE sqlite_module_t;
 typedef FARPROC sqlite_symbol_t;
 #else
 #include <dlfcn.h>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
 typedef void* sqlite_module_t;
@@ -122,6 +121,48 @@ typedef void* sqlite_symbol_t;
 #else
 #define SQLITE_THREAD_LOCAL _Thread_local
 #endif
+
+/* ABI exported by libkeel_rt.a. Keep the bridge independent of its headers. */
+extern int64_t keel_bytes_len(int64_t handle);
+extern int64_t keel_bytes_capacity(int64_t handle);
+extern char* keel_bytes_data(int64_t handle);
+extern void keel_bytes_commit(int64_t handle, int64_t length);
+extern int32_t keel_bytes_reserve(int64_t handle, int64_t extra);
+extern int32_t keel_bytes_is_arena_backed(int64_t handle);
+extern void* keel_mem_current(void);
+extern void* keel_mem_scoped_alloc(void* arena, size_t size, size_t align);
+extern bool keel_utf8_validate(const uint8_t* data, size_t length);
+extern bool keel_rt_audit_allow_alloc(void);
+extern void keel_rt_audit_resize(size_t old_size, size_t new_size);
+extern void keel_rt_audit_change_handles(int delta);
+
+/* Preserve runtime accounting and fault injection for SQLite-owned storage. */
+static void* sqlite_audit_malloc(size_t size) {
+    if (!keel_rt_audit_allow_alloc()) return NULL;
+    void* ptr = malloc(size);
+    if (ptr) keel_rt_audit_resize(0, size);
+    return ptr;
+}
+
+static void* sqlite_audit_calloc(size_t size) {
+    if (!keel_rt_audit_allow_alloc()) return NULL;
+    void* ptr = calloc(1, size);
+    if (ptr) keel_rt_audit_resize(0, size);
+    return ptr;
+}
+
+static void* sqlite_audit_realloc(void* ptr, size_t old_size, size_t new_size) {
+    if (!keel_rt_audit_allow_alloc()) return NULL;
+    void* data = realloc(ptr, new_size);
+    if (data) keel_rt_audit_resize(old_size, new_size);
+    return data;
+}
+
+static void sqlite_audit_free(void* ptr, size_t size) {
+    if (!ptr) return;
+    free(ptr);
+    keel_rt_audit_resize(size, 0);
+}
 
 /* Explicit SQLite 3 ABI. These are SQLite's types, including its default
  * 64-bit integer ABI, independent of the host's typedef for int64_t. */
@@ -370,7 +411,7 @@ static sqlite_slot_t* find_slot(int64_t handle, sqlite_slot_kind_t kind) {
 static bool grow_slots(void) {
     if (slot_capacity == SLOT_LIMIT) return false;
     uint32_t capacity = slot_capacity ? slot_capacity * 2 : 8;
-    sqlite_slot_t* grown = keel_rt_audit_realloc(slots, slot_capacity * sizeof(*slots),
+    sqlite_slot_t* grown = sqlite_audit_realloc(slots, slot_capacity * sizeof(*slots),
                                                capacity * sizeof(*slots));
     if (!grown) return false;
     for (uint32_t i = slot_capacity; i < capacity; ++i) {
@@ -404,7 +445,7 @@ static void remove_slot(int64_t handle) {
     slots[index] = (sqlite_slot_t){.next_free = free_slot};
     free_slot = index;
     if (--active_slots == 0) {
-        keel_rt_audit_free(slots, slot_capacity * sizeof(*slots));
+        sqlite_audit_free(slots, slot_capacity * sizeof(*slots));
         slots = NULL;
         slot_capacity = 0;
         free_slot = NO_SLOT;
@@ -419,7 +460,7 @@ static void release_db(sqlite_db_t* db) {
     mutex_unlock(&registry_mutex);
     if (last) {
         mutex_destroy(&db->mutex);
-        keel_rt_audit_free(db, sizeof(*db));
+        sqlite_audit_free(db, sizeof(*db));
     }
 }
 
@@ -536,14 +577,14 @@ int64_t keel_sqlite_open(const char* path, int32_t flags) {
         return 0;
     }
 
-    sqlite_db_t* db = keel_rt_audit_calloc(sizeof(*db));
+    sqlite_db_t* db = sqlite_audit_calloc(sizeof(*db));
     if (!db) {
         open_status = KEEL_SQLITE_NOMEM;
         return 0;
     }
     if (!mutex_init(&db->mutex)) {
         open_status = KEEL_SQLITE_NOMEM;
-        keel_rt_audit_free(db, sizeof(*db));
+        sqlite_audit_free(db, sizeof(*db));
         return 0;
     }
     db->refs = 1;
@@ -573,7 +614,7 @@ static int close_blob(sqlite_db_t* db, sqlite_blob_t* blob) {
     *blob->prev_link = blob->next;
     if (blob->next) blob->next->prev_link = blob->prev_link;
     int status = sqlite.sqlite3_blob_close(blob->native);
-    keel_rt_audit_free(blob, sizeof(*blob));
+    sqlite_audit_free(blob, sizeof(*blob));
     return native_status(db, status);
 }
 
@@ -690,7 +731,7 @@ static int create_backup_temp(backup_temp_t* temp, const char* dest_path) {
     int temp_len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, temp->path, -1, NULL, 0);
     if (!dest_len || !temp_len) return KEEL_SQLITE_CANTOPEN;
     temp->wide_size = ((size_t)temp_len + (size_t)dest_len) * sizeof(wchar_t);
-    temp->wide_path = keel_rt_audit_malloc(temp->wide_size);
+    temp->wide_path = sqlite_audit_malloc(temp->wide_size);
     if (!temp->wide_path) return KEEL_SQLITE_NOMEM;
     temp->wide_dest = temp->wide_path + temp_len;
     if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, dest_path, -1, temp->wide_dest, dest_len)) {
@@ -727,8 +768,8 @@ static bool publish_backup(const backup_temp_t* temp, const char* dest_path) {
 
 static void cleanup_backup_temp(const backup_temp_t* temp) {
     if (temp->created) DeleteFileW(temp->wide_path);
-    keel_rt_audit_free(temp->wide_path, temp->wide_size);
-    keel_rt_audit_free(temp->path, temp->path_size);
+    sqlite_audit_free(temp->wide_path, temp->wide_size);
+    sqlite_audit_free(temp->path, temp->path_size);
 }
 #else
 static int create_backup_temp(backup_temp_t* temp, const char* dest_path) {
@@ -745,7 +786,7 @@ static bool publish_backup(const backup_temp_t* temp, const char* dest_path) {
 
 static void cleanup_backup_temp(const backup_temp_t* temp) {
     if (temp->created) unlink(temp->path);
-    keel_rt_audit_free(temp->path, temp->path_size);
+    sqlite_audit_free(temp->path, temp->path_size);
 }
 #endif
 
@@ -841,7 +882,7 @@ static int backup_to(sqlite_db_t* db, const char* path) {
     size_t path_len = strlen(path);
     if (path_len > SIZE_MAX - prefix_len - sizeof(BACKUP_TEMP_SUFFIX)) return record(db, KEEL_SQLITE_NOMEM, NULL);
     backup_temp_t temp = {.path_size = prefix_len + path_len + sizeof(BACKUP_TEMP_SUFFIX)};
-    temp.path = keel_rt_audit_malloc(temp.path_size);
+    temp.path = sqlite_audit_malloc(temp.path_size);
     if (!temp.path) return record(db, KEEL_SQLITE_NOMEM, NULL);
     memcpy(temp.path, prefix, prefix_len);
     memcpy(temp.path + prefix_len, path, path_len);
@@ -1065,7 +1106,7 @@ static int64_t prepare(sqlite_db_t* db, const char* sql, int64_t offset, bool si
         record(db, KEEL_SQLITE_ERROR, "expected one SQLite statement");
         return 0;
     }
-    sqlite_statement_t* stmt = keel_rt_audit_calloc(sizeof(*stmt));
+    sqlite_statement_t* stmt = sqlite_audit_calloc(sizeof(*stmt));
     if (!stmt) {
         record(db, KEEL_SQLITE_NOMEM, NULL);
         return 0;
@@ -1078,14 +1119,14 @@ static int64_t prepare(sqlite_db_t* db, const char* sql, int64_t offset, bool si
     }
     if (status != KEEL_SQLITE_OK || !stmt->native) {
         if (stmt->native) sqlite.sqlite3_finalize(stmt->native);
-        keel_rt_audit_free(stmt, sizeof(*stmt));
+        sqlite_audit_free(stmt, sizeof(*stmt));
         return 0;
     }
 
     stmt->handle = add_slot(db, STMT_SLOT, stmt);
     if (!stmt->handle) {
         sqlite.sqlite3_finalize(stmt->native);
-        keel_rt_audit_free(stmt, sizeof(*stmt));
+        sqlite_audit_free(stmt, sizeof(*stmt));
         record(db, KEEL_SQLITE_NOMEM, NULL);
         return 0;
     }
@@ -1258,7 +1299,7 @@ static int finalize(sqlite_statement_t* stmt) {
     *stmt->prev_link = stmt->next;
     if (stmt->next) stmt->next->prev_link = stmt->prev_link;
     int status = sqlite.sqlite3_finalize(stmt->native);
-    keel_rt_audit_free(stmt, sizeof(*stmt));
+    sqlite_audit_free(stmt, sizeof(*stmt));
     return rollback == KEEL_SQLITE_OK ? native_status(db, status) : record(db, rollback, NULL);
 }
 
@@ -1288,7 +1329,7 @@ static int32_t copy_column(sqlite_db_t* db, const void* data, size_t size, bool 
         record(db, KEEL_SQLITE_MISUSE, "SQLite column copy requires owned Bytes");
         return -1;
     }
-    if (text && (memchr(data, 0, size) || !keel_utf8_validate(data, size))) {
+    if (text && (memchr(data, 0, size) || !keel_utf8_validate((const uint8_t*)data, size))) {
         record(db, KEEL_SQLITE_MISMATCH, "SQLite text is not a Keel String");
         return -1;
     }
@@ -1365,7 +1406,7 @@ static int64_t open_blob(sqlite_db_t* db, const char* db_name, const char* table
         record(db, KEEL_SQLITE_MISUSE, "invalid SQLite BLOB identifier");
         return 0;
     }
-    sqlite_blob_t* blob = keel_rt_audit_calloc(sizeof(*blob));
+    sqlite_blob_t* blob = sqlite_audit_calloc(sizeof(*blob));
     if (!blob) {
         record(db, KEEL_SQLITE_NOMEM, NULL);
         return 0;
@@ -1385,7 +1426,7 @@ static int64_t open_blob(sqlite_db_t* db, const char* db_name, const char* table
         sqlite.sqlite3_blob_close(blob->native);
         record(db, KEEL_SQLITE_NOMEM, NULL);
     }
-    keel_rt_audit_free(blob, sizeof(*blob));
+    sqlite_audit_free(blob, sizeof(*blob));
     return 0;
 }
 

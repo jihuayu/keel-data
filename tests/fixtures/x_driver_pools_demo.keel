@@ -8,7 +8,6 @@ import x.redis
 import std.bytes.{Bytes, ByteBuffer}
 import std.collections.{Vec}
 import std.encoding.{ByteString, hex_decode}
-import std.internal.rt.{keel_bytes_data, keel_sqlite_backend_status, keel_sqlite_text_view}
 import std.io.{Reactor}
 import std.mem.{ArenaMgr}
 import std.net.{TcpListener, TcpStream}
@@ -66,7 +65,7 @@ fn read_into(peer: TcpStream, out: ByteBuffer, size: i64) -> void {
     }
 }
 
-fn byte_at(bytes: ByteBuffer, index: i64) -> i64 {
+fn packet_byte(bytes: ByteBuffer, index: i64) -> i64 {
     return (bytes.at(index) orelse 0) as i64
 }
 
@@ -86,11 +85,11 @@ fn send_hex(peer: TcpStream, raw: String) -> void {
 fn pg_recv(peer: TcpStream, data: ByteBuffer, tag: i64) -> void {
     if tag != 0 {
         read_into(peer, data, 1)
-        assert_eq(byte_at(data, 0), tag)
+        assert_eq(packet_byte(data, 0), tag)
     }
     read_into(peer, data, 4)
-    let size = byte_at(data, 0) * 16777216 + byte_at(data, 1) * 65536 +
-        byte_at(data, 2) * 256 + byte_at(data, 3)
+    let size = packet_byte(data, 0) * 16777216 + packet_byte(data, 1) * 65536 +
+        packet_byte(data, 2) * 256 + packet_byte(data, 3)
     assert_msg(size >= 4 && size <= 1024, "PostgreSQL request bounds")
     read_into(peer, data, size - 4)
 }
@@ -178,8 +177,8 @@ fn exercise_pg(port: i64, config: PoolConfig, scope: TaskScope) -> void {
 
 fn mysql_recv(peer: TcpStream, data: ByteBuffer, sequence: i64) -> void {
     read_into(peer, data, 4)
-    assert_eq(byte_at(data, 3), sequence)
-    let size = byte_at(data, 0) + byte_at(data, 1) * 256 + byte_at(data, 2) * 65536
+    assert_eq(packet_byte(data, 3), sequence)
+    let size = packet_byte(data, 0) + packet_byte(data, 1) * 256 + packet_byte(data, 2) * 65536
     assert_msg(size > 0 && size <= 1024, "MySQL packet bounds")
     read_into(peer, data, size)
 }
@@ -197,12 +196,12 @@ fn serve_mysql(listener: TcpListener) -> void {
         if session == 0 {
             for _ in 0..2049 {
                 mysql_recv(peer, data, 0)
-                assert_eq(byte_at(data, 0), 31)
+                assert_eq(packet_byte(data, 0), 31)
                 send_hex(peer, "0700000100000002000000")
             }
         }
         mysql_recv(peer, data, 0)
-        assert_eq(byte_at(data, 0), 3)
+        assert_eq(packet_byte(data, 0), 3)
         if session == 0 {
             expect_text(data, 1, "SET autocommit=0")
             // Neither SERVER_STATUS_IN_TRANS nor SERVER_STATUS_AUTOCOMMIT is set.
@@ -212,7 +211,7 @@ fn serve_mysql(listener: TcpListener) -> void {
             send_hex(peer, "0700000100000003000000")
         }
         mysql_recv(peer, data, 0)
-        assert_eq(byte_at(data, 0), 31)
+        assert_eq(packet_byte(data, 0), 31)
         if session == 0 {
             send_hex(peer, "0700000100000002000000")
         } else {
@@ -220,7 +219,7 @@ fn serve_mysql(listener: TcpListener) -> void {
             send_hex(peer, "10000001ff170423485930303072656675736564")
             // On a server error in a transaction, the client checks status.
             mysql_recv(peer, data, 0)
-            assert_eq(byte_at(data, 0), 14)
+            assert_eq(packet_byte(data, 0), 14)
             send_hex(peer, "0700000100000003000000")
         }
         let end = checked(peer.recv_owned_bytes(1), "read MySQL EOF")
@@ -408,8 +407,9 @@ fn exercise_sqlite(tasks: TaskMgr) -> void {
     let template = checked(Bytes.owned_from_str("./.keel-driver-pools-XXXXXX"), "SQLite temp directory")
     defer template.destroy()
     checked(template.push_byte(0), "terminate SQLite directory name")
-    assert_msg(unsafe { mkdtemp(keel_bytes_data(template.runtime_handle())) } != 0, "create SQLite temp directory")
-    let dir = unsafe { keel_sqlite_text_view(template.runtime_handle()) }
+    assert_msg(unsafe { mkdtemp(template.as_mut_ptr()) } != 0, "create SQLite temp directory")
+    template.set_len(template.len() - 1)
+    let dir = checked(template.to_str(), "read SQLite temp directory")
     defer { assert_eq(unsafe { rmdir(dir) }, 0) }
     let path = dir ++ "/pool.db"
     let wal = path ++ "-wal"
@@ -518,7 +518,14 @@ fn exercise() -> void {
 }
 
 fn main() -> i64 {
-    if unsafe { keel_sqlite_backend_status() } != 0 { return 77 }
+    let probe = SqliteDb.open(":memory:") catch |error| {
+        println(error.message)
+        return if error.kind == SqliteErrorKind.BackendUnavailable { 77 } else { 1 }
+    }
+    probe.close() catch |error| {
+        println(error.message)
+        return 1
+    }
     let _reactor = unsafe { keel_default_reactor() }
     let bytes = unsafe { keel_rt_audit_live_bytes() }
     let handles = unsafe { keel_rt_audit_live_handles() }

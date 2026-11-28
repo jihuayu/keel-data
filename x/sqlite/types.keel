@@ -2,10 +2,10 @@
 
 package x.sqlite
 
+import ffi
+
 import std.bytes.{Bytes, ByteBuffer}
 import std.collections.{Vec}
-import std.internal.rt.{keel_sqlite_errcode, keel_sqlite_extended_errcode, keel_sqlite_error_message, keel_sqlite_status_message,
-    keel_sqlite_text_view}
 
 pub enum SqliteErrorKind {
     BackendUnavailable,

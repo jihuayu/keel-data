@@ -2,10 +2,9 @@
 
 package x.sqlite
 
+import ffi
+
 import std.bytes.{Bytes, ByteBuffer}
-import std.internal.rt.{SqliteCheckpointFrames, keel_bytes_data, keel_sqlite_interrupt, keel_sqlite_reset_session,
-    keel_sqlite_wal_checkpoint, keel_sqlite_backup_to, keel_sqlite_blob_open, keel_sqlite_blob_is_open,
-    keel_sqlite_blob_bytes, keel_sqlite_blob_read, keel_sqlite_blob_write, keel_sqlite_blob_close}
 
 pub enum SqliteTxMode { Deferred, Immediate, Exclusive }
 pub enum SqliteCheckpointMode { Passive, Full, Restart, Truncate }
@@ -45,7 +44,7 @@ impl SqliteDb {
         }
         let counts = Bytes.owned_with_capacity(sizeof[SqliteCheckpointFrames]()) catch |_| { return Err(self.memory()) }
         defer counts.destroy()
-        let storage = unsafe { keel_bytes_data(counts.runtime_handle()) as *mut SqliteCheckpointFrames }
+        let storage = unsafe { counts.as_mut_ptr() as *mut SqliteCheckpointFrames }
         try self.check(unsafe { keel_sqlite_wal_checkpoint(db, code, storage) })
         let frames = unsafe { *storage }
         return Ok(SqliteCheckpointResult {

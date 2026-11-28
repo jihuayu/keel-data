@@ -1,5 +1,4 @@
-#include "keel/runtime/rt_collections.h"
-#include "keel/runtime/rt_sqlite_dyn.h"
+#include "../x/sqlite/native/rt_sqlite_dyn.h"
 
 #include <array>
 #include <chrono>
@@ -13,6 +12,21 @@
 #include <string>
 #include <string_view>
 #include <thread>
+
+extern "C" {
+int64_t keel_bytes_create_owned(int64_t capacity);
+void keel_bytes_destroy(int64_t handle);
+int64_t keel_bytes_len(int64_t handle);
+char* keel_bytes_data(int64_t handle);
+void keel_bytes_commit(int64_t handle, int64_t length);
+int32_t keel_bytes_is_arena_backed(int64_t handle);
+int32_t keel_bytes_push(int64_t handle, int64_t byte);
+int64_t keel_rt_audit_live_bytes(void);
+int64_t keel_rt_audit_live_handles(void);
+void keel_rt_audit_oom_arm(int64_t fail_after_allocs);
+void keel_rt_audit_oom_disarm(void);
+int64_t keel_rt_audit_oom_hits(void);
+}
 
 namespace {
 

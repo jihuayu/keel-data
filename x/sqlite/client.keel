@@ -2,12 +2,11 @@
 
 package x.sqlite
 
+import ffi
+
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.encoding.{ByteString}
-import std.internal.rt.{keel_sqlite_backend_status, keel_sqlite_open, keel_sqlite_is_open, keel_sqlite_close, keel_sqlite_busy_timeout,
-    keel_sqlite_prepare, keel_sqlite_prepare_next, keel_sqlite_next_offset,
-    keel_sqlite_errcode, keel_sqlite_get_autocommit, keel_sqlite_text_view}
 
 // One owner serializes exchanges and closes the connection. Closing it
 // invalidates every copy of the handle and all its statements and BLOBs.

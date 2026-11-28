@@ -2,9 +2,10 @@
 
 package x.sqlite
 
+import ffi
+
 import std.bytes.{Bytes, ByteBuffer}
 import std.encoding.{ByteString}
-import std.internal.rt.{keel_sqlite_text_view}
 
 pub enum SqliteSynchronous { Off, Normal, Full, Extra }
 

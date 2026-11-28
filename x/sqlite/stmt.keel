@@ -2,15 +2,10 @@
 
 package x.sqlite
 
+import ffi
+
 import std.bytes.{Bytes, ByteBuffer}
 import std.collections.{Vec}
-import std.internal.rt.{keel_bytes_commit, keel_sqlite_text_view, keel_sqlite_stmt_is_open,
-    keel_sqlite_bind_parameter_count, keel_sqlite_bind_parameter_index, keel_sqlite_bind_null, keel_sqlite_bind_int64,
-    keel_sqlite_bind_double, keel_sqlite_bind_text, keel_sqlite_bind_blob, keel_sqlite_step, keel_sqlite_step_rows,
-    keel_sqlite_reset, keel_sqlite_clear_bindings, keel_sqlite_finalize, keel_sqlite_column_count,
-    keel_sqlite_column_name_into, keel_sqlite_column_type, keel_sqlite_column_int64, keel_sqlite_column_double,
-    keel_sqlite_column_text_into, keel_sqlite_column_blob_into, keel_sqlite_changes, keel_sqlite_total_changes,
-    keel_sqlite_last_insert_rowid, keel_sqlite_begin_rows, keel_sqlite_finish_rows, keel_sqlite_abort_rows}
 
 // Closing a statement invalidates all copies of its handle. Serialize
 // related statement and connection operations together.
@@ -137,7 +132,7 @@ impl SqliteStmt {
     pub fn column_name(self, col: i64) -> Result[String, SqliteError] {
         let name = try self.column_bytes(col, SqliteColumnCopy.Name)
         defer name.destroy()
-        unsafe { keel_bytes_commit(name.runtime_handle(), name.len() - 1) }
+        name.set_len(name.len() - 1)
         let text = name.to_str() catch |_| { return Err(self.db.memory()) }
         return Ok(text)
     }
