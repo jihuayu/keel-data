@@ -1,0 +1,163 @@
+//! AMQP connection URLs and TLS configuration selection.
+
+package x.amqp.tls
+
+import std.tls.{TlsClientConfig}
+import std.url.{Url, percent_decode}
+
+pub const AMQP_DEFAULT_PORT: i64 = 5672
+pub const AMQPS_DEFAULT_PORT: i64 = 5671
+
+pub struct AmqpEndpoint {
+    pub secure: bool,
+    pub host: String,
+    pub port: i64,
+    pub username: String,
+    pub password: String,
+    pub vhost: String,
+}
+
+impl AmqpEndpoint {
+    // The scheme selects TLS and the default port. Credentials and vhost are
+    // percent-decoded; the root path and an omitted path both mean "/".
+    pub fn parse(url: String) -> Result[AmqpEndpoint, AmqpTlsError] {
+        if url == "" { return Err(amqp_tls_invalid("AMQP URL is empty")) }
+        let parsed = Url.parse(url) catch |error| { return Err(AmqpTlsError.Url(error)) }
+        let secure = if parsed.scheme == "amqps" {
+            true
+        } else if parsed.scheme == "amqp" {
+            false
+        } else {
+            return Err(amqp_tls_invalid("AMQP URL scheme must be amqp or amqps"))
+        }
+        if parsed.host == "" { return Err(amqp_tls_invalid("AMQP URL requires a host")) }
+        if parsed.raw_query != "" { return Err(amqp_tls_invalid("AMQP URL query parameters are not supported")) }
+        if parsed.fragment != None { return Err(amqp_tls_invalid("AMQP URL does not accept a fragment")) }
+        let username = try amqp_endpoint_decode(parsed.username, "username")
+        let password = match parsed.password {
+            Some(value) => try amqp_endpoint_decode(value, "password"),
+            None => "",
+        }
+        let port = match parsed.port {
+            Some(value) => value,
+            None => AmqpEndpoint.default_port(secure),
+        }
+        let path = parsed.path
+        if path != "" && !amqp_endpoint_starts_with_slash(path) {
+            return Err(amqp_tls_invalid("AMQP URL vhost must be a path"))
+        }
+        let encoded_vhost = if path == "" || path == "/" {
+            ""
+        } else {
+            amqp_endpoint_after_slash(path)
+        }
+        let decoded_vhost = try amqp_endpoint_decode(encoded_vhost, "vhost")
+        let vhost = if decoded_vhost == "" { "/" } else { decoded_vhost }
+        return Ok(AmqpEndpoint {
+            secure: secure, host: parsed.host, port: port,
+            username: username, password: password, vhost: vhost,
+        })
+    }
+
+    pub fn default_port(secure: bool) -> i64 {
+        return if secure { AMQPS_DEFAULT_PORT } else { AMQP_DEFAULT_PORT }
+    }
+
+    pub fn authority(self) -> String {
+        let host = if amqp_endpoint_has_colon(self.host) { "[" ++ self.host ++ "]" } else { self.host }
+        let default_port = AmqpEndpoint.default_port(self.secure)
+        if self.port == default_port { return host }
+        return host ++ ":" ++ amqp_endpoint_i64(self.port)
+    }
+}
+
+fn amqp_endpoint_starts_with_slash(text: String) -> bool {
+    return text.len > 0 && amqp_endpoint_byte(text, 0) == 47
+}
+
+fn amqp_endpoint_after_slash(text: String) -> String {
+    if text.len <= 1 { return "" }
+    return amqp_endpoint_slice(text, 1, text.len)
+}
+
+fn amqp_endpoint_has_colon(text: String) -> bool {
+    for i in 0..text.len {
+        if amqp_endpoint_byte(text, i) == 58 { return true }
+    }
+    return false
+}
+
+fn amqp_endpoint_byte(text: String, index: i64) -> i64 {
+    return unsafe { keel_str_byte_at(text, index) }
+}
+
+fn amqp_endpoint_slice(text: String, start: i64, end: i64) -> String {
+    return unsafe { keel_str_slice_cstr(text, start, end) }
+}
+
+fn amqp_endpoint_i64(value: i64) -> String {
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    unsafe { keel_buf_push_i64(buffer, value) }
+    return unsafe { keel_buf_as_str(buffer) } ++ ""
+}
+
+fn amqp_endpoint_decode(text: String, field: String) -> Result[String, AmqpTlsError] {
+    if text == "" { return Ok("") }
+    return Ok(percent_decode(text) catch |_| {
+        return Err(amqp_tls_invalid("AMQP URL has an invalid percent escape in " ++ field))
+    })
+}
+
+// Supplied only for amqps URLs. The endpoint host is the default SNI and
+// certificate identity; server_name can override it for a different DNS name
+// or a virtual-hosted deployment.
+pub struct AmqpTlsConfig {
+    pub ca_file: String,
+    pub server_name: String,
+    pub deadline_ns: u64,
+}
+
+impl AmqpTlsConfig {
+    pub fn create(ca_file: String) -> AmqpTlsConfig {
+        return AmqpTlsConfig { ca_file: ca_file, server_name: "", deadline_ns: 0 }
+    }
+
+    pub fn with_server_name(self, server_name: String) -> AmqpTlsConfig {
+        return AmqpTlsConfig {
+            ca_file: self.ca_file, server_name: server_name, deadline_ns: self.deadline_ns,
+        }
+    }
+
+    pub fn with_deadline_ns(self, deadline_ns: u64) -> AmqpTlsConfig {
+        return AmqpTlsConfig {
+            ca_file: self.ca_file, server_name: self.server_name, deadline_ns: deadline_ns,
+        }
+    }
+
+    fn resolve(self, endpoint: AmqpEndpoint) -> Result[TlsClientConfig, AmqpTlsError] {
+        let hostname = if self.server_name == "" { endpoint.host } else { self.server_name }
+        if hostname == "" { return Err(amqp_tls_invalid("AMQP TLS server name is empty")) }
+        return Ok(TlsClientConfig {
+            hostname: hostname, ca_file: self.ca_file, deadline_ns: self.deadline_ns,
+        })
+    }
+}
+
+// Returns no TLS configuration for amqp:// and requires one for amqps://.
+// Supplying TLS configuration to a plain URL would silently disable the expected
+// transport security, so that mismatch is rejected too.
+pub fn amqp_select_tls(endpoint: AmqpEndpoint,
+    tls: Option[AmqpTlsConfig],
+) -> Result[Option[TlsClientConfig], AmqpTlsError] {
+    if !endpoint.secure {
+        if tls != None {
+            return Err(amqp_tls_invalid("amqp:// URL cannot use TLS configuration"))
+        }
+        return Ok(None)
+    }
+    let config = tls orelse {
+        return Err(amqp_tls_invalid("amqps:// URL requires TLS configuration"))
+    }
+    return Ok(Some(try config.resolve(endpoint)))
+}

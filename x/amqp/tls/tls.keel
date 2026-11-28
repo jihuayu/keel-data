@@ -1,0 +1,6 @@
+//! AMQP 0-9-1 over verified TLS connections.
+
+package x.amqp.tls
+
+import endpoint
+import errors
