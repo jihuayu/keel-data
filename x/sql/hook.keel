@@ -220,3 +220,13 @@ pub fn sql_finish_exec[T, E](observer: SqlObserver, start: SqlExecObservation, r
     }
     return result
 }
+
+pub fn sql_finish_exec_status[E](observer: SqlObserver, start: SqlExecObservation, result: Result[void, E],
+                                 describe: fn(E) -> SqlHookError) -> Result[void, E] {
+    result catch |error| {
+        observer.finish(start, None, Some(describe(error)))
+        return Err(error)
+    }
+    observer.finish(start, None, None)
+    return Ok(void)
+}

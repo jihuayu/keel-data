@@ -194,6 +194,15 @@ impl MysqlClient {
     }
 
     pub fn multi_query(self, sql: String) -> Result[MysqlMultiResult, MysqlError] {
+        if let Some(observer) = self.observer {
+            let start = observer.start("mysql", "multi_query", sql, 0, self.observed_wait_ns)
+            return sql_finish_exec[MysqlMultiResult, MysqlError](observer, start, self.multi_query_raw(sql),
+                |_| None, mysql_hook_error)
+        }
+        return self.multi_query_raw(sql)
+    }
+
+    fn multi_query_raw(self, sql: String) -> Result[MysqlMultiResult, MysqlError] {
         let slot = self.slot orelse { return Err(mysql_closed()) }
         let conn = try slot.acquire()
         defer slot.release()

@@ -128,18 +128,19 @@ fn test_observer(parent: SqlTraceContext) -> void {
     defer logs.destroy()
     let metrics = some(PoolMetrics.create(0), "allocate pool metrics")
     defer metrics.destroy()
-    let observer = compose_observer(SlowQueryLogger.create(0, logs), OtelTracer.create(spans), metrics).with_parent(parent)
+    let observer = compose_observer(SlowQueryLogger.create(0, logs), OtelTracer.create(spans), metrics)
 
     let mut config = PoolConfig.create(1).with_observer("primary", "testdb", observer)
     config.acquire_timeout_ms = 1000
     let pool = check(DbPool.open(ObsDemoDriver {}, config), "open observed DB pool")
     defer check(pool.destroy(), "destroy observed DB pool")
+    let request = pool.with_trace_parent(parent)
     let first = check(pool.acquire(), "fresh connection")
     assert_eq(metrics.snapshot().active, 1)
     assert_eq(metrics.snapshot().fresh_connect_count, 1)
     let scratch = ArenaMgr.create(4096)
     with (mem: scratch) {
-        assert_msg(match pool.exec(first, sql"SELECT 'private-data'") {
+        assert_msg(match request.exec(first, sql"SELECT 'private-data'") {
             Err(DbErr.DriverError) => true, _ => false,
         }, "capture driver error")
     }
@@ -155,7 +156,7 @@ fn test_observer(parent: SqlTraceContext) -> void {
     check(scope.spawn(move || {
         let reused = check(pool.acquire(), "queued lease")
         let secret = "private-data"
-        assert_eq(check(pool.exec(reused, sql"SELECT {secret}"), "successful bound query"), 3)
+        assert_eq(check(request.exec(reused, sql"SELECT {secret}"), "successful bound query"), 3)
         check(pool.discard(reused), "discard reused connection")
     }), "spawn queued acquisition")
     while metrics.snapshot().waiting != 1 {
@@ -215,6 +216,24 @@ fn test_observer(parent: SqlTraceContext) -> void {
     assert_msg(contains(success_json, "\"code\":1"), "OTLP success status")
 }
 
+fn test_transaction_trace(parent: SqlTraceContext) -> void {
+    let spans = some(SpanBuffer.create(2), "allocate transaction span buffer")
+    defer spans.destroy()
+    let observer = OtelTracer.create(spans).observer()
+    let config = PoolConfig.create(1).with_observer("transaction", "testdb", observer)
+    let pool = check(DbPool.open(ObsDemoDriver {}, config), "open transaction pool")
+    defer check(pool.destroy(), "destroy transaction pool")
+    let tx = check(DbTx.begin(pool.with_trace_parent(parent)), "begin observed transaction")
+    check(tx.commit(), "commit observed transaction")
+    assert_eq(spans.len(), 2)
+    let begin = some(spans.get(0), "begin span")
+    let commit = some(spans.get(1), "commit span")
+    assert_eq(begin.statement, "BEGIN")
+    assert_eq(commit.statement, "COMMIT")
+    assert_eq(begin.parent_span_id, Some(parent.span_id))
+    assert_eq(commit.parent_span_id, Some(parent.span_id))
+}
+
 fn test_otlp_exporter() -> void {
     let emitted = Mutex[i64].create(0)
     defer emitted.destroy()
@@ -239,6 +258,7 @@ fn main() -> i64 {
     test_threshold()
     let parent = test_traceparent()
     test_observer(parent)
+    test_transaction_trace(parent)
     test_otlp_exporter()
     println("x.obs PASS")
     return 0

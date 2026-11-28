@@ -9,7 +9,7 @@ import rows
 import commands
 import response
 
-import x.sql.{SqlHook, SqlObserver, SqlHookError, sql_finish_exec}
+import x.sql.{SqlHook, SqlObserver, SqlHookError, sql_finish_exec, sql_finish_exec_status}
 import std.text.{byte_at, starts_with}
 import std.bytes.{ByteBuffer}
 import std.collections.{Vec}
@@ -91,6 +91,14 @@ impl PgClient {
     pub fn rollback(self) -> Result[void, PgError] { return self.simple_control("ROLLBACK") }
 
     fn simple_control(self, sql: String) -> Result[void, PgError] {
+        if let Some(observer) = self.observer {
+            let start = observer.start("postgresql", "exec", sql, 0, self.observed_wait_ns)
+            return sql_finish_exec_status[PgError](observer, start, self.simple_control_raw(sql), pg_hook_error)
+        }
+        return self.simple_control_raw(sql)
+    }
+
+    fn simple_control_raw(self, sql: String) -> Result[void, PgError] {
         let conn = try self.slot.acquire()
         defer self.slot.release()
         return conn.control(sql)

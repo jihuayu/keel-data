@@ -293,7 +293,8 @@ impl[C, E] SqlPoolState[C, E] {
     fn depth(self, counters: PoolCounters) -> SqlPoolDepth {
         return SqlPoolDepth {
             id: self.identity.address() as u64, opened_at_ns: self.opened_at_ns, revision: counters.revision,
-            name: self.config.pool_name, driver: self.config.driver,
+            name: if self.config.pool_name == "" { self.config.driver } else { self.config.pool_name },
+            driver: self.config.driver,
             stats: PoolStats {
                 active: counters.active, idle: counters.idle, waiting: counters.waiting, max_size: self.config.max_size,
             },

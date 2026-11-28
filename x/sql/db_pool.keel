@@ -88,6 +88,14 @@ impl DbPool {
         return open_db_pool[M](driver, manager, config)
     }
 
+    // Use a request-local pool handle with the same physical pool. Only
+    // execution and transaction events from this copy inherit the parent.
+    pub fn with_trace_parent(self, parent: SqlTraceContext) -> DbPool {
+        let mut pool = self
+        if let Some(observer) = self.observer { pool.observer = Some(observer.with_parent(parent)) }
+        return pool
+    }
+
     pub fn acquire(self) -> Result[DbConn, DbErr] {
         let lease = self.inner.acquire() catch |error| { return Err(db_pool_error(error)) }
         return Ok(DbConn { lease: lease })
@@ -160,6 +168,28 @@ impl DbPool {
         return Ok(affected)
     }
 
+    fn control(self, lease: Pooled[i64, DbErr], connection: i64, action: DbTxAction) -> Result[void, DbErr] {
+        if let Some(observer) = self.observer {
+            let sql = match action {
+                DbTxAction.Begin => "BEGIN",
+                DbTxAction.Commit => "COMMIT",
+                DbTxAction.Rollback => "ROLLBACK",
+            }
+            let start = observer.start(self.system, "exec", sql, 0, Some(lease.pool_wait_ns()))
+            return sql_finish_exec_status[DbErr](observer, start, self.control_raw(connection, action), db_hook_error)
+        }
+        return self.control_raw(connection, action)
+    }
+
+    fn control_raw(self, connection: i64, action: DbTxAction) -> Result[void, DbErr] {
+        let driver = self.driver
+        return match action {
+            DbTxAction.Begin => driver.begin(connection),
+            DbTxAction.Commit => driver.commit(connection),
+            DbTxAction.Rollback => driver.rollback(connection),
+        }
+    }
+
     pub fn close(self) -> Result[void, DbErr] {
         self.inner.close() catch |error| { return Err(db_pool_error(error)) }
         return Ok(void)
@@ -188,6 +218,8 @@ fn db_slot_handle(slot: PoolSlot[i64]) -> i64 {
     }
 }
 
+enum DbTxAction { Begin, Commit, Rollback, }
+
 // The transaction exclusively owns its lease until commit, rollback, or close.
 pub struct DbTx {
     pool: DbPool,
@@ -200,8 +232,7 @@ impl DbTx {
         defer state.leave()
         let lease = state.acquire() catch |error| { return Err(db_pool_error(error)) }
         let slot = state.checkout(lease) catch |error| { return Err(db_pool_error(error)) }
-        let driver = pool.driver
-        driver.begin(db_slot_handle(slot)) catch |error| {
+        pool.control(lease, db_slot_handle(slot), DbTxAction.Begin) catch |error| {
             state.finish(lease.slot_index, slot, SqlRecycleReason.Explicit)
             return Err(error)
         }
@@ -224,9 +255,8 @@ impl DbTx {
         defer state.leave()
         let slot = state.checkout(self.lease) catch |error| { return Err(db_lease_error(error, true)) }
         let handle = db_slot_handle(slot)
-        let driver = self.pool.driver
-        let result = if commit { driver.commit(handle) } else { driver.rollback(handle) }
-        result catch |error| {
+        let action = if commit { DbTxAction.Commit } else { DbTxAction.Rollback }
+        self.pool.control(self.lease, handle, action) catch |error| {
             state.finish(self.lease.slot_index, slot, SqlRecycleReason.Explicit)
             return Err(error)
         }

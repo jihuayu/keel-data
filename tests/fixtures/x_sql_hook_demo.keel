@@ -6,6 +6,7 @@ import x.mysql
 import x.sqlite
 import x.redis
 import std.bytes.{Bytes, ByteBuffer}
+import std.collections.{Vec}
 import std.encoding.{ByteString, hex_decode}
 import std.net.{TcpListener, TcpStream}
 import std.sync.{Mutex}
@@ -289,7 +290,7 @@ fn exercise_hook_mysql(port: i64, observer: SqlObserver) -> void {
 fn serve_hook_redis(listener: TcpListener) -> void {
     let mut peer = checked(listener.accept(), "accept hook Redis client")
     defer peer.close()
-    resp_exchange(peer, "*3\r\n$4\r\nAUTH\r\n$5\r\nalice\r\n$12\r\nprivate-data\r\n", "+OK\r\n")
+    resp_exchange(peer, "*3\r\n$4\r\naUtH\r\n$5\r\nalice\r\n$12\r\nprivate-data\r\n", "+OK\r\n")
     resp_exchange(peer, "*1\r\n$4\r\nPING\r\n", "-ERR private-data\r\n")
 }
 
@@ -299,7 +300,14 @@ fn exercise_hook_redis(port: i64, observer: SqlObserver) -> void {
     let lease = checked(pool.acquire(), "acquire Redis lease")
     assert_msg(match pool.acquire() { Err(PoolErr[RedisErr].AcquireTimeout) => true, _ => false }, "Redis queue timeout")
     checked(pool.with_conn[void](lease, |client| {
-        checked(client.auth_user("alice", "private-data"), "Redis AUTH")
+        let args = Vec[RedisArg].create()
+        defer args.destroy()
+        args.push(RedisArg.Text("aUtH"))
+        args.push(RedisArg.Text("alice"))
+        args.push(RedisArg.Text("private-data"))
+        let reply = checked(client.command(args), "Redis AUTH")
+        defer reply.destroy()
+        assert_eq(reply.data(), RedisValue.Simple("OK"))
         assert_msg(match client.ping() { Err(RedisErr.Server(_)) => true, _ => false }, "Redis server error")
     }), "use Redis lease")
     checked(pool.release(lease), "discard Redis session after AUTH")
