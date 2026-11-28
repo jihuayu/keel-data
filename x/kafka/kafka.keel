@@ -12,6 +12,7 @@ import broker_pool
 import accumulator
 import producer
 import txn
+import fetch
 
 import std.bytes.{ByteBuffer}
 import std.collections.{Vec}
@@ -349,49 +350,15 @@ impl KafkaSession {
         }
         try self.route(try self.leader(topic, partition))
         let version = try self.version(1, 4, 11)
-        let body = try buffer(64)
-        defer body.destroy()
-        try integer(body, -1, 4)
-        try integer(body, wait, 4)
-        try integer(body, 1, 4)
-        try integer(body, bytes, 4)
-        try put(body, 0)
-        if version >= 7 {
-            try integer(body, 0, 4)
-            try integer(body, -1, 4)
+        let request = KafkaPartitionFetch {
+            topic: topic, partition: partition, offset: offset, bytes: bytes, wait: wait,
+            isolation: KafkaIsolationLevel.ReadUncommitted,
         }
-        try integer(body, 1, 4)
-        try string(body, topic, false)
-        try integer(body, 1, 4)
-        try integer(body, partition as i64, 4)
-        if version >= 9 { try integer(body, -1, 4) }
-        try integer(body, offset, 8)
-        if version >= 5 { try integer(body, -1, 8) }
-        try integer(body, bytes, 4)
-        if version >= 7 { try integer(body, 0, 4) }
-        if version >= 11 { try string(body, "", false) }
+        let body = try partition_fetch_body(request, version)
+        defer body.destroy()
         let reply = try self.exchange(1, version, false, body)
         defer reply.destroy()
-        let r = try kafka_response_body(reply, false)
-        defer r.destroy()
-        try r.skip(4)
-        if version >= 7 {
-            try check_broker(try r.i16())
-            try r.skip(4)
-        }
-        try single_partition(r, topic, partition)
-        try check_broker(try r.i16())
-        try r.skip(16)
-        if version >= 5 { try r.skip(8) }
-        try r.skip(16 * (try r.count(false, true)))
-        if version >= 11 { try r.skip(4) }
-        let size = try r.i32()
-        let records = try OwnedVec[KafkaRecord].create(0)
-        let next = parse_fetch_records(r, records, topic, partition, offset, size) catch |error| {
-            destroy_kafka_records(records.items)
-            return Err(error)
-        }
-        return Ok(KafkaFetchResult { records: records.items, next_offset: next })
+        return read_partition_fetch(reply, request, version)
     }
 
     fn list_offsets_retry(self, topic: String, partition: i32, timestamp: i64) -> Result[KafkaOffset, KafkaError] {
@@ -505,14 +472,4 @@ fn single_partition(r: KafkaWireReader, topic: String, partition: i32) -> Result
         return Err(protocol("Kafka response did not match requested partition"))
     }
     return Ok(void)
-}
-
-fn parse_fetch_records(r: KafkaWireReader, records: OwnedVec[KafkaRecord], topic: String,
-                       partition: i32, offset: i64, size: i32) -> Result[i64, KafkaError] {
-    let next = if size == -1 { offset } else {
-        let batches = try r.sub(size as i64)
-        try read_batches(batches, records, topic, partition, offset, true)
-    }
-    try r.finish()
-    return Ok(next)
 }

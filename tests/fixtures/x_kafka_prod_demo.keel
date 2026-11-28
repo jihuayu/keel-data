@@ -137,8 +137,9 @@ fn mock_request(stream: TcpStream) -> Result[ByteBuffer, NetErr] {
 fn mock_versions(out: ByteBuffer, version: i64) -> void {
     require(version == 3, "flexible ApiVersions")
     number(out, 0, 2)
-    number(out, 12, 1)
+    number(out, 13, 1)
     mock_api(out, 0, 3)
+    mock_api(out, 1, 4)
     mock_api(out, 3, 1)
     mock_api(out, 10, 1)
     mock_api(out, 18, 3)
@@ -343,6 +344,68 @@ fn mock_produce_ack(out: ByteBuffer, code: i64, offset: i64) -> void {
     number(out, 0, 4)
 }
 
+fn patch_number(out: ByteBuffer, at: i64, value: i64, width: i64) -> void {
+    for index in 0..width {
+        let shift = ((width - index - 1) * 8) as u64
+        out.set(at + index, ((value as u64) >> shift) as u8) catch |_| { require(false, "patch mock RecordBatch") }
+    }
+}
+
+fn mock_fetch_batch(out: ByteBuffer, offset: i64, attributes: i64, value: String) -> void {
+    let headers = Vec[KafkaHeader].create()
+    defer headers.destroy()
+    let records = Vec[KafkaProduceRecord].create()
+    defer records.destroy()
+    let bytes = owned(value)
+    defer bytes.destroy()
+    let marker = owned("")
+    defer marker.destroy()
+    number(marker, 0, 4)
+    records.push(KafkaProduceRecord {
+        topic: "events", partition: 0, key: if attributes & 32 != 0 { Some(marker) } else { None },
+        value: Some(bytes), headers: headers,
+    })
+    let id = KafkaProducerId { id: 999, epoch: 1 }
+    let encoded = encode_kafka_batch(records, KafkaCompression.None, id, offset as i32, 0) catch |error| {
+        require(false, error.message)
+        return
+    }
+    defer encoded.destroy()
+    patch_number(encoded, 0, offset, 8)
+    patch_number(encoded, 21, attributes, 2)
+    let payload = copy(encoded, 21, encoded.len())
+    defer payload.destroy()
+    patch_number(encoded, 17, kafka_crc32c(payload) as i64, 4)
+    out.append_bytes(encoded) catch |_| { require(false, "append mock RecordBatch") }
+}
+
+fn mock_fetch(out: ByteBuffer, req: ByteBuffer, start: i64, version: i64, broker: i64) -> void {
+    require(version == 4 && broker == 1 && word(req, start + 33, 4) == 0, "Fetch reached the partition leader")
+    let isolation = word(req, start + 16, 1)
+    require(isolation == 0 || isolation == 1, "Fetch isolation level")
+    let offset = word(req, start + 37, 8)
+    number(out, 0, 4)
+    number(out, 1, 4)
+    text(out, "events")
+    number(out, 1, 4)
+    number(out, 0, 4)
+    number(out, 0, 2)
+    number(out, 4, 8)
+    number(out, 3, 8)
+    if isolation == 1 && offset <= 1 {
+        number(out, 1, 4)
+        number(out, 999, 8)
+        number(out, 0, 8)
+    } else { number(out, -1, 4) }
+    let batches = owned("")
+    defer batches.destroy()
+    if offset <= 0 { mock_fetch_batch(batches, 0, 16, "aborted") }
+    if offset <= 1 { mock_fetch_batch(batches, 1, 48, "") }
+    if offset <= 2 { mock_fetch_batch(batches, 2, 16, "committed") }
+    if offset <= 3 { mock_fetch_batch(batches, 3, 16, "open transaction") }
+    field(out, batches)
+}
+
 fn mock_connection(mock: KafkaProdMock, mut stream: TcpStream, broker: i64) -> Result[void, NetErr] {
     defer stream.close()
     let mut held_id = -1
@@ -367,6 +430,7 @@ fn mock_connection(mock: KafkaProdMock, mut stream: TcpStream, broker: i64) -> R
             26 => { mock_end_txn(mock, out, request, start, broker) },
             28 => { mock_txn_commit_offsets(mock, out, request, start, broker) },
             0 => { if !mock_produce(mock, broker, out, request, start, version) { return Ok(void) } },
+            1 => { mock_fetch(out, request, start, version, broker) },
             60 => {
                 require(broker == 2, "multiplex request routed by broker ID")
                 let value = word(request, start, 4)
@@ -557,6 +621,23 @@ fn transaction_records(producer: AsyncProducer) -> Result[void, KafkaError] {
     return Ok(void)
 }
 
+fn exercise_isolation(mock: KafkaProdMock) -> Result[void, KafkaError] {
+    let mut cfg = KafkaPoolConfig.create()
+    defer cfg.destroy()
+    cfg.client.request_timeout_ms = 1000
+    let pool = try KafkaBrokerPool.connect("127.0.0.1", mock.first.port, cfg)
+    defer pool.close()
+    let committed = try pool.fetch("events", 0, 0, 8192, 0, KafkaIsolationLevel.ReadCommitted)
+    defer committed.destroy()
+    require(committed.records.len() == 1 && committed.records.iter_get(0).offset == 2 &&
+            committed.next_offset == 3, "read-committed skips aborted data, control batches, and unstable offsets")
+    let uncommitted = try pool.fetch("events", 0, 0, 8192, 0, KafkaIsolationLevel.ReadUncommitted)
+    defer uncommitted.destroy()
+    require(uncommitted.records.len() == 3 && uncommitted.records.iter_get(0).offset == 0 &&
+            uncommitted.records.iter_get(1).offset == 2 && uncommitted.next_offset == 4, "read-uncommitted delivers data and skips control records")
+    return Ok(void)
+}
+
 fn stop_listener(listener: TcpListener) -> void {
     let mut wake = TcpStream.connect("127.0.0.1", listener.port) catch |_| {
         require(false, "wake mock accept loop")
@@ -585,6 +666,7 @@ fn main() -> i64 {
     require(state.get().next_sequence == 5 && state.get().producer_requests == 6, "close drained all records with bounded retries")
     exercise_transactions(mock) catch |error| { require(false, error.message) }
     require(state.get().txn_commits == 1 && state.get().txn_aborts == 1 && state.get().txn_touches == 2, "EOS commit and abort completed")
+    exercise_isolation(mock) catch |error| { require(false, error.message) }
     let _stopped = state.update(|prev| { let mut s = prev; s.stopping = true; s })
     stop_listener(first)
     stop_listener(second)

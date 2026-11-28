@@ -167,7 +167,18 @@ fn read_records(r: KafkaWireReader, records: OwnedVec[KafkaRecord], topic: Strin
     return r.finish()
 }
 
-fn read_batch(r: KafkaWireReader, records: OwnedVec[KafkaRecord], topic: String, partition: i32, first: i64) -> Result[i64, KafkaError] {
+struct KafkaAbortedTransaction {
+    producer: i64,
+    first: i64,
+}
+
+struct KafkaFetchVisibility {
+    aborted: Vec[KafkaAbortedTransaction],
+    stable_offset: i64,
+}
+
+fn read_batch(r: KafkaWireReader, records: OwnedVec[KafkaRecord], topic: String, partition: i32,
+              first: i64, visibility: Option[KafkaFetchVisibility]) -> Result[i64, KafkaError] {
     let base = try r.i64()
     let batch = try r.sub((try r.i32()) as i64)
     try batch.skip(4)
@@ -179,12 +190,30 @@ fn read_batch(r: KafkaWireReader, records: OwnedVec[KafkaRecord], topic: String,
     let attributes = try batch.i16()
     let codec = try compression_from(attributes)
     let last_delta = try batch.i32()
-    try batch.skip(30)
+    try batch.skip(16)
+    let producer = try batch.i64()
+    try batch.skip(6)
     let count = try batch.i32()
     if base < 0 || last_delta < 0 || base >= 9223372036854775807 - last_delta as i64 {
         return Err(protocol("invalid Kafka batch offsets"))
     }
     let next_offset = base + last_delta as i64 + 1
+    if let Some(policy) = visibility {
+        if policy.stable_offset >= 0 && next_offset > policy.stable_offset {
+            try batch.skip(batch.remaining())
+            return Ok(first)
+        }
+        if attributes & 16 != 0 && aborted_batch(policy.aborted, producer, next_offset - 1) {
+            if attributes & 32 == 0 {
+                try batch.skip(batch.remaining())
+                return Ok(next_offset)
+            }
+            if try aborted_marker(batch, codec, count) {
+                clear_aborted_batches(policy.aborted, producer, next_offset - 1)
+            }
+            return Ok(next_offset)
+        }
+    }
     if attributes & 32 != 0 {
         try batch.skip(batch.remaining())
     } else if codec == KafkaCompression.None {
@@ -201,8 +230,49 @@ fn read_batch(r: KafkaWireReader, records: OwnedVec[KafkaRecord], topic: String,
     return Ok(next_offset)
 }
 
+fn aborted_batch(aborted: Vec[KafkaAbortedTransaction], producer: i64, last: i64) -> bool {
+    for index in 0..aborted.len() {
+        let item = aborted.iter_get(index)
+        if item.producer == producer && item.first <= last { return true }
+    }
+    return false
+}
+
+fn clear_aborted_batches(aborted: Vec[KafkaAbortedTransaction], producer: i64, last: i64) -> void {
+    let mut index = aborted.len()
+    while index > 0 {
+        index -= 1
+        let item = aborted.iter_get(index)
+        if item.producer == producer && item.first <= last { let _removed = aborted.swap_remove(index) }
+    }
+}
+
+fn aborted_marker(batch: KafkaWireReader, codec: KafkaCompression, count: i32) -> Result[bool, KafkaError] {
+    if count < 1 { return Err(protocol("empty Kafka control batch")) }
+    if codec == KafkaCompression.None { return read_abort_marker(batch) }
+    let compressed = try batch.copy(batch.remaining())
+    defer compressed.destroy()
+    let data = try kafka_decompress(codec, compressed)
+    defer data.destroy()
+    let reader = try KafkaWireReader.create(data)
+    defer reader.destroy()
+    return read_abort_marker(reader)
+}
+
+fn read_abort_marker(batch: KafkaWireReader) -> Result[bool, KafkaError] {
+    let record = try batch.sub(try batch.signed(32))
+    try record.skip(1)
+    let _timestamp = try record.signed(64)
+    let _offset = try record.signed(32)
+    let key = try record.sub(try record.signed(32))
+    try key.skip(2)
+    let marker = try key.i16()
+    try batch.skip(batch.remaining())
+    return Ok(marker == 0)
+}
+
 fn read_batches(r: KafkaWireReader, records: OwnedVec[KafkaRecord], topic: String, partition: i32,
-                first: i64, allow_incomplete: bool) -> Result[i64, KafkaError] {
+                first: i64, allow_incomplete: bool, visibility: Option[KafkaFetchVisibility]) -> Result[i64, KafkaError] {
     let mut next_offset = first
     while r.remaining() > 0 {
         // Fetch can end with a partial batch under the requested byte limit.
@@ -210,7 +280,7 @@ fn read_batches(r: KafkaWireReader, records: OwnedVec[KafkaRecord], topic: Strin
             try r.skip(r.remaining())
             break
         }
-        let end = try read_batch(r, records, topic, partition, first)
+        let end = try read_batch(r, records, topic, partition, first, visibility)
         if end > next_offset { next_offset = end }
     }
     return Ok(next_offset)
@@ -226,7 +296,7 @@ pub fn decode_kafka_batches(input: ByteBuffer, topic: String, partition: i32, fi
     let r = try KafkaWireReader.create(input)
     defer r.destroy()
     let records = try OwnedVec[KafkaRecord].create(0)
-    let _next = read_batches(r, records, topic, partition, first, false) catch |error| {
+    let _next = read_batches(r, records, topic, partition, first, false, None) catch |error| {
         destroy_kafka_records(records.items)
         return Err(error)
     }
