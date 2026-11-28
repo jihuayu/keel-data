@@ -121,7 +121,7 @@ fn nats_tls_read_info_line(mut stream: TcpStream) -> Result[String, NatsTlsError
             if consumed != out.len() {
                 return Err(nats_tls_protocol("unexpected plaintext after NATS INFO"))
             }
-            if newline == 0 || out.at(newline - 1) != Some(13 as u8) {
+            if consumed < 2 || out.at(consumed - 2) != Some(13 as u8) {
                 return Err(nats_tls_protocol("expected NATS INFO CRLF"))
             }
             let text = out.to_str() catch |error| { return Err(nats_tls_bytes(error)) }

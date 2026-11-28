@@ -10,6 +10,7 @@ import x.nats.{NatsConfig}
 
 import std.bytes.{Bytes, ByteBuffer}
 import std.fmt.{fmt_i64}
+import std.io.{Reactor}
 import std.net.{NetErr, TcpListener, TcpStream, tcp_listen_loopback}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
 import std.text.scan.{starts_with}
@@ -167,9 +168,17 @@ fn broker(mut listener: TcpListener, cert: String, key: String,
         tcp.close()
         return Ok(void)
     }
-    try tcp_send(tcp, "INFO {\"server_id\":\"fixture\",\"max_payload\":1024," ++
-        "\"tls_required\":true,\"headers\":true}\r\n",
-    )
+    let greeting = "INFO {\"server_id\":\"fixture\",\"max_payload\":1024," ++
+        "\"tls_required\":true,\"headers\":true}\r"
+    if mode == 6 {
+        try tcp_send(tcp, greeting)
+        let reactor = Reactor.create()
+        defer reactor.destroy()
+        reactor.sleep_ns(100000000) catch |_| { return Err(NetErr.IoFailed) }
+        try tcp_send(tcp, "\n")
+    } else {
+        try tcp_send(tcp, greeting ++ "\n")
+    }
     let deadline = monotonic_now_ns() + 8000000000
     let tls = TlsStream.accept(tcp, TlsServerConfig {
         cert_file: cert, key_file: key, deadline_ns: deadline as u64,
@@ -417,7 +426,7 @@ fn main() -> i64 {
         return 7
     }
     client_initiated_close() catch |error| {
-        require(false, "client-initiated TLS close: " ++ error_label(error))
+        require(false, "split INFO CRLF and client-initiated TLS close: " ++ error_label(error))
         return 8
     }
     println("NATS TLS broker PASS")
