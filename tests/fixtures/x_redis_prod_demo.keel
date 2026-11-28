@@ -1,7 +1,7 @@
 //! Redis production features against scripted RESP peers.
 
 import x.redis
-import std.bytes.{Bytes}
+import std.bytes.{Bytes, ByteBuffer}
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
 import std.net.{TcpListener, TcpStream}
@@ -36,6 +36,10 @@ fn read_wire(peer: TcpStream, want: String) -> void {
 fn send_wire(peer: TcpStream, response: String) -> void {
     let bytes = checked(Bytes.owned_from_str(response), "encode RESP reply")
     defer bytes.destroy()
+    send_buffer(peer, bytes)
+}
+
+fn send_buffer(peer: TcpStream, bytes: ByteBuffer) -> void {
     let mut offset = 0
     while offset < bytes.len() {
         let tail = checked(bytes.slice_owned(offset, bytes.len()), "copy reply tail")
@@ -301,6 +305,169 @@ fn exercise_sentinel(tasks: TaskMgr) -> void {
     assert_eq(scope.join(), 0)
 }
 
+fn scan_request(command: String, cursor: String) -> String {
+    let start = if command == "SCAN" { "*6\r\n" ++ bulk(command) }
+        else { "*7\r\n" ++ bulk(command) ++ bulk("collection") }
+    return start ++ bulk(cursor) ++ bulk("MATCH") ++ bulk("prefix:*") ++ bulk("COUNT") ++ bulk("7")
+}
+
+fn scan_response(cursor: String, items: String) -> String { return "*2\r\n" ++ bulk(cursor) ++ items }
+
+fn serve_scans(listener: TcpListener) -> void {
+    let mut peer = checked(listener.accept(), "accept SCAN client")
+    defer peer.close()
+    let max_cursor = "18446744073709551615"
+    for command in ["SCAN", "HSCAN", "SSCAN", "ZSCAN"] {
+        let first = if command == "HSCAN" { "*4\r\n" ++ bulk("prefix:first") ++ bulk("one") ++ bulk("prefix:extra") ++ bulk("extra") }
+            else if command == "ZSCAN" { "*2\r\n" ++ bulk("prefix:first") ++ bulk("-1.25e+3") }
+            else { "*1\r\n" ++ bulk("prefix:first") }
+        exchange(peer, scan_request(command, "0"), scan_response(max_cursor, first))
+        if command == "SCAN" {
+            exchange(peer, scan_request(command, max_cursor), scan_response("18446744073709551616", "*0\r\n"))
+        }
+        exchange(peer, scan_request(command, max_cursor), scan_response("19", "*0\r\n"))
+        if command == "HSCAN" {
+            exchange(peer, scan_request(command, "19"), scan_response("0", "*1\r\n" ++ bulk("unpaired")))
+            read_wire(peer, scan_request(command, "19"))
+            let binary = checked(Bytes.owned_from_str(scan_response("0", "*2\r\n" ++ bulk("prefix:last") ++ "$1\r\n")), "build binary scan reply")
+            defer binary.destroy()
+            checked(binary.push_byte(0), "append binary HSCAN value")
+            checked(binary.append_str("\r\n"), "end binary HSCAN value")
+            send_buffer(peer, binary)
+        } else {
+            let last = if command == "ZSCAN" { "*2\r\n" ++ bulk("prefix:last") ++ ",inf\r\n" }
+                else { "*1\r\n" ++ bulk("prefix:last") }
+            exchange(peer, scan_request(command, "19"), scan_response("0", last))
+        }
+    }
+    exchange(peer, "*2\r\n" ++ bulk("SCAN") ++ bulk("0"), scan_response("0", "*0\r\n"))
+    expect_eof(peer)
+}
+
+fn assert_bulk(value: RedisValue, text: String) -> void {
+    if let RedisValue.Bulk(bytes) = value {
+        assert_eq(checked(bytes.to_str(), "decode scanned string"), text)
+    } else {
+        assert_msg(false, "expected a bulk string in scan")
+    }
+}
+
+fn assert_scan_item(batch: RedisScanBatch, kind: RedisScanKind, last: bool) -> void {
+    let expected = if last { "prefix:last" } else { "prefix:first" }
+    assert_eq(batch.len(), if !last && scan_hash(kind) { 2 } else { 1 })
+    match batch.get(0) {
+        Some(RedisScanItem.Key(key)) => {
+            assert_msg(kind == RedisScanKind.Keys, "SCAN yields keys")
+            assert_bulk(key, expected)
+        },
+        Some(RedisScanItem.Member(member)) => {
+            assert_msg(match kind { RedisScanKind.Set(_) => true, _ => false }, "SSCAN yields members")
+            assert_bulk(member, expected)
+        },
+        Some(RedisScanItem.FieldValue(field, value)) => {
+            assert_msg(scan_hash(kind), "HSCAN yields field and value pairs")
+            assert_bulk(field, expected)
+            if last {
+                if let RedisValue.Bulk(bytes) = value {
+                    assert_eq(bytes.len(), 1)
+                    assert_eq(bytes.at(0), Some(0 as u8))
+                } else { assert_msg(false, "HSCAN preserves binary values") }
+            } else {
+                assert_bulk(value, "one")
+                if let Some(RedisScanItem.FieldValue(extra, extra_value)) = batch.get(1) {
+                    assert_bulk(extra, "prefix:extra")
+                    assert_bulk(extra_value, "extra")
+                } else { assert_msg(false, "read second HSCAN pair") }
+            }
+        },
+        Some(RedisScanItem.MemberScore(member, score)) => {
+            assert_msg(match kind { RedisScanKind.SortedSet(_) => true, _ => false }, "ZSCAN yields member and score pairs")
+            assert_bulk(member, expected)
+            if last { assert_eq(score, RedisValue.Double("inf")) }
+            else { assert_bulk(score, "-1.25e+3") }
+        },
+        None => { assert_msg(false, "missing scan item") },
+    }
+    if let Some(_) = batch.get(batch.len()) { assert_msg(false, "scan batch bounds") }
+}
+
+fn scan_hash(kind: RedisScanKind) -> bool {
+    return match kind { RedisScanKind.Hash(_) => true, _ => false }
+}
+
+fn expect_scan_error(iter: RedisScanIter) -> void {
+    match iter.next_batch() {
+        Err(error) => { assert_eq(error, RedisErr.Protocol) },
+        Ok(Some(batch)) => {
+            batch.destroy()
+            assert_msg(false, "reject malformed scan batch")
+        },
+        Ok(None) => { assert_msg(false, "scan ended early") },
+    }
+}
+
+fn scan_page(iter: RedisScanIter) -> RedisScanBatch {
+    let page = checked(iter.next_batch(), "fetch scan page") orelse { return fail_fixture[RedisScanBatch]("missing scan page") }
+    return page
+}
+
+fn expect_scan_done(iter: RedisScanIter) -> void {
+    if let Some(batch) = checked(iter.next_batch(), "fetch exhausted scan") {
+        batch.destroy()
+        assert_msg(false, "return None once the last page was read")
+    }
+}
+
+fn exercise_scans(tasks: TaskMgr) -> void {
+    let mut listener = listen()
+    defer listener.close()
+    let scope = TaskScope.create(tasks, monotonic_now_ns() + 5000000000)
+    defer scope.destroy()
+    checked(scope.spawn(move || serve_scans(listener)), "spawn SCAN peer")
+    let client = checked(RedisClient.connect("127.0.0.1", listener.port), "connect SCAN client")
+    defer client.close()
+    let mut options = RedisScanOptions.create()
+    options.match_pattern = Some(RedisArg.Text("prefix:*"))
+    options.count = Some(0)
+    assert_msg(match RedisScanIter.create(client, RedisScanKind.Keys, options) {
+        Err(RedisErr.Protocol) => true,
+        _ => false,
+    }, "reject nonpositive SCAN COUNT")
+    options.count = Some(7)
+    let key = RedisArg.Text("collection")
+    for kind in [RedisScanKind.Keys, RedisScanKind.Hash(key), RedisScanKind.Set(key), RedisScanKind.SortedSet(key)] {
+        let iter = checked(RedisScanIter.create(client, kind, options), "create scan iterator")
+        defer iter.destroy()
+        {
+            let first = scan_page(iter)
+            defer first.destroy()
+            assert_scan_item(first, kind, false)
+        }
+        if kind == RedisScanKind.Keys { expect_scan_error(iter) }
+        {
+            let empty = scan_page(iter)
+            defer empty.destroy()
+            assert_eq(empty.len(), 0)
+        }
+        if scan_hash(kind) { expect_scan_error(iter) }
+        let last = scan_page(iter)
+        defer last.destroy()
+        assert_scan_item(last, kind, true)
+        expect_scan_done(iter)
+    }
+    // A disposed iterator that never fetched a page sends no requests.
+    let unused = checked(RedisScanIter.create(client, RedisScanKind.SortedSet(key), options), "create unused scan")
+    unused.destroy()
+    let iter = checked(RedisScanIter.create(client, RedisScanKind.Keys, RedisScanOptions.create()), "create empty scan")
+    defer iter.destroy()
+    let last = scan_page(iter)
+    defer last.destroy()
+    assert_eq(last.len(), 0)
+    expect_scan_done(iter)
+    client.close()
+    assert_eq(scope.join(), 0)
+}
+
 fn fd_count() -> i64 {
     let mut open = 0
     for fd in 0..1024 { if unsafe { fcntl(fd as i32, 1) } >= 0 { open += 1 } }
@@ -312,6 +479,7 @@ fn exercise() -> void {
     defer tasks.destroy()
     exercise_cluster(tasks)
     exercise_sentinel(tasks)
+    exercise_scans(tasks)
 }
 
 fn main() -> i64 {
