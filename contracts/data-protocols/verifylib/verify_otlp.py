@@ -141,11 +141,13 @@ def _wire_semantics(signal: str, data: bytes) -> dict[str, Any]:
     scope_container = pb.parse(_required_bytes(envelope, 2, {"traces": "scope_spans", "metrics": "scope_metrics", "logs": "scope_logs"}[signal]))
     scope_value = _scope(_required_bytes(scope_container, 1, "scope"))
     schema_url = pb.required_string(envelope, 3, "schema_url")
+    scope_schema_url = pb.required_string(scope_container, 3, "scope_schema_url")
 
     semantic: dict[str, Any] = {
         "resource": resource,
         "scope": scope_value,
         "schema_url": schema_url,
+        "scope_schema_url": scope_schema_url,
     }
     if signal == "traces":
         span = pb.parse(_repeated_bytes(scope_container, 2)[0])
@@ -214,6 +216,7 @@ def _json_semantics(signal: str, value: dict[str, Any]) -> dict[str, Any]:
         "resource": envelope["resource"]["attributes"],
         "scope": scope_container["scope"],
         "schema_url": envelope["schemaUrl"],
+        "scope_schema_url": scope_container["schemaUrl"],
     }
     if signal == "traces":
         span = scope_container["spans"][0]
@@ -258,6 +261,10 @@ def _assert_same_semantics(wire: dict[str, Any], json_value: dict[str, Any], sig
     require(wire["resource"] == json_value["resource"], f"OTLP {signal}: HTTP JSON and protobuf resources differ")
     require(wire["scope"] == json_value["scope"], f"OTLP {signal}: HTTP JSON and protobuf scopes differ")
     require(wire["schema_url"] == json_value["schema_url"], f"OTLP {signal}: schema URLs differ")
+    require(
+        wire["scope_schema_url"] == json_value["scope_schema_url"],
+        f"OTLP {signal}: scope schema URLs differ",
+    )
     left = wire["payload"]
     right = json_value["payload"]
     if signal == "metrics":
@@ -382,6 +389,10 @@ def _verify_fixtures() -> tuple[int, int]:
         require(
             wire_values[signal]["schema_url"] == "https://opentelemetry.io/schemas/1.25.0",
             f"OTLP {signal}: schema URL differs",
+        )
+        require(
+            wire_values[signal]["scope_schema_url"] == "https://opentelemetry.io/schemas/1.25.0",
+            f"OTLP {signal}: scope schema URL differs",
         )
 
     responses = load_json(OTLP / "fixtures" / "responses.json")

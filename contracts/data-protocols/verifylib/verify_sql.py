@@ -50,6 +50,24 @@ def _find_column(table: dict[str, Any], name: str) -> dict[str, Any]:
     raise ContractError(f"SQL drift: column {table['name']}.{name} does not exist")
 
 
+def _require_indexable(
+    dialect: str,
+    table: str,
+    column: dict[str, Any],
+    constraint: str,
+) -> None:
+    if dialect != "mysql":
+        return
+    native_type = column["native_type"].upper()
+    if re.match(r"^(?:TINY|MEDIUM|LONG)?(?:TEXT|BLOB)\b", native_type) or re.match(
+        r"^JSON\b", native_type
+    ):
+        raise ContractError(
+            f"SQL {dialect}.{table}: {constraint} column {column['name']} uses "
+            f"{column['native_type']!r}, which requires an index prefix; use a bounded type"
+        )
+
+
 def _refresh_digest(snapshot: dict[str, Any]) -> None:
     body = {name: value for name, value in snapshot.items() if name != "snapshot_digest"}
     snapshot["snapshot_digest"] = sha256_json(body)
@@ -129,12 +147,15 @@ def _snapshots(
                 )
             for name in table["primary_key"]:
                 require(name in columns, f"SQL {dialect}.{table['name']}: primary-key column {name} is missing")
+                _require_indexable(dialect, table["name"], columns[name], "primary-key")
             for group in table["unique"]:
                 for name in group:
                     require(name in columns, f"SQL {dialect}.{table['name']}: unique column {name} is missing")
+                    _require_indexable(dialect, table["name"], columns[name], "unique")
             for index in table["indexes"]:
                 for name in index["columns"]:
                     require(name in columns, f"SQL {dialect}.{table['name']}: index column {name} is missing")
+                    _require_indexable(dialect, table["name"], columns[name], "index")
             for foreign_key in table["foreign_keys"]:
                 local = [_find_column(table, name) for name in foreign_key["columns"]]
                 target_table = _find_table(snapshot, foreign_key["references"]["table"])
@@ -161,6 +182,17 @@ def _refs(query: dict[str, Any]) -> set[tuple[str, str]]:
         if "binds_to" in parameter:
             refs.add((parameter["binds_to"]["table"], parameter["binds_to"]["column"]))
     return refs
+
+
+def _outer_join_tables(sql: str) -> set[str]:
+    return {
+        match.group(1).lower()
+        for match in re.finditer(
+            r"\bLEFT\s+(?:OUTER\s+)?JOIN\s+([A-Za-z_][A-Za-z0-9_]*)",
+            sql,
+            re.IGNORECASE,
+        )
+    }
 
 
 def _queries(
@@ -193,6 +225,7 @@ def _queries(
         normalized: dict[str, str] = {}
         for dialect, sql_spec in query["dialects"].items():
             sql = sql_spec["sql"]
+            outer_join_tables = _outer_join_tables(sql)
             require("select *" not in sql.lower(), f"SQL {query_id}: SELECT * is forbidden")
             require(
                 sql_spec["parameter_order"] == parameter_names,
@@ -205,8 +238,8 @@ def _queries(
             if dialect == "postgresql":
                 placeholders = [int(value) for value in re.findall(r"\$([0-9]+)", sql)]
                 require(
-                    set(placeholders) == set(range(1, len(parameter_names) + 1)),
-                    f"SQL {query_id}: PostgreSQL placeholders must cover $1..${len(parameter_names)}",
+                    placeholders == list(range(1, len(parameter_names) + 1)),
+                    f"SQL {query_id}: PostgreSQL placeholders must be ordered $1..${len(parameter_names)}",
                 )
                 normalized[dialect] = re.sub(r"\$[0-9]+", "?", sql)
             else:
@@ -255,9 +288,13 @@ def _queries(
                     result["type"] == column["type"],
                     f"SQL {query_id}/{dialect}: result {result['name']} type drift",
                 )
-                expected_nullable = (
-                    True if result["nullability"] == "outer_join" else column["nullable"]
+                source_is_outer = result["source"]["table"].lower() in outer_join_tables
+                expected_nullability = "outer_join" if source_is_outer else "column"
+                require(
+                    result["nullability"] == expected_nullability,
+                    f"SQL {query_id}/{dialect}: result {result['name']} nullability source drift",
                 )
+                expected_nullable = True if source_is_outer else column["nullable"]
                 require(
                     result["nullable"] == expected_nullable,
                     f"SQL {query_id}/{dialect}: result {result['name']} nullability drift",

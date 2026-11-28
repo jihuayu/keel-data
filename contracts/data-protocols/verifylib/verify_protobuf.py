@@ -1,12 +1,76 @@
 from __future__ import annotations
 
+import re
+
 from . import protobuf as pb
 from .schema import assert_supported, validate
-from .util import ROOT, load_json, require
+from .util import ROOT, load_json, read_text, require
 
 
 FIXTURES = ROOT / "protobuf" / "fixtures"
 SCHEMA = ROOT / "schemas" / "protobuf-interop.v1.schema.json"
+PROTO = ROOT / "protobuf" / "interop.proto"
+
+EXPECTED_DECLARATIONS = {
+    "Presence": (
+        ("optional", "int64", "explicit_i64", 1),
+        ("implicit", "int64", "implicit_i64", 2),
+        ("optional", "string", "explicit_text", 3),
+        ("implicit", "string", "implicit_text", 4),
+        ("repeated", "int32", "samples", 5),
+    ),
+    "EvolutionV1": (
+        ("implicit", "string", "id", 1),
+        ("implicit", "int32", "revision", 2),
+    ),
+    "EvolutionV2": (
+        ("implicit", "string", "id", 1),
+        ("implicit", "int32", "revision", 2),
+        ("optional", "string", "label", 3),
+        ("repeated", "uint64", "shards", 4),
+        ("optional", "bool", "archived", 1000),
+    ),
+    "UnknownEnvelope": (
+        ("implicit", "string", "name", 1),
+    ),
+}
+
+
+def _declarations() -> None:
+    source = read_text(PROTO)
+    source = re.sub(r"/\*.*?\*/", "", source, flags=re.DOTALL)
+    source = re.sub(r"//[^\n]*", "", source)
+    actual: dict[str, tuple[tuple[str, str, str, int], ...]] = {}
+    for message in re.finditer(r"\bmessage\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{", source):
+        name = message.group(1)
+        start = message.end()
+        cursor = start
+        depth = 1
+        while cursor < len(source) and depth:
+            if source[cursor] == "{":
+                depth += 1
+            elif source[cursor] == "}":
+                depth -= 1
+            cursor += 1
+        require(depth == 0, f"protobuf interop.proto message {name} is not closed")
+        fields = tuple(
+            (
+                field.group(1) or "implicit",
+                field.group(2),
+                field.group(3),
+                int(field.group(4)),
+            )
+            for field in re.finditer(
+                r"(?m)^\s*(?:(optional|repeated)\s+)?([A-Za-z_][A-Za-z0-9_.]*)"
+                r"\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([0-9]+)\s*;",
+                source[start : cursor - 1],
+            )
+        )
+        actual[name] = fields
+    require(
+        actual == EXPECTED_DECLARATIONS,
+        "protobuf interop.proto field numbers, types, or presence rules differ from the pinned contract",
+    )
 
 
 def _check_canonical(fields: list[pb.Field], wire: bytes, label: str) -> None:
@@ -129,6 +193,7 @@ def _unknown_fields() -> int:
 def verify() -> dict[str, int]:
     schema = load_json(SCHEMA)
     assert_supported(schema)
+    _declarations()
     presence = _presence()
     evolution = _evolution()
     unknown = _unknown_fields()

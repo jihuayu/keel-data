@@ -99,9 +99,10 @@
           "lossless": true
         },
         "mysql": {
-          "native_type_template": "TEXT",
+          "native_type_template": "VARCHAR(320)",
           "codec": "utf8",
-          "lossless": true
+          "lossless": true,
+          "note": "The 320-character bound keeps full-column utf8mb4 keys within the MySQL index limit."
         },
         "sqlite": {
           "native_type_template": "TEXT",

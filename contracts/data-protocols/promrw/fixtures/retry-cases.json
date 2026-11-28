@@ -153,6 +153,21 @@
       }
     },
     {
+      "id": "max-attempts-overload-429",
+      "attempt": 6,
+      "inflight": 4,
+      "http_status": 429,
+      "queue_full": false,
+      "retry_after_ms": null,
+      "random_fraction": 0.5,
+      "expected": {
+        "decision": "exhausted",
+        "next_inflight": 2,
+        "retry": false,
+        "backoff_ms": null
+      }
+    },
+    {
       "id": "server-500-third-attempt",
       "attempt": 3,
       "inflight": 1,

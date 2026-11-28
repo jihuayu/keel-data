@@ -286,7 +286,7 @@
       ],
       "expected": {
         "outcome": "cancelled",
-        "status_code": 8,
+        "status_code": 1,
         "status_source": "local",
         "trailers_received": false,
         "response_message_count": 1

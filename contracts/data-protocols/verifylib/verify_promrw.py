@@ -325,16 +325,16 @@ def _retry_decision(contract: dict[str, Any], case: dict[str, Any]) -> dict[str,
             "retry": False,
             "backoff_ms": None,
         }
-    if case["attempt"] >= retry["max_attempts"]:
-        return {
-            "decision": "exhausted",
-            "next_inflight": case["inflight"],
-            "retry": False,
-            "backoff_ms": None,
-        }
     next_inflight = case["inflight"]
     if status == 429:
         next_inflight = max(overload["min_inflight_requests"], case["inflight"] // 2)
+    if case["attempt"] >= retry["max_attempts"]:
+        return {
+            "decision": "exhausted",
+            "next_inflight": next_inflight,
+            "retry": False,
+            "backoff_ms": None,
+        }
     base = min(
         retry["initial_backoff_ms"] * (retry["multiplier"] ** (case["attempt"] - 1)),
         retry["max_backoff_ms"],
@@ -370,7 +370,7 @@ def verify() -> dict[str, Any]:
     samples = _verify_write_request(contract)
     valid_labels, invalid_labels = _verify_labels()
     retry_cases = _verify_retry(contract)
-    require(retry_cases == 11, "PromRW retry matrix must pin eleven decisions")
+    require(retry_cases == 12, "PromRW retry matrix must pin twelve decisions")
     return {
         "http_statuses": http_status_count,
         "samples": samples,

@@ -45,6 +45,9 @@ _DEADLINE_NS = {
     "n": 1,
 }
 
+HTTP2_CANCEL = 8
+GRPC_CANCELLED = 1
+
 
 def _status_registry() -> tuple[dict[int, dict[str, Any]], int]:
     fixture = load_json(STATUSES)
@@ -231,7 +234,14 @@ def _check_scenario(
         require(reset_code is None, f"{label}: remote status cannot also carry a client reset")
     else:
         require(trailers_seen == 0 and trailers_only == 0, f"{label}: local status must not invent trailers")
-        require(reset_code == expected["status_code"], f"{label}: local status must match reset code")
+        require(
+            expected["status_code"] == GRPC_CANCELLED,
+            f"{label}: local status must be CANCELLED ({GRPC_CANCELLED})",
+        )
+        require(
+            reset_code == HTTP2_CANCEL,
+            f"{label}: client cancellation must use HTTP/2 CANCEL ({HTTP2_CANCEL})",
+        )
     require(
         expected["trailers_received"] == (expected["status_source"] == "remote"),
         f"{label}: trailers_received is inconsistent with status_source",
@@ -241,7 +251,7 @@ def _check_scenario(
         "complete": 0,
         "remote_error": expected["status_code"],
         "deadline_exceeded": 4,
-        "cancelled": 8,
+        "cancelled": GRPC_CANCELLED,
     }[expected["outcome"]]
     require(outcome_status == expected["status_code"], f"{label}: outcome/status mismatch")
     if expected["outcome"] == "deadline_exceeded":
@@ -249,7 +259,8 @@ def _check_scenario(
     else:
         require(not deadline_event, f"{label}: unexpected deadline event")
     if expected["outcome"] == "cancelled":
-        require(reset_code == 8, f"{label}: cancellation must use CANCELLED")
+        require(status["name"] == "CANCELLED", f"{label}: cancellation must map to CANCELLED")
+        require(reset_code == HTTP2_CANCEL, f"{label}: cancellation must use HTTP/2 CANCEL")
     require(status["name"] != "OK" or expected["outcome"] == "complete", f"{label}: OK status used for failure")
 
 
@@ -257,6 +268,7 @@ def _check_flow_control(scenario: dict[str, Any], frame_lengths: list[int]) -> N
     flow = scenario["flow_control"]
     window = flow["initial_window"]
     sent: set[int] = set()
+    next_message = 0
     saw_pause = False
     saw_update = False
     saw_resume = False
@@ -265,15 +277,18 @@ def _check_flow_control(scenario: dict[str, Any], frame_lengths: list[int]) -> N
         if action == "send":
             index = step["message"]
             require(index < len(frame_lengths), "gRPC backpressure: message index out of range")
+            require(index == next_message, "gRPC backpressure: messages must be sent in order")
             require(index not in sent, "gRPC backpressure: message sent twice")
             cost = frame_lengths[index]
             require(window >= cost, f"gRPC backpressure: send {index} exceeds window {window} by {cost - window}")
             window -= cost
             require(window == step["window_after"], "gRPC backpressure: window_after mismatch")
             sent.add(index)
+            next_message += 1
         elif action == "pause":
             next_index = step["next_message"]
             require(next_index < len(frame_lengths), "gRPC backpressure: paused message index out of range")
+            require(next_index == next_message, "gRPC backpressure: pause must refer to the next message")
             require(step["available_window"] == window, "gRPC backpressure: pause window mismatch")
             require(step["required_window"] == frame_lengths[next_index], "gRPC backpressure: required window mismatch")
             require(window < step["required_window"], "gRPC backpressure: paused without insufficient window")

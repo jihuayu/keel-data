@@ -74,7 +74,10 @@ this document.
 - A snapshot MUST identify its dialect, server version, database, tables,
   columns, primary keys, uniqueness constraints, indexes, and foreign keys.
   Every constraint column MUST exist, and foreign-key local and target column
-  types MUST agree.
+  types MUST agree. Primary-key, unique, and index columns MUST use a native
+  type that can index the full value without a prefix; MySQL `TEXT`, `BLOB`,
+  and `JSON` constraints are rejected in favor of a bounded type such as
+  `VARCHAR(320)`.
 - Offline typed queries MUST list parameters, referenced reads and writes, and
   every result column with source, portable type, and nullability. `SELECT *`
   is forbidden.

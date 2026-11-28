@@ -224,7 +224,7 @@
       "dialect": "mysql",
       "server_version": "8.4.0",
       "database": "checkout",
-      "snapshot_digest": "sha256:fc8756edcb56927411dc0fdf13fcc9da62caae7ed4bbf370cb471170d0a2cc0a",
+      "snapshot_digest": "sha256:e76e9b61f72b88d2f4873c9b1defff6455a21bf02b6a9a33fcf8985ddb2963e5",
       "tables": [
         {
           "name": "accounts",
@@ -248,7 +248,7 @@
               "name": "email",
               "ordinal": 2,
               "type": { "kind": "text" },
-              "native_type": "TEXT",
+              "native_type": "VARCHAR(320)",
               "nullable": false,
               "default_sql": null,
               "generated": false
@@ -257,7 +257,7 @@
               "name": "display_name",
               "ordinal": 3,
               "type": { "kind": "text" },
-              "native_type": "TEXT",
+              "native_type": "VARCHAR(320)",
               "nullable": true,
               "default_sql": null,
               "generated": false
@@ -333,7 +333,7 @@
               "name": "status",
               "ordinal": 3,
               "type": { "kind": "text" },
-              "native_type": "TEXT",
+              "native_type": "VARCHAR(320)",
               "nullable": false,
               "default_sql": "'pending'",
               "generated": false
@@ -351,7 +351,7 @@
               "name": "note",
               "ordinal": 5,
               "type": { "kind": "text" },
-              "native_type": "TEXT",
+              "native_type": "VARCHAR(320)",
               "nullable": true,
               "default_sql": null,
               "generated": false
@@ -409,7 +409,7 @@
               "name": "event_type",
               "ordinal": 3,
               "type": { "kind": "text" },
-              "native_type": "TEXT",
+              "native_type": "VARCHAR(320)",
               "nullable": false,
               "default_sql": null,
               "generated": false
