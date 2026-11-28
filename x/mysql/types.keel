@@ -14,6 +14,9 @@ pub struct MysqlConfig {
     pub client_found_rows: bool,
     pub multi_statements: bool,
     pub max_packet_bytes: i64,
+    // A key retrieved without TLS is supplied by the unauthenticated peer.
+    pub allow_public_key_retrieval: bool,
+    pub server_public_key_pem: String,
 }
 
 impl MysqlConfig {
@@ -21,6 +24,7 @@ impl MysqlConfig {
         return MysqlConfig {
             user: user, password: password, database: database, client_found_rows: false,
             multi_statements: false, max_packet_bytes: 67108864,
+            allow_public_key_retrieval: false, server_public_key_pem: "",
         }
     }
 }
@@ -111,6 +115,7 @@ fn mysql_error(kind: MysqlErrorKind, message: String) -> MysqlError {
     return MysqlError.create(kind, message)
 }
 
+fn mysql_auth_error(message: String) -> MysqlError { return mysql_error(MysqlErrorKind.Authentication, message) }
 fn mysql_protocol(message: String) -> MysqlError { return mysql_error(MysqlErrorKind.Protocol, message) }
 fn mysql_limit() -> MysqlError { return mysql_error(MysqlErrorKind.FrameTooLarge, "MySQL packet or result exceeds its limit") }
 fn mysql_memory() -> MysqlError { return mysql_error(MysqlErrorKind.OutOfMemory, "MySQL allocation failed") }

@@ -263,7 +263,7 @@ impl MysqlConn {
         }
         try mysql_login_body(out, greeting, config, capabilities, wire.is_tls())
         try self.reader.send(wire, out)
-        let status = try mysql_auth_finish(self.reader, wire, greeting.plugin, config.password)
+        let status = try mysql_auth_finish(self.reader, wire, greeting, config)
         self.status(status)
         return Ok(void)
     }

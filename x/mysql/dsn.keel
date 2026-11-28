@@ -132,6 +132,11 @@ impl MysqlConnectSpec {
                     self.config.multi_statements = try mysql_dsn_bool(text)
                 } else if mysql_dsn_key(raw, start, equals, "clientFoundRows") {
                     self.config.client_found_rows = try mysql_dsn_bool(text)
+                } else if mysql_dsn_key(raw, start, equals, "allowPublicKeyRetrieval") {
+                    self.config.allow_public_key_retrieval = try mysql_dsn_bool(text)
+                } else if mysql_dsn_key(raw, start, equals, "serverPublicKeyPem") {
+                    if decoded.text == None && !bytes.is_empty() { return Err(mysql_dsn_error()) }
+                    self.config.server_public_key_pem = try self.retain(ByteString.from_str(text), 0, text.len, MysqlDsnEscape.Raw)
                 } else if mysql_dsn_key(raw, start, equals, "charset") {
                     try mysql_dsn_check_charset(bytes)
                     self.charset = try self.retain(ByteString.from_str(text), 0, text.len, MysqlDsnEscape.Raw)

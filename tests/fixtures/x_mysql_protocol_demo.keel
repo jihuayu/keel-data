@@ -1,0 +1,313 @@
+//! MySQL RSA authentication and compressed wire protocol fixtures.
+
+package x.mysql
+
+import x.mysql
+import std.bytes.{Bytes, ByteBuffer}
+import std.collections.{Vec}
+import std.encoding.{hex_decode}
+import std.net.{TcpListener, TcpStream, NetErr}
+import std.sync.{Channel}
+import std.task.{TaskMgr, monotonic_now_ns}
+
+const PASSWORD: String = "long authentication password"
+const GREETING_SALT: String = "tck-seedabcdefghijkl"
+const SWITCH_SALT: String = "9876543210ABCDEFGHIJ"
+const SPKI: String = "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvhPbzTaX85ozohm/KgaA\nOZKLQNvIdYl+/Nhsd4xxbexGa+0LEo11kauY/i7dA1psMg/30QndpUgu5VG47y4r\ni4Fk6sODZzcrvCwH7QiKPpjG98O2gdcOTdUA20ecTAdQR+P8PFrL5rKB+FZjn1tP\nHiHisHAVUsaPO/UuLkP6/ZmSDYc2eYhbpuqfhmZwfT+s2lChGF61uJypdJpRm5nq\nxb90hpB6mh+80i6C+5lRgZc6pBcCrXKAwMkad2CdExxUEGSmBUBlGUZJHl+znWNv\n1ZeNkW5/zl3UwJ7eySGT2AvSZ2bAkpG4GFqdLK6BWd23ONWXIbRUximivZk6t1KN\nmwIDAQAB\n-----END PUBLIC KEY-----\n"
+const PKCS1: String = "-----BEGIN RSA PUBLIC KEY-----\nMIIBCgKCAQEAvhPbzTaX85ozohm/KgaAOZKLQNvIdYl+/Nhsd4xxbexGa+0LEo11\nkauY/i7dA1psMg/30QndpUgu5VG47y4ri4Fk6sODZzcrvCwH7QiKPpjG98O2gdcO\nTdUA20ecTAdQR+P8PFrL5rKB+FZjn1tPHiHisHAVUsaPO/UuLkP6/ZmSDYc2eYhb\npuqfhmZwfT+s2lChGF61uJypdJpRm5nqxb90hpB6mh+80i6C+5lRgZc6pBcCrXKA\nwMkad2CdExxUEGSmBUBlGUZJHl+znWNv1ZeNkW5/zl3UwJ7eySGT2AvSZ2bAkpG4\nGFqdLK6BWd23ONWXIbRUximivZk6t1KNmwIDAQAB\n-----END RSA PUBLIC KEY-----\n"
+const PRIVATE_EXPONENT: String = "26672abc8e702ae697d20373ad10fd2d249f7fee27d51f7f89a44c5de7012fdd51e9124e6f642741d432a8005de5048ae19e7a4a40bd085cca24c8db1d6fed9a54fd47b552c232d262455f2093de228189899b802f417d015aacbea0fc421c242b3233cf19e5226a247a4132058b5433d952cca50899ddc628ae03b393468d9ff549d2999e193b5b6a65b91dd1bf3acb10649d144e0bf97065eb602da4c49297d209ee4c22f97f84cad4aaabba51f66ccc2654631e5836f8bd14bec18fa715f8584878973858e859a78e3d291b96b6283d6272f5b19451f236b15e9ea821e43cc2e7c8e9e72301af08263e6b0e85d0b583c6c37d0b0fcd6d825b7cdd6e711b01"
+const REFERENCE_CIPHERTEXT: String = "003355a305c057600b42bf4d005941ae72f0989e3fb02ea59d067ed2909549283304e9383a2fe7025450926d75111bde69807fc300e40e4046507b7ba1d3e2dbccbac6df1f8d2443465bdbdafcdc5a10cc8e15564bd741392519bed52396049350ab8c7da3c34ef87872764f45db0c8dba3144168cc68198ded99974b35d49bfa82290038cb574e29d2270d0c2601045801f1ee02ba64aac7db94ca803200eeb1e3e82048b4aa6927bd84b51fcfa4fb706ec47858a7a9205c723da5c6d4983a1307e0027759919c053531704bb173b17cb8be2cfead4c2d7c4087f65e83b198fbd342acc5f88e34e443b787c158befcfb34b3ede29f7f29a4876d6855b006a05"
+
+fn bytes(capacity: i64) -> ByteBuffer {
+    return Bytes.owned_with_capacity(capacity) catch |_| { assert_msg(false, "fixture allocation"); return bytes(0) }
+}
+
+fn from_hex(text: String) -> ByteBuffer {
+    let raw = hex_decode(text) catch |_| { assert_msg(false, "fixture hex"); return bytes(0) }
+    let out = bytes(raw.len())
+    for i in 0..raw.len() { put(out, raw.at(i) orelse 0) }
+    return out
+}
+
+fn put(out: ByteBuffer, value: u8) -> void {
+    out.push_byte(value) catch |_| { assert_msg(false, "fixture byte") }
+}
+
+fn integer(out: ByteBuffer, value: u64, width: i64) -> void {
+    for i in 0..width { put(out, (value >> (i * 8) as u64) as u8) }
+}
+
+fn append(out: ByteBuffer, data: ByteBuffer) -> void {
+    out.append_bytes(data) catch |_| { assert_msg(false, "fixture append") }
+}
+
+fn text(out: ByteBuffer, value: String) -> void {
+    out.append_str(value) catch |_| { assert_msg(false, "fixture text") }
+}
+
+fn nul(out: ByteBuffer, value: String) -> void {
+    text(out, value)
+    put(out, 0)
+}
+
+fn number(data: ByteBuffer, at: i64, width: i64) -> u64 {
+    let mut value: u64 = 0
+    for i in 0..width { value |= ((data.at(at + i) orelse 0) as u64) << (i * 8) as u64 }
+    return value
+}
+
+fn expected_error[T](outcome: Result[T, MysqlError], kind: MysqlErrorKind) -> void {
+    outcome catch |error| {
+        defer error.destroy()
+        if error.kind != kind { println(error.message) }
+        assert_msg(error.kind == kind, "wrong MySQL error kind")
+        return
+    }
+    assert_msg(false, "missing MySQL error")
+}
+
+fn check_password(ciphertext: ByteBuffer, salt: ByteBuffer) -> Result[void, MysqlError] {
+    let backing = bytes(4096)
+    defer backing.destroy()
+    let public_key = try mysql_rsa_pem(SPKI, backing)
+    let d = hex_decode(PRIVATE_EXPONENT) catch |_| { return Err(mysql_protocol("fixture private exponent")) }
+    let private_key = MysqlRsaKey { modulus: public_key.modulus, exponent: MysqlDer { data: d, offset: 0, end: d.len() } }
+    assert_msg(ciphertext.len() == 256, "RSA I2OSP width")
+    let em = bytes(256)
+    defer em.destroy()
+    try mysql_rsa_modpow(em, ciphertext, private_key)
+    assert_msg(em.at(0) == Some(0 as u8), "OAEP leading zero")
+    let seed = try mysql_slice(em, 1, 21)
+    defer seed.destroy()
+    let db = try mysql_slice(em, 21, em.len())
+    defer db.destroy()
+    try mysql_oaep_mask(seed, db)
+    try mysql_oaep_mask(db, seed)
+    let label = from_hex("da39a3ee5e6b4b0d3255bfef95601890afd80709")
+    defer label.destroy()
+    for i in 0..20 { assert_msg(db.at(i) == label.at(i), "OAEP empty label hash") }
+    let delimiter = db.len() - PASSWORD.len - 2
+    for i in 20..delimiter { assert_msg(db.at(i) == Some(0 as u8), "OAEP zero padding") }
+    assert_msg(db.at(delimiter) == Some(1 as u8), "OAEP separator")
+    let plain = bytes(PASSWORD.len + 1)
+    defer plain.destroy()
+    nul(plain, PASSWORD)
+    for i in 0..plain.len() {
+        assert_msg(db.at(delimiter + 1 + i) == Some((plain.at(i) orelse 0) ^ (salt.at(i % 20) orelse 0)), "OAEP salted password and terminator")
+    }
+    return Ok(void)
+}
+
+fn rsa_units() -> Result[void, MysqlError] {
+    let salt = bytes(20)
+    defer salt.destroy()
+    text(salt, GREETING_SALT)
+    let reference = from_hex(REFERENCE_CIPHERTEXT)
+    defer reference.destroy()
+    try check_password(reference, salt)
+    let first = try mysql_rsa_encrypt(SPKI, PASSWORD, salt)
+    defer first.destroy()
+    let second = try mysql_rsa_encrypt(PKCS1, PASSWORD, salt)
+    defer second.destroy()
+    assert_msg(!first.eq(second), "RSA OAEP uses fresh randomness")
+    try check_password(first, salt)
+    try check_password(second, salt)
+    expected_error(mysql_rsa_encrypt("-----BEGIN RSA PUBLIC KEY-----\nMAYCAQMCAQI=\n-----END RSA PUBLIC KEY-----\n", PASSWORD, salt),
+        MysqlErrorKind.Authentication)
+    expected_error(mysql_rsa_encrypt("-----BEGIN PUBLIC KEY-----\nAAAA\n-----END RSA PUBLIC KEY-----\n", PASSWORD, salt),
+        MysqlErrorKind.Authentication)
+    let spec = try MysqlConfig.from_dsn("mysql://user:password@localhost/test?allowPublicKeyRetrieval=true&serverPublicKeyPem=test%0Akey")
+    defer spec.destroy()
+    assert_msg(spec.config.allow_public_key_retrieval && spec.config.server_public_key_pem == "test\nkey", "RSA DSN options")
+    return Ok(void)
+}
+
+fn read_exact(tcp: TcpStream, size: i64) -> Result[ByteBuffer, NetErr] {
+    let out = bytes(size)
+    while out.len() < size {
+        let chunk = tcp.recv_owned_bytes(size - out.len()) catch |error| {
+            out.destroy()
+            return Err(error)
+        }
+        defer chunk.destroy()
+        if chunk.is_empty() {
+            out.destroy()
+            return Err(NetErr.IoFailed)
+        }
+        append(out, chunk)
+    }
+    return Ok(out)
+}
+
+fn send_all(tcp: TcpStream, data: ByteBuffer) -> Result[void, NetErr] {
+    let mut offset = 0
+    while offset < data.len() {
+        let rest = data.slice_owned(offset, data.len()) catch |_| { return Err(NetErr.OutOfMemory) }
+        defer rest.destroy()
+        let sent = try tcp.send_bytes(rest)
+        if sent <= 0 { return Err(NetErr.IoFailed) }
+        offset += sent
+    }
+    return Ok(void)
+}
+
+fn inner(out: ByteBuffer, seq: u8, payload: ByteBuffer) -> void {
+    integer(out, payload.len() as u64, 3)
+    put(out, seq)
+    append(out, payload)
+}
+
+fn send_packet(tcp: TcpStream, seq: u8, payload: ByteBuffer) -> Result[void, NetErr] {
+    let packet = bytes(payload.len() + 4)
+    defer packet.destroy()
+    inner(packet, seq, payload)
+    return send_all(tcp, packet)
+}
+
+fn send_hex(tcp: TcpStream, seq: u8, value: String) -> Result[void, NetErr] {
+    let payload = from_hex(value)
+    defer payload.destroy()
+    return send_packet(tcp, seq, payload)
+}
+
+fn receive(tcp: TcpStream, seq: u8) -> Result[ByteBuffer, NetErr] {
+    let header = try read_exact(tcp, 4)
+    defer header.destroy()
+    assert_msg(header.at(3) == Some(seq), "MySQL inner sequence")
+    return read_exact(tcp, number(header, 0, 3) as i64)
+}
+
+fn greeting(tcp: TcpStream, capabilities: u64) -> Result[void, NetErr] {
+    let out = bytes(96)
+    defer out.destroy()
+    put(out, 10)
+    nul(out, "8.0.36-keel-fixture")
+    integer(out, 1, 4)
+    nul(out, "tck-seed")
+    integer(out, capabilities, 2)
+    put(out, 45)
+    integer(out, 2, 2)
+    integer(out, capabilities >> 16, 2)
+    put(out, 21)
+    for i in 0..10 { put(out, 0) }
+    nul(out, "abcdefghijkl")
+    nul(out, "caching_sha2_password")
+    return send_packet(tcp, 0, out)
+}
+
+fn rsa_peer(tcp: TcpStream, mode: i64) -> Result[void, NetErr] {
+    try greeting(tcp, 0x00288201)
+    let login = try receive(tcp, 1)
+    defer login.destroy()
+    let salt = bytes(20)
+    defer salt.destroy()
+    let mut seq: u8 = 2
+    if mode == 1 {
+        let switch = bytes(64)
+        defer switch.destroy()
+        put(switch, 254)
+        nul(switch, "caching_sha2_password")
+        nul(switch, SWITCH_SALT)
+        try send_packet(tcp, seq, switch)
+        let scramble = try receive(tcp, 3)
+        defer scramble.destroy()
+        assert_msg(scramble.len() == 32, "caching_sha2_password AuthSwitch response")
+        seq = 4
+        text(salt, SWITCH_SALT)
+    } else {
+        text(salt, GREETING_SALT)
+    }
+    try send_hex(tcp, seq, "0104")
+    seq += 1
+    if mode == 2 {
+        let received = try tcp.recv_owned_bytes(1)
+        defer received.destroy()
+        assert_msg(received.is_empty(), "default rejects RSA key retrieval")
+        return Ok(void)
+    }
+    if mode == 0 {
+        let request = try receive(tcp, seq)
+        defer request.destroy()
+        assert_msg(request.len() == 1 && request.at(0) == Some(2 as u8), "RSA public key request")
+        let key_packet = bytes(512)
+        defer key_packet.destroy()
+        put(key_packet, 1)
+        nul(key_packet, SPKI)
+        try send_packet(tcp, seq + 1, key_packet)
+        seq += 2
+    }
+    let encrypted = try receive(tcp, seq)
+    defer encrypted.destroy()
+    check_password(encrypted, salt) catch |error| {
+        defer error.destroy()
+        assert_msg(false, error.message)
+        return Err(NetErr.IoFailed)
+    }
+    try send_hex(tcp, seq + 1, "00000002000000")
+    let query = try receive(tcp, 0)
+    defer query.destroy()
+    assert_msg(query.at(0) == Some(3 as u8), "query after RSA full authentication")
+    try send_hex(tcp, 1, "01")
+    try send_hex(tcp, 2, "03646566000000016e000c2d0001000000fd0000000000")
+    try send_hex(tcp, 3, "fe00000200")
+    try send_hex(tcp, 4, "0131")
+    return send_hex(tcp, 5, "fe00000200")
+}
+
+fn serve(mode: i64, ready: Channel) -> Result[void, NetErr] {
+    let mut listener = try TcpListener.bind("127.0.0.1", 0)
+    defer { listener.close() }
+    ready.send(listener.port) catch |_| { return Err(NetErr.IoFailed) }
+    let mut tcp = try listener.accept()
+    defer { tcp.close() }
+    return rsa_peer(tcp, mode)
+}
+
+fn keel_vthread_entry(mode: i64, arg: i64) -> void {
+    let ready = Channel.from_task_arg(arg) orelse { assert_msg(false, "fixture channel"); return }
+    serve(mode, ready) catch |_| { assert_msg(false, "loopback server I/O") }
+}
+
+fn launch(tasks: TaskMgr, ready: Channel, mode: i64) -> i64 {
+    tasks.spawn(mode, ready.task_arg()) catch |_| { assert_msg(false, "start loopback peer") }
+    return ready.recv() catch |_| { assert_msg(false, "receive port"); 0 }
+}
+
+fn rsa_trial(port: i64, mode: i64) -> Result[void, MysqlError] {
+    let mut config = MysqlConfig.create("tck", "", PASSWORD)
+    config.allow_public_key_retrieval = mode != 2
+    if mode == 1 { config.server_public_key_pem = PKCS1 }
+    if mode == 2 {
+        expected_error(MysqlClient.connect("127.0.0.1", port, config), MysqlErrorKind.Authentication)
+        return Ok(void)
+    }
+    let mut client = try MysqlClient.connect("127.0.0.1", port, config)
+    defer { client.close() catch |error| { error.destroy() } }
+    let rows = try client.query("SELECT 1")
+    defer rows.destroy()
+    assert_msg(rows.row_count() == 1 && rows.get_str(0, 0) == Some("1"), "SELECT after RSA auth")
+    return Ok(void)
+}
+
+fn run_trials() -> Result[void, MysqlError] {
+    try rsa_units()
+    let tasks = TaskMgr.isolated(1, 1)
+    defer tasks.destroy()
+    let ready = Channel.create(1)
+    defer ready.destroy()
+    for mode in 0..3 {
+        try rsa_trial(launch(tasks, ready, mode), mode)
+        assert_msg(tasks.join(monotonic_now_ns() + 10000000000), "loopback peer joined")
+    }
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    run_trials() catch |error| {
+        println(error.message)
+        error.destroy()
+        return 1
+    }
+    println("x.mysql protocol PASS")
+    return 0
+}
