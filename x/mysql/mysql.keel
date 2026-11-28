@@ -14,3 +14,4 @@ import binary
 import stream
 import dsn
 import pool
+import zlib

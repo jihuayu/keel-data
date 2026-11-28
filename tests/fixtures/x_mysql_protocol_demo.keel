@@ -289,8 +289,40 @@ fn rsa_trial(port: i64, mode: i64) -> Result[void, MysqlError] {
     return Ok(void)
 }
 
+fn zlib_units() -> Result[void, MysqlError] {
+    let expected = bytes(4096)
+    defer expected.destroy()
+    for i in 0..60 { text(expected, "It was the best of times, it was the worst of times. ") }
+    let stored = from_hex("7801010c00f3ff73746f7265642062797465731fcf04d9")
+    defer stored.destroy()
+    let dynamic = from_hex("789cedcbb109c0300c45c155fe00217b680c0714e2c2082281d74f695799e0d5c75969b6543daecbb314b7aa0fcf437dc98c77a3534622914824128944229148ffe903b2dd5061")
+    defer dynamic.destroy()
+    let fixed = from_hex("7801f32c51284f2c5628c94855484a2d2e51c84f5328c9cc4d2dd651c844c894e7172149e929788e6a1ad534aa6954d3a8a6514da39a46358d6a1ad534aa6954137e4d00b2dd5061")
+    defer fixed.destroy()
+    let plain = try mysql_zlib_decode(stored, 12)
+    defer plain.destroy()
+    assert_msg((try mysql_text_view(plain)) == Some("stored bytes"), "stored DEFLATE block")
+    let a = try mysql_zlib_decode(dynamic, expected.len())
+    defer a.destroy()
+    let b = try mysql_zlib_decode(fixed, expected.len())
+    defer b.destroy()
+    assert_msg(a.eq(expected) && b.eq(expected), "fixed and dynamic DEFLATE reference vectors")
+    let encoded = try mysql_zlib_encode(expected)
+    defer encoded.destroy()
+    assert_msg(encoded.len() < expected.len() / 4, "fixed DEFLATE compresses repeated input")
+    let decoded = try mysql_zlib_decode(encoded, expected.len())
+    defer decoded.destroy()
+    assert_msg(decoded.eq(expected), "zlib round trip")
+    expected_error(mysql_zlib_decode(dynamic, expected.len() - 1), MysqlErrorKind.FrameTooLarge)
+    let last = dynamic.len() - 1
+    dynamic.set(last, (dynamic.at(last) orelse 0) ^ 1) catch |_| { assert_msg(false, "fixture Adler-32 mutation") }
+    expected_error(mysql_zlib_decode(dynamic, expected.len()), MysqlErrorKind.Protocol)
+    return Ok(void)
+}
+
 fn run_trials() -> Result[void, MysqlError] {
     try rsa_units()
+    try zlib_units()
     let tasks = TaskMgr.isolated(1, 1)
     defer tasks.destroy()
     let ready = Channel.create(1)
