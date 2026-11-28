@@ -165,7 +165,16 @@ impl AmqpClient {
         }
         let reply = try amqp_method(10, 11)
         defer reply.destroy()
-        try amqp_write(reply, 0, 4)
+        let capabilities = "capabilities"
+        let cancel_notify = "consumer_cancel_notify"
+        let capabilities_size = 1 + byte_len(cancel_notify) + 2
+        try amqp_write(reply, (1 + byte_len(capabilities) + 1 + 4 + capabilities_size) as u64, 4)
+        try amqp_shortstr(reply, capabilities)
+        try amqp_write(reply, 70, 1) // 'F': field table
+        try amqp_write(reply, capabilities_size as u64, 4)
+        try amqp_shortstr(reply, cancel_notify)
+        try amqp_write(reply, 116, 1) // 't': boolean
+        try amqp_write(reply, 1, 1)
         try amqp_shortstr(reply, "PLAIN")
         try amqp_write(reply, (2 + byte_len(config.user) + byte_len(config.password)) as u64, 4)
         try amqp_write(reply, 0, 1)

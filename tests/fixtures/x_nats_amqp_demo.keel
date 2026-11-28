@@ -434,11 +434,7 @@ fn mq_amqp_expect(stream: TcpStream, channel: u64, class_id: u64, method: u64) -
     return Ok(data)
 }
 
-fn amqp_mock_handshake(stream: TcpStream) -> Result[void, NetErr] {
-    return amqp_mock_handshake_with(stream, 15)
-}
-
-fn amqp_mock_handshake_with(stream: TcpStream, heartbeat: u64) -> Result[void, NetErr] {
+fn amqp_mock_handshake(stream: TcpStream, heartbeat: u64) -> Result[bool, NetErr] {
     let protocol = try mq_exact(stream, 8)
     defer protocol.destroy()
     mq_require(mq_word(protocol, 0, 8) == 0x414d515000000901, "AMQP protocol header")
@@ -451,9 +447,26 @@ fn amqp_mock_handshake_with(stream: TcpStream, heartbeat: u64) -> Result[void, N
     try mq_frame(stream, 1, 0, start)
     let start_ok = try mq_amqp_expect(stream, 0, 10, 11)
     defer start_ok.destroy()
-    let expected = mq_amqp_method(10, 11)
+    let properties_end = 8 + mq_word(start_ok, 4, 4) as i64
+    mq_require(properties_end <= start_ok.len(), "AMQP Start-Ok client properties length")
+    let properties = start_ok.slice_owned(4, properties_end) catch |_| { return Err(NetErr.IoFailed) }
+    defer properties.destroy()
+    let expected_properties = mq_bytes("")
+    defer expected_properties.destroy()
+    mq_number(expected_properties, 43, 4)
+    mq_amqp_string(expected_properties, "capabilities", 1)
+    mq_push(expected_properties, 70)
+    mq_number(expected_properties, 25, 4)
+    mq_amqp_string(expected_properties, "consumer_cancel_notify", 1)
+    mq_push(expected_properties, 116)
+    mq_push(expected_properties, 1)
+    let cancel_notify = properties.eq(expected_properties)
+    mq_require(cancel_notify, "AMQP Start-Ok advertised consumer_cancel_notify")
+
+    let sasl = start_ok.slice_owned(properties_end, start_ok.len()) catch |_| { return Err(NetErr.IoFailed) }
+    defer sasl.destroy()
+    let expected = mq_bytes("")
     defer expected.destroy()
-    mq_number(expected, 0, 4)
     mq_amqp_string(expected, "PLAIN", 1)
     mq_number(expected, 10, 4)
     mq_push(expected, 0)
@@ -461,7 +474,7 @@ fn amqp_mock_handshake_with(stream: TcpStream, heartbeat: u64) -> Result[void, N
     mq_push(expected, 0)
     mq_append(expected, "pwd")
     mq_amqp_string(expected, "en_US", 1)
-    mq_require(expected.eq(start_ok), "AMQP Start-Ok PLAIN SASL bytes and locale")
+    mq_require(expected.eq(sasl), "AMQP Start-Ok PLAIN SASL bytes and locale")
 
     let tune = mq_amqp_method(10, 30)
     defer tune.destroy()
@@ -483,7 +496,8 @@ fn amqp_mock_handshake_with(stream: TcpStream, heartbeat: u64) -> Result[void, N
     let open_ok = mq_amqp_method(10, 41)
     defer open_ok.destroy()
     mq_number(open_ok, 0, 1)
-    return mq_frame(stream, 1, 0, open_ok)
+    try mq_frame(stream, 1, 0, open_ok)
+    return Ok(cancel_notify)
 }
 
 fn amqp_mock_reject_start_ok(stream: TcpStream) -> Result[void, NetErr] {
@@ -851,17 +865,17 @@ fn amqp_mock(port: Channel) -> Result[void, NetErr] {
             try amqp_mock_reject_start_ok(stream)
             continue
         }
-        if mode == 11 || mode == 12 || mode == 13 { try amqp_mock_handshake_with(stream, 1) }
-        else { try amqp_mock_handshake(stream) }
+        let heartbeat: u64 = if mode == 11 || mode == 12 || mode == 13 { 1 } else { 15 }
+        let cancel_notify = try amqp_mock_handshake(stream, heartbeat)
         if mode == 0 { try amqp_mock_events(stream) }
-        else if mode == 7 { try amqp_mock_cancel(stream) }
+        else if mode == 7 && cancel_notify { try amqp_mock_cancel(stream) }
         else if mode == 8 { try amqp_mock_pending_header(stream) }
         else if mode == 9 { try amqp_mock_pending_pop(stream) }
         else if mode == 10 { try amqp_mock_pending_forget(stream) }
         else if mode == 11 { try amqp_mock_heartbeat_timeout(stream) }
         else if mode == 12 { try amqp_mock_heartbeat_timeout(stream) }
         else if mode == 13 { try amqp_mock_buffered_heartbeat(stream) }
-        else if mode == 14 { try amqp_mock_cancel_rpc(stream) }
+        else if mode == 14 && cancel_notify { try amqp_mock_cancel_rpc(stream) }
         else { try amqp_mock_bad(stream, mode) }
     }
     return Ok(void)
