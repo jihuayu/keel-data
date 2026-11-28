@@ -136,7 +136,9 @@ class Generator:
             return 'ByteString.from_str("")'
         if field.type == "bool":
             return "false"
-        return "0.0" if field.type in {"float", "double"} else "0"
+        if isinstance(field.type, str) and field.type in {"float", "double"}:
+            return "0.0"
+        return "0"
 
     def initialize(self, field: Field) -> str:
         if field.map_key:
@@ -218,7 +220,7 @@ class Generator:
                 condition = f"{expr}.len() != 0"
             elif field.type == "bool":
                 condition = expr
-            elif field.type in {"float", "double"}:
+            elif isinstance(field.type, str) and field.type in {"float", "double"}:
                 condition = f"(try {field.type}_bits({expr})) != 0"
             else:
                 condition = f"{expr} != 0"

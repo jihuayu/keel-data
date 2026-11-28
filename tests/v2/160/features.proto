@@ -58,4 +58,9 @@ message Packet {
   string unknown_fields = 25;
 }
 
+message EnumFields {
+  Status status = 1;
+  map<int32, Status> by_id = 2;
+}
+
 message Empty {}

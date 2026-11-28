@@ -1,4 +1,4 @@
-import features.{Empty, Packet, Packet_Item, Packet_selection, Packet_Flavor_BOLD, Packet_Flavor_UNSET,
+import features.{Empty, EnumFields, Packet, Packet_Item, Packet_selection, Packet_Flavor_BOLD, Packet_Flavor_UNSET,
     Status_FAILED, Status_STATUS_UNSPECIFIED, Status_ALSO_READY, Status_READY}
 import interop.{UnknownEnvelope}
 import protobuf.{ProtoError, ProtoRef, ProtoString, WireWriter, protobuf_max_depth}
@@ -179,6 +179,35 @@ fn maps_and_merging(arena: ArenaMgr) -> Result[void, ProtoError] {
     return Ok(void)
 }
 
+fn enum_fields(arena: ArenaMgr) -> Result[void, ProtoError] {
+    let mut built = try EnumFields.create(arena)
+    assert(built.status == Status_STATUS_UNSPECIFIED())
+    let empty = try built.marshal()
+    defer empty.destroy()
+    assert(empty.len() == 0)
+
+    built.status = Status_READY()
+    try built.by_id.put(2, Status_STATUS_UNSPECIFIED())
+    try built.by_id.put(1, Status_READY())
+    let encoded = try built.marshal()
+    defer encoded.destroy()
+    assert(hex_encode_bytes(ByteString.from_bytes(encoded)) == "0801120408011001120408021000")
+    let decoded = try EnumFields.unmarshal(encoded, arena)
+    assert(decoded.status == Status_READY())
+    assert(decoded.by_id.get(1) == Some(Status_READY()))
+    assert(decoded.by_id.get(2) == Some(Status_STATUS_UNSPECIFIED()))
+    let round_trip = try decoded.marshal()
+    defer round_trip.destroy()
+    assert(round_trip.eq(encoded))
+
+    // A map entry with no value uses the enum's zero value.
+    let missing_value = try input_hex("12020802")
+    defer missing_value.destroy()
+    let defaulted = try EnumFields.unmarshal(missing_value, arena)
+    assert(defaulted.by_id.get(2) == Some(Status_STATUS_UNSPECIFIED()))
+    return Ok(void)
+}
+
 fn unknown_round_trip(arena: ArenaMgr) -> Result[void, ProtoError] {
     // Includes nonminimal varints and tags, nested groups, and the highest legal field number.
     let raw = "b80081003b4b0881004c3cf8ffffff0f01"
@@ -311,6 +340,8 @@ fn main() -> void {
         println("PASS packed and unpacked inputs")
         maps_and_merging(arena) catch |_| { assert_msg(false, "maps, oneof, and nested merging") }
         println("PASS maps, oneof, and nested merging")
+        enum_fields(arena) catch |_| { assert_msg(false, "implicit enum and enum-valued map") }
+        println("PASS implicit enum and enum-valued map")
         unknown_round_trip(arena) catch |_| { assert_msg(false, "nonminimal unknowns and UTF-8 NUL") }
         println("PASS nonminimal unknowns and UTF-8 NUL")
         malformed(arena) catch |_| { assert_msg(false, "malformed wire") }
