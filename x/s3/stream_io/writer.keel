@@ -79,7 +79,7 @@ impl Writer {
     }
 
     pub fn cancel(mut self) -> Result[void, StreamError] {
-        if self.closed || self.state == StreamState.Completed { return Ok(void) }
+        if self.closed || self.state != StreamState.Open { return Ok(void) }
         self.canceled = true
         self.state = StreamState.Canceled
         return self.cleanup(CleanupReason.Canceled)
@@ -103,15 +103,7 @@ impl Writer {
         let mut accepted = 0
         let mut yielded = 0
         while accepted < src.len() && accepted < window {
-            if self.canceled || stream_cancel_requested(self.cancel) {
-                self.canceled = true
-                self.state = StreamState.Canceled
-                match self.cleanup(CleanupReason.Canceled) {
-                    Ok(_) => {},
-                    Err(_) => {},
-                }
-                return Err(StreamError.Canceled)
-            }
+            try self.check_open()
             if self.parts_len >= self.config.max_parts {
                 let error = StreamError.Invalid("multipart part limit reached")
                 match self.cleanup(CleanupReason.Failed) {
@@ -181,20 +173,14 @@ impl Writer {
     }
 
     fn check_open(mut self) -> Result[void, StreamError] {
-        if self.canceled || stream_cancel_requested(self.cancel) {
-            self.canceled = true
-            self.state = StreamState.Canceled
-            match self.cleanup(CleanupReason.Canceled) {
+        if self.state == StreamState.Canceled { return Err(StreamError.Canceled) }
+        if self.closed || self.state != StreamState.Open { return Err(StreamError.Closed) }
+        if stream_cancel_requested(self.cancel) {
+            match self.cancel() {
                 Ok(_) => {},
                 Err(_) => {},
             }
             return Err(StreamError.Canceled)
-        }
-        if self.closed {
-            return Err(StreamError.Closed)
-        }
-        if self.state != StreamState.Open {
-            return Err(StreamError.Closed)
         }
         return Ok(void)
     }
@@ -202,15 +188,7 @@ impl Writer {
     fn upload_part(mut self) -> Result[bool, StreamError] {
         let length = self.buffered()
         if length == 0 { return Ok(false) }
-        if self.canceled || stream_cancel_requested(self.cancel) {
-            self.canceled = true
-            self.state = StreamState.Canceled
-            match self.cleanup(CleanupReason.Canceled) {
-                Ok(_) => {},
-                Err(_) => {},
-            }
-            return Err(StreamError.Canceled)
-        }
+        try self.check_open()
         if self.parts_len >= self.config.max_parts {
             let error = StreamError.Invalid("multipart part limit reached")
             match self.cleanup(CleanupReason.Failed) {
@@ -246,9 +224,11 @@ impl Writer {
                 self.parts_uploaded += 1
                 self.bytes_uploaded += length
                 buffer.clear()
+                try self.check_open()
                 return Ok(true)
             },
             Err(e) => {
+                try self.check_open()
                 let error = StreamError.S3(e)
                 match self.cleanup(CleanupReason.Failed) {
                     Ok(_) => {},
@@ -277,15 +257,7 @@ impl Writer {
             self.state = StreamState.Failed
             return Err(error)
         }
-        if self.canceled || stream_cancel_requested(self.cancel) {
-            self.canceled = true
-            self.state = StreamState.Canceled
-            match self.cleanup(CleanupReason.Canceled) {
-                Ok(_) => {},
-                Err(_) => {},
-            }
-            return Err(StreamError.Canceled)
-        }
+        try self.check_open()
         let upload_id = match self.upload_id {
             Some(id) => id,
             None => { return Err(StreamError.Closed) },
@@ -414,15 +386,10 @@ fn stream_writer_create(client: S3Client, bucket: String, key: String, content_t
     try stream_validate_writer_config(config)
     if key == "" { return Err(StreamError.Invalid("object key is empty")) }
     if stream_cancel_requested(cancel) { return Err(StreamError.Canceled) }
+    let buffer = Bytes.owned_with_capacity(config.part_size) catch |e| { return Err(StreamError.Bytes(e)) }
     let upload_id = client.create_multipart_upload(bucket, key, content_type) catch |e| {
+        buffer.destroy()
         return Err(StreamError.S3(e))
-    }
-    let buffer = Bytes.owned_with_capacity(config.part_size) catch |e| {
-        match stream_shielded_abort(client, bucket, key, upload_id) {
-            Ok(_) => {},
-            Err(_) => {},
-        }
-        return Err(StreamError.Bytes(e))
     }
     if stream_cancel_requested(cancel) {
         buffer.destroy()
@@ -432,7 +399,6 @@ fn stream_writer_create(client: S3Client, bucket: String, key: String, content_t
         }
         return Err(StreamError.Canceled)
     }
-    let canceled = stream_cancel_requested(cancel)
     return Ok(Writer {
         client: client,
         bucket: bucket,
@@ -443,8 +409,8 @@ fn stream_writer_create(client: S3Client, bucket: String, key: String, content_t
         cancel: cancel,
         parts: [CompletedPart { part_number: 0, etag: "" }; 1000],
         parts_len: 0,
-        state: if canceled { StreamState.Canceled } else { StreamState.Open },
-        canceled: canceled,
+        state: StreamState.Open,
+        canceled: false,
         closed: false,
         paused: false,
         bytes_accepted: 0,
