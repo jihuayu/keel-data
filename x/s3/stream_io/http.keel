@@ -9,7 +9,7 @@ import std.bytes.{Bytes, ByteBuffer}
 import std.fmt.{fmt_i64}
 import std.net.{TcpStream, NetErr}
 import std.text.scan.{byte_at, byte_len, byte_slice, find_byte_offset, starts_with}
-import std.text.{to_lower, trim_ascii}
+import std.text.{split_once, to_lower, trim_ascii}
 import std.tls.{TlsStream, TlsClientConfig, TlsErr}
 import std.url.{Url}
 
@@ -63,6 +63,7 @@ struct StreamHttpReader {
 
 struct StreamHttpReply {
     status: i64,
+    content_range: Option[String],
     body: ByteBuffer,
 }
 
@@ -188,6 +189,9 @@ impl StreamHttpReader {
             stream_header_value(headers, name) != None {
                 return Err(StreamError.Protocol("duplicate HTTP framing field"))
             }
+            if name == "content-range" && stream_header_value(headers, name) != None {
+                return Err(StreamError.Protocol("duplicate Content-Range"))
+            }
             headers = headers ++ line ++ "\r\n"
         }
         return Err(StreamError.Protocol("missing HTTP fields"))
@@ -233,7 +237,11 @@ impl StreamHttpReader {
                 out.destroy()
                 return Err(e)
             }
-            return Ok(StreamHttpReply { status: status, body: out })
+            return Ok(StreamHttpReply {
+                status: status,
+                content_range: stream_header_value(headers, "content-range"),
+                body: out,
+            })
         }
         return Err(StreamError.Protocol("missing HTTP response"))
     }
@@ -309,6 +317,24 @@ fn stream_http_get_range(raw_url: String, start: i64, end: i64, etag: String,
     try reader.socket.send(wire)
     let count = end - start + 1
     return reader.response(count, 65536)
+}
+
+fn stream_validate_content_range(value: Option[String], start: i64, end: i64,
+    total: i64,
+) -> Result[void, StreamError] {
+    let field = value orelse { return Err(StreamError.Protocol("missing Content-Range")) }
+    let invalid = StreamError.Protocol("invalid Content-Range")
+    let (unit, range) = split_once(field, " ") orelse { return Err(invalid) }
+    if to_lower(unit) != "bytes" { return Err(invalid) }
+    let (bounds, size) = split_once(range, "/") orelse { return Err(invalid) }
+    let (first, last) = split_once(bounds, "-") orelse { return Err(invalid) }
+    let actual_start = try stream_unsigned_number(first, 10)
+    let actual_end = try stream_unsigned_number(last, 10)
+    let actual_total = try stream_unsigned_number(size, 10)
+    if actual_start != start || actual_end != end || actual_total != total {
+        return Err(StreamError.Protocol("S3 Content-Range does not match requested range or object size"))
+    }
+    return Ok(void)
 }
 
 fn stream_bytes(capacity: i64) -> Result[ByteBuffer, StreamError] {

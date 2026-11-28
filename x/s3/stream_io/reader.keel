@@ -230,7 +230,8 @@ impl Reader {
         }
         self.active_transfers = 1
         self.transfers_started += 1
-        let result = stream_http_get_range(url, self.offset, self.offset + count - 1,
+        let end = self.offset + count - 1
+        let result = stream_http_get_range(url, self.offset, end,
             self.etag, self.config.tls, self.cancel,
         )
         self.active_transfers = 0
@@ -256,6 +257,12 @@ impl Reader {
             body.destroy()
             if status >= 400 { return Err(StreamError.Service(status, "")) }
             return Err(StreamError.Protocol("S3 range request did not return partial content"))
+        }
+        if status == 206 {
+            stream_validate_content_range(reply.content_range, self.offset, end, self.object_size) catch |e| {
+                body.destroy()
+                return Err(e)
+            }
         }
         if body.len() != count {
             let length = body.len()

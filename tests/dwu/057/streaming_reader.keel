@@ -92,7 +92,8 @@ fn serve(mode: i64, port: Channel) -> Result[void, NetErr] {
     let mut listener = try tcp_listen_loopback()
     defer listener.close()
     port.send(listener.port) catch |_| { return Err(NetErr.IoFailed) }
-    let count = if mode == 0 { 5 } else { 2 }
+    let count = if mode == 0 || mode == 4 { 5 } else { 2 }
+    let length = if mode == 0 { 10 } else if mode == 1 || mode == 4 { 8 } else { 4 }
     for index in 0..count {
         let mut stream = try listener.accept()
         defer stream.close()
@@ -112,7 +113,6 @@ fn serve(mode: i64, port: Channel) -> Result[void, NetErr] {
                 method == "HEAD" && find_byte_offset(target, "/bucket/dir/object", 0) != None,
                 "reader HEAD",
             )
-            let length = if mode == 0 { 10 } else if mode == 1 { 8 } else { 4 }
             try send_text(stream, "HTTP/1.1 200 OK\r\nContent-Length: " ++ fmt_i64(length) ++
                 "\r\nETag: \"reader\"\r\nConnection: close\r\n\r\n",
             )
@@ -125,6 +125,9 @@ fn serve(mode: i64, port: Channel) -> Result[void, NetErr] {
         )
         require(field(headers, "if-match") == "\"reader\"", "reader If-Match")
         let (start, end) = range_bounds(headers)
+        let content_range = "Content-Range: bytes " ++ fmt_i64(start) ++ "-" ++ fmt_i64(end) ++ "/" ++
+            fmt_i64(length) ++ "\r\n"
+        let partial_headers = content_range ++ "ETag: \"reader\"\r\n"
         if mode == 0 {
             let starts = [0, 3, 6, 9]
             let ends = [2, 5, 8, 9]
@@ -133,23 +136,32 @@ fn serve(mode: i64, port: Channel) -> Result[void, NetErr] {
             if index == 2 {
                 try send_text(stream,
                     "HTTP/1.1 206 Partial Content\r\nTransfer-Encoding: chunked\r\n" ++
-                    "ETag: \"reader\"\r\nConnection: close\r\n\r\n",
+                    partial_headers ++ "Connection: close\r\n\r\n",
                 )
                 try send_text(stream, fmt_i64(byte_len(part)) ++ "\r\n" ++ part ++ "\r\n0\r\n\r\n")
             } else {
-                try respond(stream, "206 Partial Content", "ETag: \"reader\"\r\n", part)
+                try respond(stream, "206 Partial Content", partial_headers, part)
             }
         } else if mode == 1 {
             require(start == 0 && end == 3, "cancel range")
-            try respond(stream, "206 Partial Content", "ETag: \"reader\"\r\n", "abcd")
+            try respond(stream, "206 Partial Content", partial_headers, "abcd")
         } else if mode == 2 {
             require(start == 0 && end == 3, "truncated range")
             try send_text(stream, "HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n" ++
-                "ETag: \"reader\"\r\nConnection: close\r\n\r\nab",
+                partial_headers ++ "Connection: close\r\n\r\nab",
             )
-        } else {
+        } else if mode == 3 {
             require(start == 0 && end == 3, "small object range")
-            try respond(stream, "206 Partial Content", "ETag: \"reader\"\r\n", "abcd")
+            try respond(stream, "206 Partial Content", partial_headers, "abcd")
+        } else {
+            require(start == 0 && end == 3, "retried range bounds")
+            let range = match index {
+                1 => "Content-Range: bytes 4-7/8\r\n",
+                2 => "Content-Range: bytes 0-4/8\r\n",
+                3 => "Content-Range: bytes 0-3/9\r\n",
+                _ => content_range,
+            }
+            try respond(stream, "206 Partial Content", range, if index == 1 { "efgh" } else { "abcd" })
         }
     }
     return Ok(void)
@@ -302,6 +314,29 @@ fn test_final_tail(port: i64) -> Result[void, StreamError] {
     return Ok(void)
 }
 
+fn test_content_range(port: i64) -> Result[void, StreamError] {
+    let mut config = ReaderConfig.create()
+    config.chunk_size = 4
+    let mut reader = try reader_client(port, config, None)
+    defer reader.destroy()
+    for _ in 0..3 {
+        match reader.read_chunk() {
+            Ok(Some(chunk)) => {
+                chunk.destroy()
+                return Err(StreamError.Invalid("mismatched Content-Range accepted"))
+            },
+            Ok(None) => { return Err(StreamError.Invalid("mismatched Content-Range reached EOF")) },
+            Err(StreamError.Protocol(_)) => {},
+            Err(e) => { return Err(e) },
+        }
+        require(reader.position() == 0 && reader.stats().bytes_read == 0, "invalid range advanced reader")
+    }
+    let chunk = (try reader.read_chunk()) orelse { return Err(StreamError.Invalid("missing retried range")) }
+    defer chunk.destroy()
+    require(chunk.offset == 0 && chunk.len() == 4 && reader.position() == 4, "retried range position")
+    return Ok(void)
+}
+
 fn run_case(manager: TaskMgr, mode: i64) -> Result[void, StreamError] {
     let port = Channel.create(1)
     defer port.destroy()
@@ -315,8 +350,10 @@ fn run_case(manager: TaskMgr, mode: i64) -> Result[void, StreamError] {
         try test_cancel(ready)
     } else if mode == 2 {
         try test_truncated(ready)
-    } else {
+    } else if mode == 3 {
         try test_final_tail(ready)
+    } else {
+        try test_content_range(ready)
     }
     if !manager.join(monotonic_now_ns() + 5000000000) {
         return Err(StreamError.Invalid("join reader mock"))
@@ -327,7 +364,7 @@ fn run_case(manager: TaskMgr, mode: i64) -> Result[void, StreamError] {
 fn main() -> i64 {
     let manager = TaskMgr.isolated(1, 2)
     defer manager.destroy()
-    for mode in 0..4 {
+    for mode in 0..5 {
         run_case(manager, mode) catch |_| { return mode + 1 }
     }
     println("DWU 057 streaming reader PASS")
