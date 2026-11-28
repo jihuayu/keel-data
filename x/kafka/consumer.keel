@@ -292,7 +292,8 @@ impl AsyncConsumer {
     }
 
     fn recover_group(self, error: KafkaError) -> void {
-        if retry_transport(error) {
+        let transport_failure = retry_transport(error)
+        if transport_failure || error.code == 15 || error.code == 16 {
             self.group_gate.lock()
             let mut state = self.group.get().state.get()
             destroy_group_coordinator(state.coordinator)
@@ -300,8 +301,9 @@ impl AsyncConsumer {
             state.active = false
             self.group.get().state.set(state)
             self.group_gate.unlock()
+            if !self.stopping() { self.pool.refresh_metadata() catch |_| {} }
         }
-        if !retry_transport(error) && error.kind != KafkaErrorKind.RebalanceRequired &&
+        if !transport_failure && error.kind != KafkaErrorKind.RebalanceRequired &&
            error.code != 14 && error.code != 15 && error.code != 16 && error.code != 79 && !retry_leader(error.code) {
             self.set_group_error(Some(error))
         }

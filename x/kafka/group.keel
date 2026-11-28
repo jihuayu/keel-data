@@ -769,7 +769,12 @@ struct KafkaCoordinatorLookup {
 }
 
 fn find_pool_coordinator(pool: KafkaBrokerPool, key: String, kind: u8) -> Result[KafkaPoolPeer, KafkaError] {
-    let address = try pool_discover(pool, KafkaCoordinatorLookup { key: key, kind: kind }, discover_pool_coordinator)
+    let lookup = KafkaCoordinatorLookup { key: key, kind: kind }
+    let address = pool_discover(pool, lookup, discover_pool_coordinator) catch |error| {
+        if !retry_transport(error) { return Err(error) }
+        try pool.refresh_metadata()
+        try pool_discover(pool, lookup, discover_pool_coordinator)
+    }
     defer address.destroy()
     return pool.peer(address)
 }

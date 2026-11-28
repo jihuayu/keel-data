@@ -129,6 +129,7 @@ struct KafkaProdMockState {
     revoked: i64,
     allow_rebalance: bool,
     rebalanced: bool,
+    move_group_coordinator: bool,
     controller: i64,
     creates: i64,
     deletes: i64,
@@ -221,6 +222,7 @@ fn mock_metadata(mock: KafkaProdMock, out: ByteBuffer, version: i64) -> void {
         s.metadata_requests += 1
         s.refresh_waiting = s.hold_refresh
         s.hold_refresh = false
+        if s.move_group_coordinator { s.broker_two_moved = true }
         s
     })
     if state.refresh_waiting {
@@ -264,7 +266,7 @@ fn mock_find(mock: KafkaProdMock, out: ByteBuffer, req: ByteBuffer, start: i64, 
     let broker = if kind == 1 || word(req, start + 2, 1) == 112 { 2 } else { 1 }
     number(out, broker, 4)
     text(out, "127.0.0.1")
-    number(out, if broker == 2 { mock.second.port } else { mock.first.port }, 4)
+    number(out, if broker == 2 && !mock.state.get().broker_two_moved { mock.second.port } else { mock.first.port }, 4)
 }
 
 fn mock_init(mock: KafkaProdMock, out: ByteBuffer, req: ByteBuffer, start: i64, version: i64, broker: i64) -> void {
@@ -499,7 +501,7 @@ fn mock_fetch(mock: KafkaProdMock, out: ByteBuffer, req: ByteBuffer, start: i64,
 }
 
 fn mock_group_join(mock: KafkaProdMock, out: ByteBuffer, req: ByteBuffer, start: i64, broker: i64) -> void {
-    require(broker == 2 && word(req, start, 2) == 8, "JoinGroup routed to its coordinator")
+    require(broker == mock_group_broker(mock) && word(req, start, 2) == 8, "JoinGroup routed to its coordinator")
     let member_len = word(req, start + 14, 2)
     require(member_len == 0 || member_len == 6, "JoinGroup member ID")
     let protocol_at = start + 30 + member_len
@@ -528,7 +530,7 @@ fn mock_group_join(mock: KafkaProdMock, out: ByteBuffer, req: ByteBuffer, start:
 
 fn mock_group_sync(mock: KafkaProdMock, out: ByteBuffer, req: ByteBuffer, start: i64, broker: i64) -> void {
     let state = mock.state.update(|prev| { let mut s = prev; s.syncs += 1; s })
-    require(broker == 2 && word(req, start + 10, 4) == state.joins &&
+    require(broker == mock_group_broker(mock) && word(req, start + 10, 4) == state.joins &&
             word(req, start + 22, 4) == 0, "SyncGroup follower for current generation")
     let assignment = owned("")
     defer assignment.destroy()
@@ -544,7 +546,7 @@ fn mock_group_sync(mock: KafkaProdMock, out: ByteBuffer, req: ByteBuffer, start:
 }
 
 fn mock_heartbeat(mock: KafkaProdMock, out: ByteBuffer, req: ByteBuffer, start: i64, broker: i64) -> void {
-    require(broker == 2 && word(req, start + 14, 2) == 6, "Heartbeat carries member ID")
+    require(broker == mock_group_broker(mock) && word(req, start + 14, 2) == 6, "Heartbeat carries member ID")
     let state = mock.state.update(|prev| {
         let mut s = prev
         s.heartbeats += 1
@@ -574,9 +576,13 @@ fn mock_offset_fetch(mock: KafkaProdMock, out: ByteBuffer, req: ByteBuffer, star
 }
 
 fn mock_group_leave(mock: KafkaProdMock, out: ByteBuffer, req: ByteBuffer, start: i64, broker: i64) -> void {
-    require(broker == 2 && word(req, start + 10, 2) == 6, "LeaveGroup on close")
+    require(broker == mock_group_broker(mock) && word(req, start + 10, 2) == 6, "LeaveGroup on close")
     let _left = mock.state.update(|prev| { let mut s = prev; s.leaves += 1; s })
     number(out, 0, 2)
+}
+
+fn mock_group_broker(mock: KafkaProdMock) -> i64 {
+    return if mock.state.get().broker_two_moved { 1 } else { 2 }
 }
 
 fn mock_admin_create(mock: KafkaProdMock, out: ByteBuffer, req: ByteBuffer, start: i64, broker: i64, version: i64) -> void {
@@ -814,8 +820,14 @@ fn mock_connection(mock: KafkaProdMock, mut stream: TcpStream, broker: i64) -> R
             },
             9 => { mock_offset_fetch(mock, out, request, start, broker) },
             10 => { mock_find(mock, out, request, start, version) },
-            11 => { mock_group_join(mock, out, request, start, broker) },
-            12 => { mock_heartbeat(mock, out, request, start, broker) },
+            11 => {
+                if broker == 2 && mock.state.get().move_group_coordinator { return Ok(void) }
+                mock_group_join(mock, out, request, start, broker)
+            },
+            12 => {
+                if broker == 2 && mock.state.get().move_group_coordinator { return Ok(void) }
+                mock_heartbeat(mock, out, request, start, broker)
+            },
             13 => { mock_group_leave(mock, out, request, start, broker) },
             14 => { mock_group_sync(mock, out, request, start, broker) },
             22 => { mock_init(mock, out, request, start, version, broker) },
@@ -1273,6 +1285,12 @@ fn exercise_consumer(mock: KafkaProdMock) -> Result[void, KafkaError] {
     let scenario = consume_and_rejoin(consumer, mock, before)
     mock.complete_rejoin.complete()
     consumer.close() catch |error| { require(false, error.message) }
+    let _restored = state.update(|prev| {
+        let mut s = prev
+        s.move_group_coordinator = false
+        s.broker_two_moved = false
+        s
+    })
     return scenario
 }
 
@@ -1297,7 +1315,15 @@ fn consume_and_rejoin(consumer: AsyncConsumer, mock: KafkaProdMock, before: i64)
     let group = try consumer.group_metadata()
     defer group.destroy()
     require(group.value.generation_id == 3 && group.value.member_id == "member", "current transaction group metadata")
-    return consumer.commit("events", 0, second.next_offset)
+    try consumer.commit("events", 0, second.next_offset)
+    let metadata_requests = mock.state.get().metadata_requests
+    let _moved = mock.state.update(|prev| { let mut s = prev; s.move_group_coordinator = true; s })
+    wait_for_mock(mock.state, |s| s.syncs == 4, "consumer rejoined the re-addressed coordinator")
+    let recovered = try consumer.group_metadata()
+    defer recovered.destroy()
+    require(recovered.value.generation_id == 4 && mock.state.get().metadata_requests > metadata_requests,
+            "coordinator recovery refreshed metadata before the periodic refresh")
+    return Ok(void)
 }
 
 fn fetch_poll(consumer: AsyncConsumer) -> Result[KafkaFetchResult, KafkaError] {
@@ -1554,7 +1580,7 @@ fn main() -> i64 {
         offset_adds: 0, offset_commits: 0, enlisted: false,
         joins: 0, syncs: 0, heartbeats: 0, offset_fetch_waiting: false, leaves: 0,
         fetching_zero: 0, fetching_one: 0, assigned: 0, revoked: 0,
-        allow_rebalance: false, rebalanced: false,
+        allow_rebalance: false, rebalanced: false, move_group_coordinator: false,
         controller: 2, creates: 0, deletes: 0, config_updates: 0, descriptions: 0, offset_queries: 0, partition_two_leader: 1, producer_window: false, window_requests: 0,
     })
     let complete_rejoin = Completion.create()
