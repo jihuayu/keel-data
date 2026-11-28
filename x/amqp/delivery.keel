@@ -129,6 +129,21 @@ fn read_amqp_delivery(channel: u16, method: ByteBuffer, content: AmqpContent) ->
 }
 
 impl AmqpClient {
+    fn consumer_cancel(mut self, frame: AmqpFrame) -> Result[void, AmqpError] {
+        let mut fields = frame.fields()
+        let tag = try fields.string(1)
+        let nowait = try fields.number(1)
+        if nowait > 1 { return Err(AmqpError.Protocol("invalid Basic.Cancel nowait flag")) }
+        try fields.done()
+        if nowait == 0 {
+            let reply = try amqp_method(60, 31)
+            defer reply.destroy()
+            try amqp_shortstr(reply, tag)
+            try self.wire.send_frame(1, frame.channel, reply)
+        }
+        return Err(AmqpError.ConsumerCancelled(tag))
+    }
+
     fn delivery_frame(mut self, index: i64, frame: AmqpFrame) -> Result[void, AmqpError] {
         let mut channel = self.channels.iter_get(index)
         if frame.is_method(60, 60) {
@@ -138,6 +153,7 @@ impl AmqpClient {
             self.channels.set(index, channel)
             return Ok(void)
         }
+        if frame.is_method(60, 30) { return self.consumer_cancel(frame) }
         if frame.kind != 2 && frame.kind != 3 { return Err(AmqpError.Protocol("unexpected AMQP channel method")) }
         let mut incoming = channel.incoming orelse { return Err(AmqpError.Protocol("AMQP content arrived without Basic.Deliver")) }
         if frame.kind == 2 {

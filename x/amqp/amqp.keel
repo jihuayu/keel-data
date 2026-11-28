@@ -22,6 +22,7 @@ pub enum AmqpError {
     Closed,
     ChannelClosed(u16),
     ChannelPaused(u16),
+    ConsumerCancelled(String),
     DeliveryLimit,
     OutOfMemory,
 }
@@ -249,6 +250,7 @@ impl AmqpClient {
         return Ok(result catch |error| {
             match error {
                 AmqpError.Broker(channel, _, _, _, _) => { if channel == 0 { self.destroy() } },
+                AmqpError.ConsumerCancelled(_) => {},
                 _ => { self.destroy() },
             }
             return Err(error)
