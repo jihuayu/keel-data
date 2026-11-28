@@ -468,6 +468,101 @@ fn exercise_scans(tasks: TaskMgr) -> void {
     assert_eq(scope.join(), 0)
 }
 
+fn script_source() -> String { return "return {KEYS[1], KEYS[2], ARGV[1], ARGV[2]}" }
+fn script_hash() -> String { return "c0d2d6f81be75d67523d7c8ac69a932fbe1aa4e2" }
+
+fn serve_scripts(listener: TcpListener) -> void {
+    let mut peer = checked(listener.accept(), "accept Redis scripting client")
+    defer peer.close()
+    let suffix = bulk("2") ++ bulk("key:a") ++ bulk("key:b") ++ bulk("first") ++ bulk("binary")
+    let evalsha = "*7\r\n" ++ bulk("EVALSHA") ++ bulk(script_hash()) ++ suffix
+    let eval = "*7\r\n" ++ bulk("EVAL") ++ bulk(script_source()) ++ suffix
+    exchange(peer, evalsha, "-NOSCRIPT No matching script\r\n")
+    exchange(peer, eval, ":1\r\n")
+    exchange(peer, evalsha, ":2\r\n")
+    exchange(peer, evalsha, "-NOSCRIPTED unrelated error\r\n")
+    exchange(peer, evalsha, "-NOSCRIPT Cache was flushed\r\n")
+    exchange(peer, eval, "-ERR script rejected\r\n")
+    exchange(peer, evalsha, "-NOSCRIPT\r\n")
+    exchange(peer, eval, ":3\r\n")
+    exchange(peer, "*3\r\n" ++ bulk("EVALSHA") ++ bulk("59b6ab2fbe0ee4b25733de0f62e6cda4899ef8e9") ++ bulk("0"), ":7\r\n")
+    expect_eof(peer)
+}
+
+fn assert_script_digest(source: String, expected: String) -> void {
+    let script = checked(RedisScript.create(source), "prepare SHA-1 vector")
+    assert_eq(script.sha1(), expected)
+}
+
+fn assert_script_result(cache: RedisScriptCache, script: RedisScript, keys: Vec[RedisArg],
+                        args: Vec[RedisArg], expected: i64) -> void {
+    let reply = checked(cache.eval(script, keys, args), "evaluate Lua script")
+    defer reply.destroy()
+    assert_eq(reply.data(), RedisValue.Int(expected))
+}
+
+fn assert_script_error(cache: RedisScriptCache, script: RedisScript, keys: Vec[RedisArg],
+                       args: Vec[RedisArg], expected: String) -> void {
+    match cache.eval(script, keys, args) {
+        Err(error) => { assert_eq(error, RedisErr.Server(expected)) },
+        Ok(reply) => {
+            reply.destroy()
+            assert_msg(false, "expected script error")
+        },
+    }
+}
+
+fn exercise_scripts(tasks: TaskMgr) -> void {
+    assert_script_digest("", "da39a3ee5e6b4b0d3255bfef95601890afd80709")
+    assert_script_digest("abc", "a9993e364706816aba3e25717850c26c9cd0d89d")
+    let padding = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert_script_digest(padding, "c1c8bbdc22796e28c0e15163d20899b65621d65a")
+    assert_script_digest(padding ++ "a", "c2db330f6083854c99d4b5bfb6e8f29f201be699")
+    assert_script_digest("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmno" ++
+        "ijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu", "a49b2446a02c645bf419f995b67091253a04a259")
+    assert_script_digest("return \"猫\"", "94fbaaa6be92e9d287601eac83b89a68a15e5c93")
+    assert_script_digest(script_source(), script_hash())
+
+    let mut listener = listen()
+    defer listener.close()
+    let scope = TaskScope.create(tasks, monotonic_now_ns() + 5000000000)
+    defer scope.destroy()
+    checked(scope.spawn(move || serve_scripts(listener)), "spawn Redis scripting peer")
+    let client = checked(RedisClient.connect("127.0.0.1", listener.port), "connect Redis scripting client")
+    defer client.close()
+    let cache = checked(RedisScriptCache.with_capacity(client, 1), "create Redis script cache")
+    defer cache.destroy()
+    let script = checked(RedisScript.create(script_source()), "prepare Lua script")
+    let keys = Vec[RedisArg].with_capacity(2)
+    defer keys.destroy()
+    keys.push(RedisArg.Text("key:a"))
+    keys.push(RedisArg.Text("key:b"))
+    let args = Vec[RedisArg].with_capacity(2)
+    defer args.destroy()
+    let bytes = checked(Bytes.owned_from_str("binary"), "build binary script argument")
+    defer bytes.destroy()
+    args.push(RedisArg.Text("first"))
+    args.push(RedisArg.Binary(bytes))
+    assert_msg(!cache.is_loaded(script), "script cache starts empty")
+    assert_script_result(cache, script, keys, args, 1)
+    assert_msg(cache.is_loaded(script), "EVAL fallback populates script cache")
+    assert_script_result(cache, script, keys, args, 2)
+    assert_script_error(cache, script, keys, args, "NOSCRIPTED unrelated error")
+    assert_msg(cache.is_loaded(script), "unrelated server error preserves cached status")
+    assert_script_error(cache, script, keys, args, "ERR script rejected")
+    assert_msg(!cache.is_loaded(script), "NOSCRIPT invalidates status when fallback fails")
+    assert_script_result(cache, script, keys, args, 3)
+    assert_msg(cache.is_loaded(script), "script cache reloads after eviction")
+    keys.clear()
+    args.clear()
+    let zero_key = checked(RedisScript.create("return 7"), "prepare zero-key Lua script")
+    assert_script_result(cache, zero_key, keys, args, 7)
+    assert_msg(cache.is_loaded(zero_key) && !cache.is_loaded(script), "script cache stays within its capacity")
+    client.close()
+    assert_msg(!cache.is_loaded(zero_key), "script cache status requires an open connection")
+    assert_eq(scope.join(), 0)
+}
+
 fn fd_count() -> i64 {
     let mut open = 0
     for fd in 0..1024 { if unsafe { fcntl(fd as i32, 1) } >= 0 { open += 1 } }
@@ -480,6 +575,7 @@ fn exercise() -> void {
     exercise_cluster(tasks)
     exercise_sentinel(tasks)
     exercise_scans(tasks)
+    exercise_scripts(tasks)
 }
 
 fn main() -> i64 {

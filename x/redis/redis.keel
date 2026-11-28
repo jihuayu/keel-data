@@ -9,6 +9,7 @@ import endpoint
 import cluster
 import sentinel
 import scan
+import script
 
 import std.bytes.{ByteBuffer}
 import std.collections.{Vec}
