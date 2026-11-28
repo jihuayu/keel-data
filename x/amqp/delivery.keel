@@ -216,14 +216,14 @@ impl AmqpClient {
                 defer data.destroy()
                 return Err(try amqp_broker_error(AmqpFrame { kind: 1, channel: channel, payload: data }))
             },
-            AmqpEvent.ConsumerCancel(_, data) => {
+            AmqpEvent.ConsumerCancel(channel, data) => {
                 defer data.destroy()
                 let mut fields = AmqpFields { data: data, pos: 4 }
                 let tag = try fields.string(1)
                 try fields.number(1)
                 try fields.done()
                 try self.release_pending(data.len())
-                return Err(AmqpError.ConsumerCancelled(tag))
+                return Err(AmqpError.ConsumerCancelled(channel, tag))
             },
         }
     }
