@@ -30,9 +30,14 @@ struct KafkaGroupSession {
     state: OwnedSlot[GroupState],
 }
 
+enum KafkaGroupCoordinator {
+    Legacy(KafkaBroker),
+    Pooled(KafkaPoolPeer),
+}
+
 struct GroupState {
     id: String,
-    coordinator: Option[KafkaBroker],
+    coordinator: Option[KafkaGroupCoordinator],
     member: String,
     generation: i32,
     active: bool,
@@ -242,18 +247,18 @@ impl KafkaGroupSession {
         })
     }
 
-    fn discover_coordinator(self) -> Result[KafkaBroker, KafkaError] {
+    fn discover_coordinator(self) -> Result[KafkaGroupCoordinator, KafkaError] {
         let id = self.state.get().id
         return match self.transport {
-            KafkaGroupTransport.Legacy(client) => client.find_coordinator(id),
-            KafkaGroupTransport.Pooled(pool) => discover_group_broker(pool, id),
+            KafkaGroupTransport.Legacy(client) => Ok(KafkaGroupCoordinator.Legacy(try client.find_coordinator(id))),
+            KafkaGroupTransport.Pooled(pool) => Ok(KafkaGroupCoordinator.Pooled(try find_pool_coordinator(pool, id, 0))),
         }
     }
 
     fn version(self, key: i16, minimum: i16, preferred: i16) -> Result[i16, KafkaError] {
         return match self.transport {
             KafkaGroupTransport.Legacy(client) => client.version(key, minimum, preferred),
-            KafkaGroupTransport.Pooled(pool) => (try pool.peer(try self.coordinator())).version(pool, key, minimum, preferred),
+            KafkaGroupTransport.Pooled(pool) => (try self.pooled_coordinator()).version(pool, key, minimum, preferred),
         }
     }
 
@@ -270,16 +275,22 @@ impl KafkaGroupSession {
                     Some(wait) => broker_poll_timeout(pool, wait),
                     None => pool.request_timeout_ms,
                 }
-                (try pool.peer(try self.coordinator())).request_with_timeout(pool, key, version, flexible, body, timeout)
+                (try self.pooled_coordinator()).request_with_timeout(pool, key, version, flexible, body, timeout)
             },
         }
     }
 
     fn copy_coordinator(self) -> Result[KafkaBroker, KafkaError] {
-        return (try self.coordinator()).copy()
+        if let KafkaGroupCoordinator.Legacy(address) = try self.coordinator() { return address.copy() }
+        return Err(protocol("Kafka group uses a pooled coordinator"))
     }
 
-    fn coordinator(self) -> Result[KafkaBroker, KafkaError] {
+    fn pooled_coordinator(self) -> Result[KafkaPoolPeer, KafkaError] {
+        if let KafkaGroupCoordinator.Pooled(peer) = try self.coordinator() { return Ok(peer) }
+        return Err(protocol("Kafka group uses a legacy coordinator"))
+    }
+
+    fn coordinator(self) -> Result[KafkaGroupCoordinator, KafkaError] {
         if let Some(cached) = self.state.get().coordinator { return Ok(cached) }
         let found = try self.discover_coordinator()
         let mut state = self.state.get()
@@ -289,9 +300,12 @@ impl KafkaGroupSession {
     }
 
     fn route(self) -> Result[void, KafkaError] {
-        let address = try self.coordinator()
+        let coordinator = try self.coordinator()
         return match self.transport {
-            KafkaGroupTransport.Legacy(client) => client.route(address),
+            KafkaGroupTransport.Legacy(client) => {
+                if let KafkaGroupCoordinator.Legacy(address) = coordinator { return client.route(address) }
+                Err(protocol("Kafka group uses a pooled coordinator"))
+            },
             KafkaGroupTransport.Pooled(_) => Ok(void),
         }
     }
@@ -305,7 +319,7 @@ impl KafkaGroupSession {
                 state.member = ""
             }
             if code == 15 || code == 16 {
-                if let Some(broker) = state.coordinator { broker.destroy() }
+                destroy_group_coordinator(state.coordinator)
                 state.coordinator = None
             }
             self.state.set(state)
@@ -569,10 +583,6 @@ impl KafkaGroupSession {
     }
 }
 
-fn discover_group_broker(pool: KafkaBrokerPool, group: String) -> Result[KafkaBroker, KafkaError] {
-    return pool_discover(pool, KafkaCoordinatorLookup { key: group, kind: 0 }, discover_pool_coordinator)
-}
-
 fn plan_legacy_group(client: KafkaSession, out: ByteBuffer, members: Vec[KafkaGroupMember],
                      topics: Vec[String]) -> Result[void, KafkaError] {
     let cached = client.state.get().metadata orelse { return Err(closed()) }
@@ -608,7 +618,13 @@ fn destroy_group_slot(slot: OwnedSlot[GroupState]) -> void {
 fn release_group_names(state: GroupState) -> void {
     free_text(state.id)
     free_text(state.member)
-    if let Some(broker) = state.coordinator { broker.destroy() }
+    destroy_group_coordinator(state.coordinator)
+}
+
+fn destroy_group_coordinator(coordinator: Option[KafkaGroupCoordinator]) -> void {
+    if let Some(value) = coordinator {
+        if let KafkaGroupCoordinator.Legacy(broker) = value { broker.destroy() }
+    }
 }
 
 fn write_single_partition(out: ByteBuffer, topic: String, partition: i32) -> Result[void, KafkaError] {

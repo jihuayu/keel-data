@@ -91,6 +91,7 @@ struct KafkaProdMock {
     complete_rejoin: Completion,
     third_produce_queued: Completion,
     release_refresh: Completion,
+    release_retired_fetch: Completion,
 }
 
 struct KafkaProdMockState {
@@ -98,6 +99,8 @@ struct KafkaProdMockState {
     disconnects: i64,
     stalls: i64,
     broker_two_connections: i64,
+    broker_two_closed: i64,
+    broker_two_moved: bool,
     metadata_requests: i64,
     hold_refresh: bool,
     refresh_waiting: bool,
@@ -224,7 +227,7 @@ fn mock_metadata(mock: KafkaProdMock, out: ByteBuffer, version: i64) -> void {
     }
     number(out, 2, 4)
     mock_broker(out, 1, mock.first.port)
-    mock_broker(out, 2, mock.second.port)
+    mock_broker(out, 2, if state.broker_two_moved { mock.first.port } else { mock.second.port })
     number(out, state.controller, 4)
     number(out, 1, 4)
     number(out, 0, 2)
@@ -441,8 +444,6 @@ fn mock_fetch_batch(out: ByteBuffer, offset: i64, attributes: i64, value: String
 }
 
 fn mock_fetch(mock: KafkaProdMock, out: ByteBuffer, req: ByteBuffer, start: i64, version: i64, broker: i64) -> void {
-    let wait = word(req, start + 4, 4)
-    if wait == 350 { test_pause(wait) }
     let partition = word(req, start + 33, 4)
     require(version == 4 && (partition == 0 && broker == 1 || partition == 1 && broker == 2), "Fetch reached the partition leader")
     let isolation = word(req, start + 16, 1)
@@ -453,6 +454,13 @@ fn mock_fetch(mock: KafkaProdMock, out: ByteBuffer, req: ByteBuffer, start: i64,
         if partition == 0 { s.fetching_zero += 1 } else { s.fetching_one += 1 }
         s
     })
+    let wait = word(req, start + 4, 4)
+    if wait == 350 { test_pause(wait) }
+    if wait == 400 {
+        mock.release_retired_fetch.wait_until(monotonic_now_ns() + 2000000000) catch |_| {
+            require(false, "metadata refresh completed while Fetch was pending")
+        }
+    }
     number(out, 0, 4)
     number(out, 1, 4)
     text(out, "events")
@@ -749,6 +757,11 @@ fn mock_unconfirmed_produce(mock: KafkaProdMock, broker: i64, out: ByteBuffer, r
 }
 
 fn mock_connection(mock: KafkaProdMock, mut stream: TcpStream, broker: i64) -> Result[void, NetErr] {
+    defer {
+        if broker == 2 {
+            let _counted = mock.state.update(|prev| { let mut s = prev; s.broker_two_closed += 1; s })
+        }
+    }
     defer stream.close()
     let mut held_id = -1
     let mut held_value = 0
@@ -916,6 +929,44 @@ fn exercise_reader_lifetime(pool: KafkaBrokerPool, mock: KafkaProdMock) -> Resul
     defer reply.destroy()
     require(word(reply, 4, 4) == 2 && mock.state.get().broker_two_connections == opened,
             "pool reused the connection after the opening caller scope ended")
+    return Ok(void)
+}
+
+fn exercise_peer_retirement(mock: KafkaProdMock) -> Result[void, KafkaError] {
+    wait_for_mock(mock.state, |s| s.broker_two_closed == s.broker_two_connections, "previous pool disconnected")
+    let config = KafkaPoolConfig.create()
+    defer config.destroy()
+    let pool = try KafkaBrokerPool.connect("127.0.0.1", mock.first.port, config)
+    defer pool.close()
+    let callers = TaskMgr.isolated(1, 1)
+    defer callers.destroy()
+    callers.spawn(move || {
+        let result = pool.fetch("events", 1, 0, 8192, 400, KafkaIsolationLevel.ReadUncommitted) catch |error| {
+            require(false, error.message)
+            return
+        }
+        defer result.destroy()
+        require(result.records.len() == 1, "retired connection delivered its in-flight Fetch")
+    }) catch |_| { require(false, "start Fetch before broker address change") }
+    wait_for_mock(mock.state, |s| s.fetching_one > 0, "Fetch reached the old broker address")
+    let _moved = mock.state.update(|prev| { let mut s = prev; s.broker_two_moved = true; s })
+    try pool.refresh_metadata()
+    let body = owned("")
+    defer body.destroy()
+    let reply = try pool.request(2, 63, 0, false, body)
+    defer reply.destroy()
+    require(word(reply, 4, 4) == 1, "new requests use the refreshed broker address")
+    let state = mock.state.get()
+    require(state.broker_two_closed < state.broker_two_connections, "old socket stayed open for the in-flight request")
+    mock.release_retired_fetch.complete()
+    require(callers.join(monotonic_now_ns() + 2000000000), "retired peer drained")
+    wait_for_mock(mock.state, |s| s.broker_two_closed == s.broker_two_connections, "old socket closed while pool was still open")
+    let _restored = mock.state.update(|prev| {
+        let mut s = prev
+        s.broker_two_moved = false
+        s.fetching_one = 0
+        s
+    })
     return Ok(void)
 }
 
@@ -1409,7 +1460,8 @@ fn main() -> i64 {
     let clients = TaskMgr.isolated(2, 0)
     let servers = TaskMgr.isolated(2, 2)
     let state = Mutex[KafkaProdMockState].create(KafkaProdMockState {
-        stopping: false, disconnects: 0, stalls: 0, broker_two_connections: 0, metadata_requests: 0, leader: 2,
+        stopping: false, disconnects: 0, stalls: 0, broker_two_connections: 0, broker_two_closed: 0,
+        broker_two_moved: false, metadata_requests: 0, leader: 2,
         hold_refresh: false, refresh_waiting: false,
         next_sequence: 0, producer_requests: 0, batches: 0, reroutes: 0,
         txn_sequence: 0, txn_touches: 0, txn_commits: 0, txn_aborts: 0, offset_adds: 0, offset_commits: 0, enlisted: false,
@@ -1420,13 +1472,16 @@ fn main() -> i64 {
     let complete_rejoin = Completion.create()
     let third_produce_queued = Completion.create()
     let release_refresh = Completion.create()
+    let release_retired_fetch = Completion.create()
     let mock = KafkaProdMock {
         first: first, second: second, clients: clients, state: state, complete_rejoin: complete_rejoin,
         third_produce_queued: third_produce_queued, release_refresh: release_refresh,
+        release_retired_fetch: release_retired_fetch,
     }
     servers.spawn(move || { mock_accept(mock, first, 1) }) catch |_| { require(false, "start broker 1") }
     servers.spawn(move || { mock_accept(mock, second, 2) }) catch |_| { require(false, "start broker 2") }
     exercise_pool(mock) catch |error| { require(false, error.message) }
+    exercise_peer_retirement(mock) catch |error| { require(false, error.message) }
     exercise_bootstrap_timeout() catch |error| { require(false, error.message) }
     exercise_producer(mock) catch |error| { println(error.message); require(false, "async producer scenario") }
     require(state.get().next_sequence == 5 && state.get().producer_requests == 6, "close drained all records with bounded retries")
@@ -1452,6 +1507,7 @@ fn main() -> i64 {
     complete_rejoin.destroy()
     third_produce_queued.destroy()
     release_refresh.destroy()
+    release_retired_fetch.destroy()
     no_leaks(bytes, handles)
     println("x.kafka production PASS")
     return 0

@@ -31,7 +31,8 @@ impl KafkaPoolConfig {
 
 // Stop dependents and finish outstanding calls before closing the pool.
 pub struct KafkaBrokerPool {
-    peers: OwnedVec[KafkaPoolPeer],
+    peers: OwnedVec[KafkaPeerEntry],
+    next_peer_id: OwnedSlot[i64],
     seeds: Vec[KafkaBroker],
     registry: CoMutex,
     discovery: CoMutex,
@@ -48,6 +49,17 @@ pub struct KafkaBrokerPool {
 }
 
 struct KafkaPoolPeer {
+    id: i64,
+}
+
+struct KafkaPeerEntry {
+    id: i64,
+    peer: KafkaPeer,
+    users: i64,
+    retired: bool,
+}
+
+struct KafkaPeer {
     broker: KafkaBroker,
     state: OwnedSlot[KafkaPeerState],
     writer: CoMutex,
@@ -97,19 +109,26 @@ impl KafkaBrokerPool {
         }
         let name = try own_text(config.client.client_id)
         let seeds = copy_seeds(host, port, config.client.brokers) catch |error| { free_text(name); return Err(error) }
-        let peers = OwnedVec[KafkaPoolPeer].create(0) catch |error| {
+        let peers = OwnedVec[KafkaPeerEntry].create(0) catch |error| {
+            free_text(name)
+            destroy_brokers(seeds)
+            return Err(error)
+        }
+        let next_peer_id = OwnedSlot[i64].create(1) catch |error| {
+            peers.items.destroy()
             free_text(name)
             destroy_brokers(seeds)
             return Err(error)
         }
         let cluster = OwnedSlot[Option[KafkaClusterMetadata]].create(None) catch |error| {
+            next_peer_id.destroy()
             peers.items.destroy()
             free_text(name)
             destroy_brokers(seeds)
             return Err(error)
         }
         let pool = KafkaBrokerPool {
-            peers: peers, seeds: seeds, cluster: cluster,
+            peers: peers, next_peer_id: next_peer_id, seeds: seeds, cluster: cluster,
             registry: CoMutex.create(), discovery: CoMutex.create(), refresh_gate: CoMutex.create(),
             stop: Completion.create(),
             manager: TaskMgr.isolated(2, 0), maintenance: TaskMgr.isolated(1, 1),
@@ -129,6 +148,7 @@ impl KafkaBrokerPool {
         let stop = self.stop
         let maintenance = self.maintenance
         let peers = self.peers
+        let next_peer_id = self.next_peer_id
         let manager = self.manager
         let cluster = self.cluster
         let registry = self.registry
@@ -139,8 +159,9 @@ impl KafkaBrokerPool {
         stop.complete()
         let _done = maintenance.join(0)
         maintenance.destroy()
-        for index in 0..peers.items.len() { peers.items.iter_get(index).destroy() }
+        for index in 0..peers.items.len() { peers.items.iter_get(index).peer.destroy() }
         peers.items.destroy()
+        next_peer_id.destroy()
         let _joined = manager.join(0)
         manager.destroy()
         if let Some(snapshot) = cluster.get() { snapshot.data.destroy() }
@@ -169,6 +190,7 @@ impl KafkaBrokerPool {
         self.discovery.lock()
         let previous = self.cluster.get()
         self.cluster.set(Some(next))
+        self.retire_peers(next.data.brokers)
         self.discovery.unlock()
         if let Some(snapshot) = previous { snapshot.data.destroy() }
         return Ok(void)
@@ -238,19 +260,79 @@ impl KafkaBrokerPool {
         self.registry.lock()
         defer self.registry.unlock()
         for index in 0..self.peers.items.len() {
-            let peer = self.peers.items.iter_get(index)
-            if (peer.broker.id == broker.id || peer.broker.id == -1 || broker.id == -1) &&
-               same_address(peer.broker, broker) { return Ok(peer) }
+            let entry = self.peers.items.iter_get(index)
+            if !entry.retired && matches_peer(entry.peer.broker, broker) { return Ok(KafkaPoolPeer { id: entry.id }) }
         }
+        let id = self.next_peer_id.get()
+        if id == 9223372036854775807 { return Err(limit()) }
         let address = try broker.copy()
         let state = OwnedSlot[KafkaPeerState].create(KafkaPeerState {
             connection: None, generation: 0, reconnect_at: 0, backoff_ms: self.reconnect_backoff_ms,
         }) catch |error| { address.destroy(); return Err(error) }
-        let peer = KafkaPoolPeer {
+        let peer = KafkaPeer {
             broker: address, state: state, writer: CoMutex.create(), permits: Semaphore.create(self.max_in_flight),
         }
-        self.peers.push(peer) catch |error| { peer.destroy(); return Err(error) }
-        return Ok(peer)
+        self.peers.push(KafkaPeerEntry { id: id, peer: peer, users: 0, retired: false }) catch |error| {
+            peer.destroy()
+            return Err(error)
+        }
+        self.next_peer_id.set(id + 1)
+        return Ok(KafkaPoolPeer { id: id })
+    }
+
+    fn retire_peers(self, brokers: Vec[KafkaBroker]) -> void {
+        self.registry.lock()
+        defer self.registry.unlock()
+        let entries = self.peers.items
+        let mut index = entries.len()
+        while index > 0 {
+            index -= 1
+            let mut entry = entries.iter_get(index)
+            let address = entry.peer.broker
+            if entry.retired || contains_peer(brokers, address) || contains_peer(self.seeds, address) { continue }
+            if entry.users == 0 {
+                let _removed = entries.swap_remove(index)
+                entry.peer.destroy()
+            } else {
+                entry.retired = true
+                let _stored = entries.set(index, entry)
+            }
+        }
+    }
+
+    // A route is a registry ID. Only an active operation holds the peer's
+    // resources, including when it is waiting for an in-flight permit.
+    fn acquire_peer(self, route: KafkaPoolPeer) -> Result[KafkaPeer, KafkaError] {
+        self.registry.lock()
+        defer self.registry.unlock()
+        let entries = self.peers.items
+        for index in 0..entries.len() {
+            let mut entry = entries.iter_get(index)
+            if entry.id == route.id && !entry.retired {
+                entry.users += 1
+                let _stored = entries.set(index, entry)
+                return Ok(entry.peer)
+            }
+        }
+        return Err(disconnected())
+    }
+
+    fn release_peer(self, route: KafkaPoolPeer) -> void {
+        self.registry.lock()
+        defer self.registry.unlock()
+        let entries = self.peers.items
+        for index in 0..entries.len() {
+            let mut entry = entries.iter_get(index)
+            if entry.id != route.id { continue }
+            entry.users -= 1
+            if entry.users == 0 && entry.retired {
+                let _removed = entries.swap_remove(index)
+                entry.peer.destroy()
+            } else {
+                let _stored = entries.set(index, entry)
+            }
+            return
+        }
     }
 
     fn load_cluster(self) -> Result[KafkaClusterMetadata, KafkaError] {
@@ -282,7 +364,45 @@ impl KafkaBrokerPool {
     }
 }
 
+fn matches_peer(left: KafkaBroker, right: KafkaBroker) -> bool {
+    return (left.id == right.id || left.id == -1 || right.id == -1) && same_address(left, right)
+}
+
+fn contains_peer(brokers: Vec[KafkaBroker], address: KafkaBroker) -> bool {
+    for index in 0..brokers.len() {
+        if matches_peer(address, brokers.iter_get(index)) { return true }
+    }
+    return false
+}
+
 impl KafkaPoolPeer {
+    fn version(self, pool: KafkaBrokerPool, key: i16, minimum: i16, preferred: i16) -> Result[i16, KafkaError] {
+        let peer = try pool.acquire_peer(self)
+        defer pool.release_peer(self)
+        return peer.version(pool, key, minimum, preferred)
+    }
+
+    fn request(self, pool: KafkaBrokerPool, key: i16, version: i16, flexible: bool,
+               body: ByteBuffer) -> Result[ByteBuffer, KafkaError] {
+        return self.request_with_timeout(pool, key, version, flexible, body, pool.request_timeout_ms)
+    }
+
+    fn request_with_timeout(self, pool: KafkaBrokerPool, key: i16, version: i16, flexible: bool,
+                            body: ByteBuffer, timeout_ms: i64) -> Result[ByteBuffer, KafkaError] {
+        let peer = try pool.acquire_peer(self)
+        defer pool.release_peer(self)
+        return peer.request(pool, key, version, flexible, body, timeout_ms)
+    }
+
+    fn send_unacknowledged(self, pool: KafkaBrokerPool, key: i16, version: i16,
+                           body: ByteBuffer) -> Result[void, KafkaError] {
+        let peer = try pool.acquire_peer(self)
+        defer pool.release_peer(self)
+        return peer.send_unacknowledged(pool, key, version, body)
+    }
+}
+
+impl KafkaPeer {
     fn destroy(self) -> void {
         let state = self.state
         let writer = self.writer
@@ -305,12 +425,7 @@ impl KafkaPoolPeer {
     // The writer lock serializes frame writes and generation changes. The
     // reader only takes the connection lock to deliver a completed frame.
     fn request(self, pool: KafkaBrokerPool, key: i16, version: i16, flexible: bool,
-               body: ByteBuffer) -> Result[ByteBuffer, KafkaError] {
-        return self.request_with_timeout(pool, key, version, flexible, body, pool.request_timeout_ms)
-    }
-
-    fn request_with_timeout(self, pool: KafkaBrokerPool, key: i16, version: i16, flexible: bool,
-                            body: ByteBuffer, timeout_ms: i64) -> Result[ByteBuffer, KafkaError] {
+               body: ByteBuffer, timeout_ms: i64) -> Result[ByteBuffer, KafkaError] {
         self.permits.acquire()
         defer self.permits.release()
         let completion = Completion.try_create() orelse { return Err(memory()) }
@@ -573,7 +688,7 @@ fn pool_discover[C, T](pool: KafkaBrokerPool, input: C,
     defer metadata.destroy()
     let mut failure = disconnected()
     for index in 0..metadata.brokers.len() {
-        let peer = try pool.peer(metadata.brokers.iter_get(index))
+        let peer = pool.broker(metadata.brokers.iter_get(index).id) catch |error| { failure = error; continue }
         let response = send(peer, pool, input) catch |error| {
             if !retry_transport(error) && error.code != 35 { return Err(error) }
             failure = error
@@ -584,7 +699,7 @@ fn pool_discover[C, T](pool: KafkaBrokerPool, input: C,
     return Err(failure)
 }
 
-impl KafkaPoolPeer {
+impl KafkaPeer {
     fn send_unacknowledged(self, pool: KafkaBrokerPool, key: i16, version: i16,
                            body: ByteBuffer) -> Result[void, KafkaError] {
         self.permits.acquire()

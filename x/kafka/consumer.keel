@@ -268,7 +268,7 @@ impl AsyncConsumer {
         if retry_transport(error) {
             self.group_gate.lock()
             let mut state = self.group.get().state.get()
-            if let Some(address) = state.coordinator { address.destroy() }
+            destroy_group_coordinator(state.coordinator)
             state.coordinator = None
             state.active = false
             self.group.get().state.set(state)
