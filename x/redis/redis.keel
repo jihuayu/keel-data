@@ -7,6 +7,7 @@ import client
 import pool
 import endpoint
 import cluster
+import sentinel
 
 import std.bytes.{ByteBuffer}
 import std.collections.{Vec}
