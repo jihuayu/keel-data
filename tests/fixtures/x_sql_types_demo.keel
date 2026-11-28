@@ -1,6 +1,7 @@
 //! Exact SQL values and unified driver scanning.
 
 import x.sql.{Decimal, DecimalErr, DecimalRounding, Date, Time, Timestamp, TemporalErr, Uuid, UuidErr, SqlScanner, SqlRow, SqlRowView, SqlValue, ScanErr, Null}
+import x.sqlite.{SqliteDb}
 import std.text.{repeat}
 
 fn decimal(text: String) -> Decimal {
@@ -211,10 +212,55 @@ fn check_scanner() -> Result[void, ScanErr] {
     return Ok(void)
 }
 
+fn check_sqlite_row(db: SqliteDb) -> Result[void, ScanErr] {
+    let rows = db.query(
+        "SELECT '12345678901234567890123456789.123456789' AS amount, " ++
+        "'2024-02-29T23:01:02.123456789+08:00' AS instant, '2000-02-29' AS day, " ++
+        "'12:34:56.000000001' AS clock, X'00112233445566778899AABBCCDDEEFF' AS id, " ++
+        "NULL AS missing, 1 AS flag, 2.5 AS float_value, 'hello' AS text_value, 17 AS integer_value, " ++
+        "'1900-02-29' AS invalid_date"
+    ) catch |_| { return Err(ScanErr.DriverError) }
+    defer rows.destroy()
+    let row = rows.sql_row(0) orelse { return Err(ScanErr.IndexOutOfBounds) }
+    assert(row.column_count() == 11 && row.column_index("id") == Some(4))
+    assert(row.column_name(-1) == None && rows.sql_row(1) == None)
+    assert((try row.get_decimal(0)).eq(decimal("12345678901234567890123456789.123456789")))
+    assert((try row.scan[Timestamp](1)).to_utc().to_string() == "2024-02-29T15:01:02.123456789Z")
+    assert((try row.get_date(2)).to_string() == "2000-02-29")
+    assert((try row.get_time(3)).nanosecond() == 1)
+    assert((try row.scan[Uuid](4)).to_string() == "00112233-4455-6677-8899-aabbccddeeff")
+    assert((try row.get_bytes(4)).len() == 16)
+    assert((try row.get_null_uuid(5)).is_null() && (try row.get_null_timestamp(5)).is_null())
+    assert(try row.get_bool(6) && try row.get_f64(7) == 2.5)
+    assert(try row.get_string(8) == "hello" && try row.get_i64(9) == 17)
+    assert((try row.get_decimal(9)).eq(decimal("17")))
+    assert(match row.get_decimal(7) { Err(ScanErr.TypeMismatch) => true, _ => false })
+    assert(match row.get_i64(5) { Err(ScanErr.NullValue) => true, _ => false })
+    assert(match row.get_string(11) { Err(ScanErr.IndexOutOfBounds) => true, _ => false })
+    assert(match row.get_date(10) { Err(ScanErr.Temporal(TemporalErr.InvalidDate)) => true, _ => false })
+    return Ok(void)
+}
+
+fn check_sqlite() -> Result[void, ScanErr] {
+    let db = SqliteDb.open_memory() catch |_| { return Err(ScanErr.DriverError) }
+    defer { db.close() catch |_| { assert_msg(false, "close SQLite") } }
+    try check_sqlite_row(db)
+
+    let stmt = db.prepare("SELECT '2024-02-29' AS day") catch |_| { return Err(ScanErr.DriverError) }
+    defer { stmt.close() catch |_| { assert_msg(false, "close SQLite statement") } }
+    assert(stmt.step() catch |_| { return Err(ScanErr.DriverError) })
+    let current = stmt.row() catch |_| { return Err(ScanErr.DriverError) }
+    defer current.destroy()
+    let view = current.sql_row(0) orelse { return Err(ScanErr.IndexOutOfBounds) }
+    assert((try view.get_date(0)).to_string() == "2024-02-29")
+    return Ok(void)
+}
+
 fn main() -> i32 {
     check_decimal() catch |_| { assert_msg(false, "decimal fixture") }
     check_temporal() catch |_| { assert_msg(false, "temporal fixture") }
     check_uuid() catch |_| { assert_msg(false, "UUID fixture") }
     check_scanner() catch |_| { assert_msg(false, "scanner fixture") }
+    check_sqlite() catch |_| { assert_msg(false, "SQLite scanner fixture") }
     return 0
 }
