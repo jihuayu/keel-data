@@ -11,9 +11,12 @@ All packages depend strictly on public `std.*` APIs (zero `std.internal` imports
 | `x.sql` | Parameterized SQL rewriting, URI/DSN parsing, retry/backoff policies, and generic connection pooling (`SqlConnPool`) |
 | `x.sqlite` | SQLite client with prepared statements, transactions, online backups, incremental BLOB I/O, and reader/writer pools |
 | `x.pg` | PostgreSQL wire-protocol client and pool with TLS, prepared statements, pipelined batches, `COPY`, and `LISTEN`/`NOTIFY` |
-| `x.mysql` | MySQL wire-protocol client and pool with TLS, prepared statements, and streaming result sets |
-| `x.redis` | Redis RESP2/RESP3 client and pool with TLS, pipelining, and Pub/Sub |
+| `x.mysql` | MySQL wire-protocol client and pool with TLS, prepared statements, streaming results, RSA authentication, and zlib/zstd compression |
+| `x.redis` | Redis RESP2/RESP3 client and pool with TLS, pipelining, Pub/Sub, Cluster and Sentinel discovery, Lua script caching, and cursor-based scans |
 | `x.kafka` | Kafka producer and consumer-group client with broker discovery and record-batch compression |
+| `x.s3` | S3-compatible object client with SigV4 request and presigned-URL signing, TLS, listings, and multipart uploads |
+| `x.nats` | NATS Core client with authentication, queue subscriptions, and request/reply |
+| `x.amqp` | AMQP 0-9-1 client with channels, delivery reassembly, heartbeats, and consumer cancellation |
 
 ## Session time zones
 
@@ -38,7 +41,11 @@ Run the full standalone verification suite from the repository root:
 KEELC=/path/to/keelc ./scripts/test.sh
 ```
 
-Omit `KEELC` to use `keelc` from `PATH`. The runner builds the `x/sql` and `x/sqlite` native archives, runs 12 fixtures covering SQL types and scanning, connection pools, SQLite, PostgreSQL, MySQL, Redis, and Kafka, and asserts zero `std.internal` or `keel/runtime/` header references.
+Omit `KEELC` to use `keelc` from `PATH`. The runner builds the `x/sql` and
+`x/sqlite` native archives, runs 20 fixtures covering SQL types and scanning,
+connection pools, SQLite, PostgreSQL, MySQL protocol and compression, Redis
+Cluster/Sentinel/scripting/scans, Kafka, S3, NATS, and AMQP, and asserts zero
+`std.internal` or `keel/runtime/` header references.
 
 To build or run `x/sqlite` individually:
 
