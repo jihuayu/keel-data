@@ -364,6 +364,7 @@ fn main() -> i64 {
     amqp_heartbeat_timeout(amqp_port) catch |_| { mq_require(false, "AMQP heartbeat timeout fixture") }
     amqp_heartbeat_check_timeout(amqp_port) catch |_| { mq_require(false, "AMQP heartbeat check fixture") }
     amqp_heartbeat_buffered(amqp_port) catch |_| { mq_require(false, "AMQP buffered heartbeat fixture") }
+    amqp_consumer_cancel_rpc(amqp_port) catch |_| { mq_require(false, "AMQP consumer cancel RPC fixture") }
     mq_require(manager.join(monotonic_now_ns() + 5000000000) && manager.completed() == 2, "join AMQP mock")
     println("x.amqp PASS")
     return 0
@@ -784,6 +785,27 @@ fn amqp_mock_buffered_heartbeat(stream: TcpStream) -> Result[void, NetErr] {
     return amqp_mock_close(stream)
 }
 
+fn amqp_mock_cancel_rpc(stream: TcpStream) -> Result[void, NetErr] {
+    try amqp_mock_open_channel(stream, 1)
+    try amqp_mock_declare(stream, "work", 12)
+    let cancel = mq_amqp_method(60, 30)
+    defer cancel.destroy()
+    mq_amqp_string(cancel, "worker", 1)
+    mq_number(cancel, 0, 1)
+    try mq_frame(stream, 1, 1, cancel)
+    let acknowledged = try mq_amqp_expect(stream, 1, 60, 31)
+    defer acknowledged.destroy()
+    let expected = mq_amqp_method(60, 31)
+    defer expected.destroy()
+    mq_amqp_string(expected, "worker", 1)
+    mq_require(expected.eq(acknowledged), "AMQP cancel before RPC acknowledgement")
+    try amqp_mock_declared(stream)
+    try amqp_mock_declare(stream, "work", 12)
+    try amqp_mock_declared(stream)
+    try amqp_mock_channel_close(stream, 1)
+    return amqp_mock_close(stream)
+}
+
 fn amqp_mock_bad(stream: TcpStream, mode: i64) -> Result[void, NetErr] {
     let out = mq_bytes("")
     defer out.destroy()
@@ -822,7 +844,7 @@ fn amqp_mock(port: Channel) -> Result[void, NetErr] {
     let mut listener = try tcp_listen_loopback()
     defer listener.close()
     port.send(listener.port) catch |_| { return Err(NetErr.IoFailed) }
-    for mode in 0..14 {
+    for mode in 0..15 {
         let mut stream = try listener.accept()
         defer stream.close()
         if mode == 6 {
@@ -839,6 +861,7 @@ fn amqp_mock(port: Channel) -> Result[void, NetErr] {
         else if mode == 11 { try amqp_mock_heartbeat_timeout(stream) }
         else if mode == 12 { try amqp_mock_heartbeat_timeout(stream) }
         else if mode == 13 { try amqp_mock_buffered_heartbeat(stream) }
+        else if mode == 14 { try amqp_mock_cancel_rpc(stream) }
         else { try amqp_mock_bad(stream, mode) }
     }
     return Ok(void)
@@ -1088,6 +1111,31 @@ fn amqp_heartbeat_buffered(port: i64) -> Result[void, AmqpError] {
     mq_require(delivery.consumer_tag == "worker" && delivery.delivery_tag == 1,
         "AMQP buffered heartbeat did not preempt delivery")
     mq_require(client.is_open(), "AMQP buffered heartbeat preserved connection")
+    try client.channel_close(1)
+    try client.close()
+    return Ok(void)
+}
+
+fn amqp_consumer_cancel_rpc(port: i64) -> Result[void, AmqpError] {
+    let mut client = try AmqpClient.connect("127.0.0.1", port, AmqpConfig.create("alice", "pwd", "/fixture"))
+    defer client.destroy()
+    try client.channel_open(1)
+    let info = try client.queue_declare(1, "work", false, true, true)
+    mq_require(info.name == "work" && info.message_count == 12 && info.consumer_count == 2,
+        "AMQP cancel before RPC preserved Queue.Declare-Ok")
+    match client.next_delivery() {
+        Ok(delivery) => { delivery.destroy(); mq_require(false, "AMQP queued consumer cancellation ignored") },
+        Err(error) => {
+            match error {
+                AmqpError.ConsumerCancelled(tag) => { mq_require(tag == "worker", "AMQP queued consumer cancellation tag") },
+                _ => { mq_require(false, "unexpected AMQP queued consumer cancellation error") },
+            }
+        },
+    }
+    mq_require(client.is_open(), "AMQP cancel before RPC preserved connection")
+    let after = try client.queue_declare(1, "work", false, true, true)
+    mq_require(after.name == "work" && after.message_count == 12 && after.consumer_count == 2,
+        "AMQP connection usable after queued consumer cancellation")
     try client.channel_close(1)
     try client.close()
     return Ok(void)

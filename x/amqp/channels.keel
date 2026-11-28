@@ -57,6 +57,13 @@ impl AmqpClient {
                         incoming.destroy()
                     }
                 },
+                AmqpEvent.ConsumerCancel(channel, data) => {
+                    if channel == id {
+                        self.pending.remove(i)
+                        try self.release_pending(data.len())
+                        data.destroy()
+                    }
+                },
                 _ => {},
             }
         }

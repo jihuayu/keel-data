@@ -64,6 +64,7 @@ impl AmqpIncoming {
 enum AmqpEvent {
     Delivery(u16, AmqpIncoming),
     ChannelError(u16, ByteBuffer),
+    ConsumerCancel(u16, ByteBuffer),
 }
 
 impl AmqpEvent {
@@ -71,6 +72,7 @@ impl AmqpEvent {
         match self {
             AmqpEvent.Delivery(_, incoming) => { incoming.destroy() },
             AmqpEvent.ChannelError(_, data) => { data.destroy() },
+            AmqpEvent.ConsumerCancel(_, data) => { data.destroy() },
         }
     }
 }
@@ -141,7 +143,15 @@ impl AmqpClient {
             try amqp_shortstr(reply, tag)
             try self.wire.send_frame(1, frame.channel, reply)
         }
-        return Err(AmqpError.ConsumerCancelled(tag))
+        let size = frame.payload.len()
+        if size > self.max_pending_bytes - self.pending_bytes { return Err(AmqpError.DeliveryLimit) }
+        let data = try amqp_clone(frame.payload)
+        self.push_event(AmqpEvent.ConsumerCancel(frame.channel, data)) catch |e| {
+            data.destroy()
+            return Err(e)
+        }
+        self.pending_bytes += size
+        return Ok(void)
     }
 
     fn delivery_frame(mut self, index: i64, frame: AmqpFrame) -> Result[void, AmqpError] {
@@ -205,6 +215,15 @@ impl AmqpClient {
             AmqpEvent.ChannelError(channel, data) => {
                 defer data.destroy()
                 return Err(try amqp_broker_error(AmqpFrame { kind: 1, channel: channel, payload: data }))
+            },
+            AmqpEvent.ConsumerCancel(_, data) => {
+                defer data.destroy()
+                let mut fields = AmqpFields { data: data, pos: 4 }
+                let tag = try fields.string(1)
+                try fields.number(1)
+                try fields.done()
+                try self.release_pending(data.len())
+                return Err(AmqpError.ConsumerCancelled(tag))
             },
         }
     }
