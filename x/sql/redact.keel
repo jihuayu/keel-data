@@ -1,0 +1,209 @@
+//! Shared lexical redaction for statements crossing the observer boundary.
+
+package x.sql
+
+import std.bytes.{Bytes, ByteBuffer, BytesErr}
+import std.text.{byte_at}
+
+fn hook_digit(ch: i64) -> bool { return ch >= 48 && ch <= 57 }
+
+fn hook_word(ch: i64) -> bool {
+    return (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95 || ch >= 128 || hook_digit(ch)
+}
+
+fn hook_match(sql: String, start: i64, end: i64, keyword: String) -> bool {
+    if end - start != keyword.len { return false }
+    for i in 0..keyword.len {
+        let ch = byte_at(sql, start + i)
+        if (if ch >= 97 && ch <= 122 { ch - 32 } else { ch }) != byte_at(keyword, i) { return false }
+    }
+    return true
+}
+
+fn hook_sensitive(sql: String, start: i64, end: i64) -> bool {
+    for name in ["PASSWORD", "PASSWD", "TOKEN", "SECRET", "API_KEY", "ACCESS_TOKEN", "REFRESH_TOKEN",
+                 "CREDENTIALS", "DSN", "REQUIREPASS", "MASTERAUTH", "SECRET_KEY", "CLIENT_SECRET"] {
+        if hook_match(sql, start, end, name) { return true }
+    }
+    return false
+}
+
+fn hook_copy(out: ByteBuffer, sql: String, start: i64, end: i64) -> Result[void, BytesErr] {
+    for i in start..end { try out.push_byte(byte_at(sql, i) as u8) }
+    return Ok(void)
+}
+
+// Backslash escape rules depend on the connection's dialect and mode.
+// Suppress the suffix when a quoted token has ambiguous boundaries.
+fn hook_quote_end(sql: String, start: i64, quote: i64) -> i64 {
+    let mut at = start + 1
+    while at < sql.len {
+        let ch = byte_at(sql, at)
+        if ch == 92 { return -1 }
+        at += 1
+        if ch == quote {
+            if byte_at(sql, at) != quote { return at }
+            at += 1
+        }
+    }
+    return -1
+}
+
+fn hook_comment_end(sql: String, start: i64) -> i64 {
+    let mut depth = 1
+    let mut at = start + 2
+    while at < sql.len {
+        let ch = byte_at(sql, at)
+        let next = byte_at(sql, at + 1)
+        if ch == 47 && next == 42 {
+            depth += 1
+            at += 2
+        } else if ch == 42 && next == 47 {
+            depth -= 1
+            at += 2
+            if depth == 0 { return at }
+        } else {
+            at += 1
+        }
+    }
+    return at
+}
+
+fn hook_dollar_end(sql: String, start: i64, tag_end: i64) -> i64 {
+    let size = tag_end - start + 1
+    let mut at = tag_end + 1
+    while at <= sql.len - size {
+        if byte_at(sql, at) == 36 {
+            let mut i = 1
+            while i < size && byte_at(sql, at + i) == byte_at(sql, start + i) { i += 1 }
+            if i == size { return at + size }
+        }
+        at += 1
+    }
+    return sql.len
+}
+
+fn hook_number_end(sql: String, mut at: i64) -> i64 {
+    if byte_at(sql, at) == 48 {
+        let prefix = byte_at(sql, at + 1)
+        if prefix == 120 || prefix == 88 || prefix == 98 || prefix == 66 {
+            at += 2
+            while hook_word(byte_at(sql, at)) { at += 1 }
+            return at
+        }
+    }
+    while hook_digit(byte_at(sql, at)) || byte_at(sql, at) == 95 { at += 1 }
+    if byte_at(sql, at) == 46 {
+        at += 1
+        while hook_digit(byte_at(sql, at)) || byte_at(sql, at) == 95 { at += 1 }
+    }
+    let suffix = byte_at(sql, at)
+    if suffix == 69 || suffix == 101 {
+        at += 1
+        if byte_at(sql, at) == 43 || byte_at(sql, at) == 45 { at += 1 }
+        while hook_digit(byte_at(sql, at)) || byte_at(sql, at) == 95 { at += 1 }
+    }
+    return at
+}
+
+fn hook_redact(out: ByteBuffer, sql: String, numbers: bool) -> Result[void, BytesErr] {
+    let mut at = 0
+    let mut sensitive_key = false
+    let mut sensitive_value = false
+    while at < sql.len {
+        let start = at
+        let ch = byte_at(sql, at)
+        let next = byte_at(sql, at + 1)
+        at += 1
+        if ch == 0 || ch == 92 {
+            return out.append_str("?")
+        }
+        if (ch == 45 && next == 45) || ch == 35 {
+            while at < sql.len && byte_at(sql, at) != 10 && byte_at(sql, at) != 13 { at += 1 }
+            try out.append_str("-- ?")
+            continue
+        }
+        if ch == 47 && next == 42 {
+            at = hook_comment_end(sql, start)
+            try out.append_str("/* ? */")
+            continue
+        }
+        if ch == 39 || ch == 34 || ch == 96 || ch == 91 {
+            let quote = if ch == 91 { 93 } else { ch }
+            let end = hook_quote_end(sql, start, quote)
+            // Double quotes can be literals (e.g. SQLite or MySQL).
+            try out.push_byte(ch as u8)
+            try out.push_byte(63)
+            try out.push_byte(quote as u8)
+            if end < 0 { return Ok(void) }
+            sensitive_key = !sensitive_value && hook_sensitive(sql, at, end - 1)
+            sensitive_value = false
+            at = end
+            continue
+        }
+        if sensitive_key && (ch == 61 || ch == 58) && !(ch == 58 && next == 58) {
+            try out.push_byte(ch as u8)
+            sensitive_key = false
+            sensitive_value = true
+            continue
+        }
+        if ch == 36 || ch == 63 || ch == 64 || (ch == 58 && byte_at(sql, start - 1) != 58) {
+            if ch == 63 || hook_word(next) || (ch == 36 && next == 36) {
+                while hook_word(byte_at(sql, at)) { at += 1 }
+                if ch == 36 && !hook_digit(next) && byte_at(sql, at) == 36 {
+                    at = hook_dollar_end(sql, start, at)
+                }
+                try out.append_str("?")
+                sensitive_key = false
+                sensitive_value = false
+                continue
+            }
+        }
+        if sensitive_value && ch > 32 && ch != 44 && ch != 41 && ch != 59 {
+            while byte_at(sql, at) > 32 && byte_at(sql, at) != 44 && byte_at(sql, at) != 41 &&
+                  byte_at(sql, at) != 59 { at += 1 }
+            try out.append_str("?")
+            sensitive_value = false
+            continue
+        }
+        if ch > 32 {
+            sensitive_key = false
+            sensitive_value = false
+        }
+        if hook_digit(ch) || (ch == 46 && hook_digit(next)) {
+            at = hook_number_end(sql, start)
+            if numbers { try out.append_str("?") } else { try hook_copy(out, sql, start, at) }
+            continue
+        }
+        if hook_word(ch) {
+            while hook_word(byte_at(sql, at)) || byte_at(sql, at) == 36 { at += 1 }
+            if hook_match(sql, start, at, "JDBC") && byte_at(sql, at) == 58 {
+                while byte_at(sql, at) > 32 && byte_at(sql, at) != 39 && byte_at(sql, at) != 34 { at += 1 }
+                try out.append_str("?")
+                continue
+            }
+            if byte_at(sql, at) == 58 && byte_at(sql, at + 1) == 47 && byte_at(sql, at + 2) == 47 {
+                // A URI can carry credentials in several components.
+                at += 3
+                while byte_at(sql, at) > 32 && byte_at(sql, at) != 39 && byte_at(sql, at) != 34 { at += 1 }
+                try out.append_str("?")
+                continue
+            }
+            if hook_match(sql, start, at, "AUTH") || hook_match(sql, start, at, "IDENTIFIED") {
+                try hook_copy(out, sql, start, at)
+                return out.append_str(" ?")
+            }
+            sensitive_key = hook_sensitive(sql, start, at)
+        }
+        try hook_copy(out, sql, start, at)
+    }
+    return Ok(void)
+}
+
+// Invalid UTF-8 and allocation failure yield a constant redaction.
+pub fn sql_redact_statement(sql: String, numbers: bool) -> String {
+    let out = Bytes.owned_with_capacity(sql.len) catch |_| { return "?" }
+    defer out.destroy()
+    hook_redact(out, sql, numbers) catch |_| { return "?" }
+    return out.to_str() catch |_| { "?" }
+}

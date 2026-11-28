@@ -42,6 +42,8 @@ impl ConnManager for DbDriverManager {
 pub struct DbPool {
     inner: SqlConnPool[i64, DbErr],
     driver: dyn DbDriver,
+    observer: Option[SqlObserver],
+    system: String,
 }
 
 pub struct DbConn {
@@ -71,7 +73,7 @@ fn open_db_pool[M: ConnManager](driver: dyn DbDriver, manager: M, config: DbPool
     let inner = sql_pool_open[i64, DbErr, M](manager, config) catch |error| {
         return Err(db_pool_error(error))
     }
-    return Ok(DbPool { inner: inner, driver: driver })
+    return Ok(DbPool { inner: inner, driver: driver, observer: config.observer, system: config.driver })
 }
 
 impl DbPool {
@@ -119,6 +121,24 @@ impl DbPool {
     }
 
     fn exec_lease(self, lease: Pooled[i64, DbErr], query: SqlQuery, transaction: bool) -> Result[i64, DbErr] {
+        if let Some(observer) = self.observer {
+            let event = observer.start(self.system, "exec", query.sql, query.params.len, Some(lease.pool_wait_ns()))
+            let result = self.run_exec(lease, query, transaction)
+            return match result {
+                Ok(affected) => {
+                    observer.finish(event, Some(affected), None)
+                    Ok(affected)
+                },
+                Err(error) => {
+                    observer.finish(event, None, Some(db_hook_error(error)))
+                    Err(error)
+                },
+            }
+        }
+        return self.run_exec(lease, query, transaction)
+    }
+
+    fn run_exec(self, lease: Pooled[i64, DbErr], query: SqlQuery, transaction: bool) -> Result[i64, DbErr] {
         let state = self.inner.enter() catch |error| { return Err(db_lease_error(error, transaction)) }
         defer state.leave()
         let slot = state.checkout(lease) catch |error| { return Err(db_lease_error(error, transaction)) }
@@ -130,7 +150,7 @@ impl DbPool {
         let driver = self.driver
         let affected = driver.exec(handle, query) catch |error| {
             if error == DbErr.ConnectionLost {
-                state.finish(lease.slot_index, slot, true)
+                state.finish(lease.slot_index, slot, SqlRecycleReason.Broken)
             } else {
                 state.checkin(lease.slot_index)
             }
@@ -178,15 +198,14 @@ impl DbTx {
     pub fn begin(pool: DbPool) -> Result[DbTx, DbErr] {
         let state = pool.inner.enter() catch |error| { return Err(db_pool_error(error)) }
         defer state.leave()
-        let index = state.reserve() catch |error| { return Err(db_pool_error(error)) }
-        let lease = state.acquire_slot(index) catch |error| { return Err(db_pool_error(error)) }
+        let lease = state.acquire() catch |error| { return Err(db_pool_error(error)) }
         let slot = state.checkout(lease) catch |error| { return Err(db_pool_error(error)) }
         let driver = pool.driver
         driver.begin(db_slot_handle(slot)) catch |error| {
-            state.finish(index, slot, true)
+            state.finish(lease.slot_index, slot, SqlRecycleReason.Explicit)
             return Err(error)
         }
-        state.checkin(index)
+        state.checkin(lease.slot_index)
         return Ok(DbTx { pool: pool, lease: lease })
     }
 
@@ -208,10 +227,30 @@ impl DbTx {
         let driver = self.pool.driver
         let result = if commit { driver.commit(handle) } else { driver.rollback(handle) }
         result catch |error| {
-            state.finish(self.lease.slot_index, slot, true)
+            state.finish(self.lease.slot_index, slot, SqlRecycleReason.Explicit)
             return Err(error)
         }
-        state.finish(self.lease.slot_index, slot, false)
+        state.finish(self.lease.slot_index, slot, SqlRecycleReason.Returned)
         return Ok(void)
     }
+}
+
+
+fn db_hook_error(error: DbErr) -> SqlHookError {
+    let kind = match error {
+        DbErr.InvalidPoolSize => "InvalidPoolSize",
+        DbErr.PoolExhausted => "PoolExhausted",
+        DbErr.AcquireTimeout => "AcquireTimeout",
+        DbErr.Canceled => "Canceled",
+        DbErr.OutOfMemory => "OutOfMemory",
+        DbErr.PoolBusy => "PoolBusy",
+        DbErr.PoolClosed => "PoolClosed",
+        DbErr.InvalidLease => "InvalidLease",
+        DbErr.TransactionClosed => "TransactionClosed",
+        DbErr.InvalidQuery => "InvalidQuery",
+        DbErr.ParameterMismatch => "ParameterMismatch",
+        DbErr.DriverError => "DriverError",
+        DbErr.ConnectionLost => "ConnectionLost",
+    }
+    return SqlHookError { kind: kind, message: "database execution failed" }
 }
