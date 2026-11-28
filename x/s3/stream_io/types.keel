@@ -68,7 +68,7 @@ impl ReaderConfig {
 }
 
 pub struct WriterConfig {
-    // One buffered multipart part. S3 requires 5 MiB parts except for the last.
+    // The buffered part size must be 5 MiB to 5 GiB. The last part can be shorter.
     pub part_size: i64,
     // Total byte credit exposed to callers at any instant.
     pub high_water_mark: i64,
@@ -268,8 +268,8 @@ fn stream_validate_reader_config(config: ReaderConfig) -> Result[void, StreamErr
 }
 
 fn stream_validate_writer_config(config: WriterConfig) -> Result[void, StreamError] {
-    if config.part_size <= 0 || config.part_size > 5368709120 {
-        return Err(StreamError.Invalid("writer part_size must be 1..5 GiB"))
+    if config.part_size < 5242880 || config.part_size > 5368709120 {
+        return Err(StreamError.Invalid("writer part_size must be 5 MiB to 5 GiB"))
     }
     if config.high_water_mark < config.part_size {
         return Err(StreamError.Invalid("writer high_water_mark must hold at least one part"))

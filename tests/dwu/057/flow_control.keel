@@ -109,6 +109,10 @@ fn test_config_bounds() -> void {
     expect_writer_invalid(writer_config, "zero writer part")
 
     writer_config = WriterConfig.create()
+    writer_config.part_size = 5242880 - 1
+    expect_writer_invalid(writer_config, "writer part below 5 MiB")
+
+    writer_config = WriterConfig.create()
     writer_config.high_water_mark = writer_config.part_size - 1
     expect_writer_invalid(writer_config, "writer water below part")
 
@@ -157,15 +161,12 @@ fn test_cancellation() -> void {
         "canceled reader cleanup",
     )
 
-    let mut writer_config = WriterConfig.create()
-    writer_config.part_size = 1024
-    writer_config.high_water_mark = 2048
     let writer = Writer.create_with_cancel(
         client,
         "bucket",
         "key",
         "",
-        writer_config,
+        WriterConfig.create(),
         token,
     ) catch |error| {
         match error {

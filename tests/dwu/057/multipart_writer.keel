@@ -12,6 +12,8 @@ import std.task.{TaskMgr, monotonic_now_ns}
 import std.text.scan.{byte_len, byte_slice, find_byte_offset}
 import std.text.{contains, parse_i64, split_once}
 
+const PART_SIZE = 5242880
+
 fn require(ok: bool, label: String) -> void {
     if !ok { eprintln(label) }
     assert_eq(if ok { 1 } else { 0 }, 1)
@@ -24,9 +26,16 @@ fn own (text: String) -> ByteBuffer {
     }
 }
 
+fn payload(length: i64) -> Result[ByteBuffer, StreamError] {
+    let data = Bytes.owned_with_capacity(length) catch |e| { return Err(StreamError.Bytes(e)) }
+    data.set_len(length)
+    return Ok(data)
+}
+
 fn receive(stream: TcpStream, out: ByteBuffer, count: i64) -> Result[void, NetErr] {
     while out.len() < count {
-        let chunk = try stream.recv_owned_bytes(count - out.len())
+        let remaining = count - out.len()
+        let chunk = try stream.recv_owned_bytes(if remaining < 65536 { remaining } else { 65536 })
         defer chunk.destroy()
         if chunk.is_empty() { return Err(NetErr.IoFailed) }
         out.append_bytes(chunk) catch |_| { return Err(NetErr.OutOfMemory) }
@@ -91,7 +100,6 @@ fn serve(mode: i64, port: Channel) -> Result[void, NetErr] {
         let body = own ("")
         defer body.destroy()
         try receive(stream, body, parse_i64(field(headers, "content-length")) orelse 0)
-        let body_text = body.to_str() catch |_| { "" }
 
         if index == 0 {
             require(
@@ -122,7 +130,7 @@ fn serve(mode: i64, port: Channel) -> Result[void, NetErr] {
             require(find_byte_offset(target, "uploadId=up", 0) != None, "part upload id")
             if mode == 1 && index == 2 {
                 require(
-                    find_byte_offset(target, "partNumber=2", 0) != None && body.len() == 2,
+                    find_byte_offset(target, "partNumber=2", 0) != None && body.len() == PART_SIZE,
                     "failing part",
                 )
                 try respond(stream, "500 Internal Server Error", "",
@@ -134,15 +142,8 @@ fn serve(mode: i64, port: Channel) -> Result[void, NetErr] {
             require(find_byte_offset(target, "partNumber=" ++ fmt_i64(expected_part), 0) != None,
                 "part sequence",
             )
-            if mode == 0 {
-                if index == 3 {
-                    require(body.len() == 1, "final part size")
-                } else {
-                    require(body.len() == 4, "full part size")
-                }
-            } else {
-                require(body.len() == 2, "small part size")
-            }
+            let expected_size = if mode == 0 && index == 3 { 1 } else { PART_SIZE }
+            require(body.len() == expected_size, "part size")
             try respond(stream, "200 OK", "ETag: \"p" ++ fmt_i64(expected_part) ++ "\"\r\n", "")
             continue
         }
@@ -151,6 +152,7 @@ fn serve(mode: i64, port: Channel) -> Result[void, NetErr] {
             method == "POST" && find_byte_offset(target, "uploadId=up", 0) != None,
             "complete multipart",
         )
+        let body_text = body.to_str() catch |_| { return Err(NetErr.IoFailed) }
         require(find_byte_offset(body_text, "<PartNumber>1</PartNumber>", 0) != None &&
             find_byte_offset(body_text, "<ETag>\"p1\"</ETag>", 0) != None, "first complete part",
         )
@@ -198,36 +200,42 @@ fn writer_client(
     }
 }
 
-fn test_success(port: i64) -> Result[void, StreamError] {
+fn writer_config() -> WriterConfig {
     let mut config = WriterConfig.create()
-    config.part_size = 4
-    config.high_water_mark = 8
+    config.part_size = PART_SIZE
+    config.high_water_mark = 2 * PART_SIZE
     config.max_parts = 8
+    return config
+}
+
+fn test_success(port: i64) -> Result[void, StreamError] {
+    let config = writer_config()
+    let window = config.high_water_mark
     let mut writer = try writer_client(port, config, None)
     defer writer.destroy()
-    let data = own ("abcdefghi")
+    let data = try payload(window + 1)
     defer data.destroy()
 
     writer.pause()
     let stalled = try writer.write(data)
-    require(stalled.accepted == 0 && stalled.remaining == 9 && stalled.credit == 8 && stalled.stalled,
+    require(stalled.accepted == 0 && stalled.remaining == window + 1 && stalled.credit == window && stalled.stalled,
         "writer pause backpressure",
     )
     writer.resume()
     let first = try writer.write(data)
     require(
-        first.accepted == 8 && first.remaining == 1 && first.credit == 8,
+        first.accepted == window && first.remaining == 1 && first.credit == window,
         "writer credit window",
     )
     require(first.yielded_parts == 2 && !first.stalled, "writer yielded parts")
-    let tail = data.slice(8, 9) catch |e| { return Err(StreamError.Bytes(e)) }
+    let tail = data.slice(window, window + 1) catch |e| { return Err(StreamError.Bytes(e)) }
     defer tail.destroy()
     let second = try writer.write(tail)
-    require(second.accepted == 1 && second.remaining == 0 && second.credit == 7, "writer tail")
+    require(second.accepted == 1 && second.remaining == 0 && second.credit == window - 1, "writer tail")
 
     let done = try writer.finish()
     require(
-        done.parts == 3 && done.bytes_uploaded == 9 && done.etag == "\"complete\"",
+        done.parts == 3 && done.bytes_uploaded == window + 1 && done.etag == "\"complete\"",
         "writer summary",
     )
     let stats = writer.stats()
@@ -260,13 +268,9 @@ fn test_success(port: i64) -> Result[void, StreamError] {
 }
 
 fn test_partial_failure(port: i64) -> Result[void, StreamError] {
-    let mut config = WriterConfig.create()
-    config.part_size = 2
-    config.high_water_mark = 4
-    config.max_parts = 8
-    let mut writer = try writer_client(port, config, None)
+    let mut writer = try writer_client(port, writer_config(), None)
     defer writer.destroy()
-    let data = own ("wxyz")
+    let data = try payload(2 * PART_SIZE)
     defer data.destroy()
     match writer.write(data) {
         Ok(_) => { return Err(StreamError.Invalid("partial failure accepted")) },
@@ -319,16 +323,12 @@ fn test_partial_failure(port: i64) -> Result[void, StreamError] {
 fn test_cancel(port: i64) -> Result[void, StreamError] {
     let token = CancelToken.create()
     defer token.destroy()
-    let mut config = WriterConfig.create()
-    config.part_size = 2
-    config.high_water_mark = 4
-    config.max_parts = 8
-    let mut writer = try writer_client(port, config, Some(token))
+    let mut writer = try writer_client(port, writer_config(), Some(token))
     defer writer.destroy()
-    let data = own ("uv")
+    let data = try payload(PART_SIZE)
     defer data.destroy()
     let first = try writer.write(data)
-    require(first.accepted == 2 && first.yielded_parts == 1, "cancel first part")
+    require(first.accepted == PART_SIZE && first.yielded_parts == 1, "cancel first part")
     require(writer.stats().parts_pending == 1, "cancel pending part")
     token.cancel()
     match writer.write(data) {
