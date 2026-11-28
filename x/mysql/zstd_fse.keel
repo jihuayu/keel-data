@@ -3,7 +3,7 @@
 package x.mysql
 
 import types
-import zlib
+import packet
 
 import std.bytes.{ByteBuffer}
 import std.encoding.{ByteString}

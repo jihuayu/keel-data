@@ -12,6 +12,7 @@ import std.encoding.{ByteString}
 
 const MYSQL_FOUND_ROWS: u32 = 0x000002
 const MYSQL_CONNECT_WITH_DB: u32 = 0x000008
+const MYSQL_COMPRESS: u32 = 0x000020
 const MYSQL_PROTOCOL_41: u32 = 0x000200
 const MYSQL_SSL: u32 = 0x000800
 const MYSQL_SECURE_CONNECTION: u32 = 0x008000
@@ -20,6 +21,7 @@ const MYSQL_MULTI_RESULTS: u32 = 0x020000
 const MYSQL_PS_MULTI_RESULTS: u32 = 0x040000
 const MYSQL_PLUGIN_AUTH: u32 = 0x080000
 const MYSQL_LENENC_AUTH: u32 = 0x200000
+const MYSQL_ZSTD_COMPRESSION: u32 = 0x04000000
 
 const MYSQL_NATIVE: String = "mysql_native_password"
 const MYSQL_CACHING: String = "caching_sha2_password"
@@ -104,6 +106,7 @@ fn mysql_caps(greeting: MysqlGreeting, config: MysqlConfig, tls: bool) -> Result
     }
     if config.client_found_rows { desired |= MYSQL_FOUND_ROWS }
     if config.multi_statements { desired |= MYSQL_MULTI_STATEMENTS }
+    desired |= try mysql_compression_capability(config, greeting.capabilities)
     if tls {
         if (greeting.capabilities & MYSQL_SSL) == 0 {
             return Err(mysql_error(MysqlErrorKind.TlsRefused, "MySQL server does not offer TLS"))
@@ -111,6 +114,25 @@ fn mysql_caps(greeting: MysqlGreeting, config: MysqlConfig, tls: bool) -> Result
         desired |= MYSQL_SSL
     }
     return Ok(desired & greeting.capabilities)
+}
+
+fn mysql_compression_capability(config: MysqlConfig, offered: u32) -> Result[u32, MysqlError] {
+    let zstd = (offered & MYSQL_ZSTD_COMPRESSION) != 0
+    let zlib = (offered & MYSQL_COMPRESS) != 0
+    if config.compression == MysqlCompression.Zstd && !zstd {
+        return Err(mysql_protocol("MySQL server does not offer zstd compression"))
+    }
+    if config.compression == MysqlCompression.Zlib && !zlib {
+        return Err(mysql_protocol("MySQL server does not offer zlib compression"))
+    }
+    if config.compression == MysqlCompression.Zstd || (config.compression == MysqlCompression.Auto && zstd) {
+        try mysql_zstd_level(config.zstd_level)
+        return Ok(MYSQL_ZSTD_COMPRESSION)
+    }
+    if config.compression == MysqlCompression.Zlib || (config.compression == MysqlCompression.Auto && zlib) {
+        return Ok(MYSQL_COMPRESS)
+    }
+    return Ok(0)
 }
 
 fn mysql_login_header(out: ByteBuffer, capabilities: u32, limit: i64) -> Result[void, MysqlError] {
@@ -182,6 +204,7 @@ fn mysql_login_body(out: ByteBuffer, greeting: MysqlGreeting, config: MysqlConfi
     try mysql_append(out, auth)
     if (capabilities & MYSQL_CONNECT_WITH_DB) != 0 { try mysql_cstring(out, config.database) }
     if (capabilities & MYSQL_PLUGIN_AUTH) != 0 { try mysql_cstring(out, greeting.plugin) }
+    if (capabilities & MYSQL_ZSTD_COMPRESSION) != 0 { try mysql_put(out, config.zstd_level as u8) }
     return Ok(void)
 }
 

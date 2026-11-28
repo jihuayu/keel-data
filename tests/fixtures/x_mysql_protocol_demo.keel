@@ -10,6 +10,9 @@ import std.net.{TcpListener, TcpStream, NetErr}
 import std.sync.{Channel}
 import std.task.{TaskMgr, monotonic_now_ns}
 
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+extern "c" fn keel_rt_audit_live_handles() -> i64
+
 const PASSWORD: String = "long authentication password"
 const GREETING_SALT: String = "tck-seedabcdefghijkl"
 const SWITCH_SALT: String = "9876543210ABCDEFGHIJ"
@@ -17,6 +20,14 @@ const SPKI: String = "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ
 const PKCS1: String = "-----BEGIN RSA PUBLIC KEY-----\nMIIBCgKCAQEAvhPbzTaX85ozohm/KgaAOZKLQNvIdYl+/Nhsd4xxbexGa+0LEo11\nkauY/i7dA1psMg/30QndpUgu5VG47y4ri4Fk6sODZzcrvCwH7QiKPpjG98O2gdcO\nTdUA20ecTAdQR+P8PFrL5rKB+FZjn1tPHiHisHAVUsaPO/UuLkP6/ZmSDYc2eYhb\npuqfhmZwfT+s2lChGF61uJypdJpRm5nqxb90hpB6mh+80i6C+5lRgZc6pBcCrXKA\nwMkad2CdExxUEGSmBUBlGUZJHl+znWNv1ZeNkW5/zl3UwJ7eySGT2AvSZ2bAkpG4\nGFqdLK6BWd23ONWXIbRUximivZk6t1KNmwIDAQAB\n-----END RSA PUBLIC KEY-----\n"
 const PRIVATE_EXPONENT: String = "26672abc8e702ae697d20373ad10fd2d249f7fee27d51f7f89a44c5de7012fdd51e9124e6f642741d432a8005de5048ae19e7a4a40bd085cca24c8db1d6fed9a54fd47b552c232d262455f2093de228189899b802f417d015aacbea0fc421c242b3233cf19e5226a247a4132058b5433d952cca50899ddc628ae03b393468d9ff549d2999e193b5b6a65b91dd1bf3acb10649d144e0bf97065eb602da4c49297d209ee4c22f97f84cad4aaabba51f66ccc2654631e5836f8bd14bec18fa715f8584878973858e859a78e3d291b96b6283d6272f5b19451f236b15e9ea821e43cc2e7c8e9e72301af08263e6b0e85d0b583c6c37d0b0fcd6d825b7cdd6e711b01"
 const REFERENCE_CIPHERTEXT: String = "003355a305c057600b42bf4d005941ae72f0989e3fb02ea59d067ed2909549283304e9383a2fe7025450926d75111bde69807fc300e40e4046507b7ba1d3e2dbccbac6df1f8d2443465bdbdafcdc5a10cc8e15564bd741392519bed52396049350ab8c7da3c34ef87872764f45db0c8dba3144168cc68198ded99974b35d49bfa82290038cb574e29d2270d0c2601045801f1ee02ba64aac7db94ca803200eeb1e3e82048b4aa6927bd84b51fcfa4fb706ec47858a7a9205c723da5c6d4983a1307e0027759919c053531704bb173b17cb8be2cfead4c2d7c4087f65e83b198fbd342acc5f88e34e443b787c158befcfb34b3ede29f7f29a4876d6855b006a05"
+
+const LARGE_SQL: String = "SELECT /* AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA */ 1"
+const RAW_SQL: String = "SELECT /* 0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ */ 1"
+const ROW_PREFIX: String = "Pack my box with five dozen liquor jugs. The quick brown fox jumps over the lazy dog. "
+const ZLIB_ROWS: String = "789cedd44b1282301004d08e819d7bb77d01398b0b2fc0274010887c02c2d9d5723c866566355533fd960da54ec04117a604a07a1ccf50b2bdf09d18d06f394347889e882e697e63b731730fae76ae59dac5b070bbe9d9dac1bb918dafa684d7da70f056beb3d1ad3d4b0934bebb4f748b1939cbb94df74da255c2a00635a8bfa04a0dc4a10682fac7ea073d7f8864"
+const ZSTD_ROWS: String = "28b52ffd6440076d0400f2081f249025eacfccccccccccecb3b5b6646b2f649b2d49c58871a5ddcd49e54006e3feb6f7de297ef616b009c211be583679a619cf95a93ea9b5a70ed06c8eadf2e8dae9b883c8295d19c30b6a99cda79d927c1ea9b6c9d592ca994a5ec7f67806dd418c42344074847ef6066dc201b69d090247ceb6a2097cf6c039db0503000028903f99a7335c060be4018be3d11c"
+const RESPONSE_BYTES: i64 = 2112
+const ZLIB_ROW_TAIL: i64 = 260
 
 fn bytes(capacity: i64) -> ByteBuffer {
     return Bytes.owned_with_capacity(capacity) catch |_| { assert_msg(false, "fixture allocation"); return bytes(0) }
@@ -260,7 +271,8 @@ fn serve(mode: i64, ready: Channel) -> Result[void, NetErr] {
     ready.send(listener.port) catch |_| { return Err(NetErr.IoFailed) }
     let mut tcp = try listener.accept()
     defer { tcp.close() }
-    return rsa_peer(tcp, mode)
+    if mode < 3 { return rsa_peer(tcp, mode) }
+    return compressed_peer(tcp, mode)
 }
 
 fn keel_vthread_entry(mode: i64, arg: i64) -> void {
@@ -382,17 +394,284 @@ fn zstd_units() -> Result[void, MysqlError] {
     return Ok(void)
 }
 
+fn send_outer(tcp: TcpStream, seq: u8, payload: ByteBuffer, expanded: i64) -> Result[void, NetErr] {
+    let header = bytes(7)
+    defer header.destroy()
+    integer(header, payload.len() as u64, 3)
+    put(header, seq)
+    integer(header, expanded as u64, 3)
+    try send_all(tcp, header)
+    return send_all(tcp, payload)
+}
+
+fn send_outer_packet(tcp: TcpStream, outer: u8, seq: u8, value: String) -> Result[void, NetErr] {
+    let data = from_hex(value)
+    defer data.destroy()
+    let packet = bytes(data.len() + 4)
+    defer packet.destroy()
+    inner(packet, seq, data)
+    return send_outer(tcp, outer, packet, 0)
+}
+
+fn receive_outer(tcp: TcpStream, seq: u8, algorithm: MysqlCompression, compressed: bool) -> Result[ByteBuffer, NetErr] {
+    let header = try read_exact(tcp, 7)
+    defer header.destroy()
+    let size = number(header, 0, 3) as i64
+    let expanded = number(header, 4, 3) as i64
+    assert_msg(header.at(3) == Some(seq), "client compressed sequence")
+    assert_msg(size > 0 && (if compressed { expanded > size } else { expanded == 0 }), "client compressed frame lengths")
+    let payload = try read_exact(tcp, size)
+    if expanded == 0 { return Ok(payload) }
+    defer payload.destroy()
+    assert_msg(if algorithm == MysqlCompression.Zlib { payload.at(0) == Some(0x78 as u8) }
+        else { number(payload, 0, 4) == 0xfd2fb528 }, "client compression format")
+    let inner = mysql_decompress(algorithm, payload, expanded) catch |error| {
+        defer error.destroy()
+        assert_msg(false, error.message)
+        return Err(NetErr.IoFailed)
+    }
+    return Ok(inner)
+}
+
+fn check_command(data: ByteBuffer, opcode: u8) -> void {
+    assert_msg(number(data, 0, 3) as i64 == data.len() - 4 && data.at(3) == Some(0 as u8) && data.at(4) == Some(opcode),
+        "compressed command inner header")
+}
+
+fn send_compressed_rows(tcp: TcpStream, algorithm: MysqlCompression) -> Result[void, NetErr] {
+    if algorithm == MysqlCompression.Zlib {
+        // Split the first inner header across two frames. The compressed
+        // frame bundles the metadata, one row, and the start of the next.
+        let prefix = from_hex("0100")
+        defer prefix.destroy()
+        try send_outer(tcp, 1, prefix, 0)
+        let dynamic = from_hex(ZLIB_ROWS)
+        defer dynamic.destroy()
+        assert_msg(((number(dynamic, 2, 1) >> 1) & 3) == 2, "server dynamic Huffman vector")
+        try send_outer(tcp, 2, dynamic, RESPONSE_BYTES - 2 - ZLIB_ROW_TAIL - 9)
+        let pattern = ByteString.from_str(ROW_PREFIX)
+        let one = bytes(1)
+        defer one.destroy()
+        let mut sequence: u8 = 3
+        // Finish a single inner row in enough raw frames to wrap the frame ID.
+        for i in (1024 - ZLIB_ROW_TAIL)..1024 {
+            one.clear()
+            put(one, pattern.at(i % pattern.len()) orelse 0)
+            try send_outer(tcp, sequence, one, 0)
+            sequence = sequence.wrapping_add(1)
+        }
+        return send_outer_packet(tcp, sequence, 6, "fe00000200")
+    }
+    let zstd = from_hex(ZSTD_ROWS)
+    defer zstd.destroy()
+    return send_outer(tcp, 1, zstd, RESPONSE_BYTES)
+}
+
+fn prepared_peer(tcp: TcpStream, algorithm: MysqlCompression) -> Result[void, NetErr] {
+    let prepare = try receive_outer(tcp, 0, algorithm, false)
+    defer prepare.destroy()
+    check_command(prepare, 22)
+    try send_outer_packet(tcp, 1, 1, "000700000000000000000000")
+    let execute = try receive_outer(tcp, 0, algorithm, false)
+    defer execute.destroy()
+    check_command(execute, 23)
+    assert_msg(number(execute, 5, 4) == 7, "compressed COM_STMT_EXECUTE ID")
+    try send_outer_packet(tcp, 1, 1, "00010002000000")
+    let close = try receive_outer(tcp, 0, algorithm, false)
+    defer close.destroy()
+    check_command(close, 25)
+    assert_msg(number(close, 5, 4) == 7, "compressed COM_STMT_CLOSE ID")
+    return Ok(void)
+}
+
+fn normal_compressed_peer(tcp: TcpStream, algorithm: MysqlCompression) -> Result[void, NetErr] {
+    let raw = try receive_outer(tcp, 0, algorithm, false)
+    defer raw.destroy()
+    check_command(raw, 3)
+    assert_msg(raw.len() >= 50, "incompressible command uses raw frame")
+    try send_outer_packet(tcp, 1, 1, "00000002000000")
+    let large = try receive_outer(tcp, 0, algorithm, true)
+    defer large.destroy()
+    check_command(large, 3)
+    let sql = ByteString.from_str(LARGE_SQL)
+    assert_msg(large.len() == sql.len() + 5, "compressed query length")
+    for i in 0..sql.len() { assert_msg(large.at(i + 5) == sql.at(i), "compressed query bytes") }
+    try send_compressed_rows(tcp, algorithm)
+    return prepared_peer(tcp, algorithm)
+}
+
+fn split_command_peer(tcp: TcpStream, algorithm: MysqlCompression) -> Result[void, NetErr] {
+    let first = try receive_outer(tcp, 0, algorithm, true)
+    defer first.destroy()
+    assert_msg(first.len() == 0xffffff && number(first, 0, 3) == 0xfffffe && first.at(3) == Some(0 as u8) &&
+        first.at(4) == Some(3 as u8), "outgoing inner packet starts in a full frame")
+    let tail = try receive_outer(tcp, 1, algorithm, false)
+    defer tail.destroy()
+    assert_msg(tail.len() == 3 && tail.at(0) == Some(42 as u8), "outgoing inner packet ends in a short frame")
+    // A MySQL 8.0 server starts the inner reply at the next frame sequence.
+    return send_outer_packet(tcp, 2, 2, "00000002000000")
+}
+
+fn invalid_frame(tcp: TcpStream, mode: i64) -> Result[void, NetErr] {
+    if mode == 5 {
+        // A valid zstd RLE frame expands to 2048 bytes. The wire header
+        // claims only 64, which must bound the decoder.
+        let bomb = from_hex("28b52ffd60000703400041")
+        defer bomb.destroy()
+        return send_outer(tcp, 1, bomb, 64)
+    }
+    if mode == 6 {
+        let bad = from_hex(ZSTD_ROWS)
+        defer bad.destroy()
+        let last = bad.len() - 1
+        bad.set(last, (bad.at(last) orelse 0) ^ 1) catch |_| { assert_msg(false, "corrupt zstd checksum") }
+        return send_outer(tcp, 1, bad, RESPONSE_BYTES)
+    }
+    if mode == 11 {
+        let tiny = from_hex("00")
+        defer tiny.destroy()
+        return send_outer(tcp, 1, tiny, 8192)
+    }
+    if mode == 12 { return send_outer_packet(tcp, 1, 4, "00000002000000") }
+    if mode == 13 {
+        let packet = from_hex("070000010000000200000001")
+        defer packet.destroy()
+        return send_outer(tcp, 1, packet, 0)
+    }
+    return send_outer_packet(tcp, 2, 1, "00000002000000")
+}
+
+fn compressed_peer(tcp: TcpStream, mode: i64) -> Result[void, NetErr] {
+    let baseline: u64 = 0x00288201
+    let offered: u64 = if mode == 3 { 0x20 } else if mode == 8 || mode == 9 { 0 } else { 0x04000020 }
+    try greeting(tcp, baseline | offered)
+    if mode == 9 {
+        let data = try tcp.recv_owned_bytes(1)
+        defer data.destroy()
+        assert_msg(data.is_empty(), "explicit unsupported algorithm rejects negotiation")
+        return Ok(void)
+    }
+    let login = try receive(tcp, 1)
+    defer login.destroy()
+    let zlib = mode == 3
+    let negotiated: u64 = if zlib { 0x20 } else if mode == 8 { 0 } else { 0x04000000 }
+    let plugin_end = 32 + 4 + 1 + 32 + 22
+    assert_msg(number(login, 0, 4) == (baseline | negotiated), "compressed login capability bits")
+    assert_msg(login.at(plugin_end - 1) == Some(0 as u8), "login plugin terminator")
+    if negotiated == 0x04000000 {
+        assert_msg(login.len() == plugin_end + 1 && login.at(plugin_end) == Some(9 as u8), "zstd compression level byte")
+    } else {
+        assert_msg(login.len() == plugin_end, "login length without a zstd level")
+    }
+    // Exercise the auth exchange and final OK before compressed framing starts.
+    try send_hex(tcp, 2, "0103")
+    try send_hex(tcp, 3, "00000002000000")
+    if mode == 8 {
+        let ping = try receive(tcp, 0)
+        defer ping.destroy()
+        assert_msg(ping.len() == 1 && ping.at(0) == Some(14 as u8), "Auto fallback to uncompressed ping")
+        return send_hex(tcp, 1, "00000002000000")
+    }
+    let algorithm = if zlib { MysqlCompression.Zlib } else { MysqlCompression.Zstd }
+    let ping = try receive_outer(tcp, 0, algorithm, false)
+    defer ping.destroy()
+    check_command(ping, 14)
+    if mode != 3 && mode != 4 && mode != 10 {
+        return invalid_frame(tcp, mode)
+    }
+    try send_outer_packet(tcp, 1, 1, "00000002000000")
+    if mode == 10 { return split_command_peer(tcp, algorithm) }
+    return normal_compressed_peer(tcp, algorithm)
+}
+
+fn long_command(client: MysqlClient) -> Result[void, MysqlError] {
+    let payload = bytes(0xfffffe)
+    defer payload.destroy()
+    text(payload, "SELECT /* ")
+    for i in payload.len()..0xfffff9 { put(payload, 65) }
+    text(payload, " */1")
+    let sql = (try mysql_text_view(payload)) orelse { return Err(mysql_protocol("fixture long SQL")) }
+    assert_msg(sql.len + 1 == 0xfffffe, "fixture split command size")
+    let _ok = try client.exec(sql)
+    return Ok(void)
+}
+
+fn compressed_trial(port: i64, mode: i64) -> Result[void, MysqlError] {
+    let mut config = MysqlConfig.create("tck", "", PASSWORD)
+    config.compression = if mode == 9 { MysqlCompression.Zlib }
+        else if mode == 4 || mode == 3 || mode == 8 { MysqlCompression.Auto } else { MysqlCompression.Zstd }
+    config.zstd_level = 9
+    if mode == 11 { config.max_packet_bytes = 4096 }
+    if mode == 9 {
+        expected_error(MysqlClient.connect("127.0.0.1", port, config), MysqlErrorKind.Protocol)
+        return Ok(void)
+    }
+    let mut client = try MysqlClient.connect("127.0.0.1", port, config)
+    defer { client.close() catch |error| { error.destroy() } }
+    if (mode >= 5 && mode <= 7) || mode >= 11 {
+        if mode == 13 {
+            try client.ping()
+            expected_error(client.ping(), MysqlErrorKind.Protocol)
+        } else {
+            expected_error(client.ping(), if mode == 5 || mode == 11 { MysqlErrorKind.FrameTooLarge } else { MysqlErrorKind.Protocol })
+        }
+        assert_msg(!client.is_open(), "bad compressed frame invalidates connection")
+        return Ok(void)
+    }
+    try client.ping()
+    if mode == 8 { return Ok(void) }
+    if mode == 10 { return long_command(client) }
+    let _raw = try client.exec(RAW_SQL)
+    let rows = try client.query(LARGE_SQL)
+    defer rows.destroy()
+    assert_msg(rows.row_count() == 2 && rows.col_count() == 1 && rows.col_name(0) == Some("n"), "compressed row metadata")
+    let pattern = ByteString.from_str(ROW_PREFIX)
+    for row in 0..2 {
+        let value = rows.get_bytes(row, 0) orelse { return Err(mysql_protocol("missing compressed row")) }
+        assert_msg(value.len() == 1024, "compressed row length")
+        for i in 0..value.len() { assert_msg(value.at(i) == pattern.at(i % pattern.len()), "compressed row data") }
+    }
+    let mut stmt = try client.prepare("UPDATE sample SET n=1")
+    let params = Vec[MysqlParam].with_capacity(0)
+    defer params.destroy()
+    let updated = try stmt.exec(params)
+    assert_msg(updated.affected_rows == 1, "prepared command over compressed frames")
+    return stmt.close()
+}
+
+fn compression_options() -> Result[void, MysqlError] {
+    let original = MysqlConfig {
+        user: "tck", password: PASSWORD, database: "", client_found_rows: false,
+        multi_statements: false, max_packet_bytes: 67108864,
+    }
+    assert_msg(!original.allow_public_key_retrieval && original.server_public_key_pem == "" &&
+        original.compression == MysqlCompression.None && original.zstd_level == 3, "original configuration literal uses safe defaults")
+    let spec = try MysqlConfig.from_dsn("mysql://localhost/test?compression=zstd&zstdLevel=12")
+    defer spec.destroy()
+    assert_msg(spec.config.compression == MysqlCompression.Zstd && spec.config.zstd_level == 12, "compression DSN options")
+    expected_error(MysqlConfig.from_dsn("tcp(localhost)/test?compression=gzip"), MysqlErrorKind.Protocol)
+    expected_error(MysqlConfig.from_dsn("/test?zstdLevel=23"), MysqlErrorKind.Protocol)
+    return Ok(void)
+}
+
 fn run_trials() -> Result[void, MysqlError] {
     try rsa_units()
     try zlib_units()
     try zstd_units()
+    try compression_options()
     let tasks = TaskMgr.isolated(1, 1)
     defer tasks.destroy()
     let ready = Channel.create(1)
     defer ready.destroy()
-    for mode in 0..3 {
-        try rsa_trial(launch(tasks, ready, mode), mode)
+    let before_bytes = unsafe { keel_rt_audit_live_bytes() }
+    let before_handles = unsafe { keel_rt_audit_live_handles() }
+    for mode in 0..14 {
+        let port = launch(tasks, ready, mode)
+        if mode < 3 { try rsa_trial(port, mode) }
+        else { try compressed_trial(port, mode) }
         assert_msg(tasks.join(monotonic_now_ns() + 10000000000), "loopback peer joined")
+        assert_msg(before_bytes == (unsafe { keel_rt_audit_live_bytes() }) &&
+            before_handles == (unsafe { keel_rt_audit_live_handles() }), "protocol fixture resource balance")
     }
     return Ok(void)
 }

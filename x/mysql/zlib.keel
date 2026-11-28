@@ -3,37 +3,14 @@
 package x.mysql
 
 import types
-import wire
+import packet
 
 import std.bytes.{ByteBuffer}
 import std.encoding.{hex_decode}
 
 fn mysql_zlib_error() -> MysqlError { return mysql_protocol("invalid MySQL zlib stream") }
 
-struct MysqlBits {
-    bytes: ByteBuffer,
-    bit: i64,
-    end: i64,
-}
-
 impl MysqlBits {
-    fn take(mut self, width: i64) -> Result[u32, MysqlError] {
-        if width > self.end - self.bit { return Err(mysql_protocol("truncated compression bitstream")) }
-        let mut left = width
-        let mut value: u32 = 0
-        while left > 0 {
-            let offset = self.bit % 8
-            let available = 8 - offset
-            let count = if left < available { left } else { available }
-            let octet = (self.bytes.at(self.bit / 8) orelse 0) as u32
-            let part = (octet >> offset as u32) & (((1 as u32) << count as u32) - 1)
-            value |= part << (width - left) as u32
-            left -= count
-            self.bit += count
-        }
-        return Ok(value)
-    }
-
     fn huffman(mut self, tree: MysqlDeflateTree) -> Result[i64, MysqlError] {
         let mut code = 0
         let mut first = 0
@@ -191,17 +168,6 @@ fn mysql_deflate_distance(code: i64) -> i64 {
     return (2 + code % 2) * (1 << mysql_deflate_distance_extra(code)) + 1
 }
 
-fn mysql_copy_range(out: ByteBuffer, input: ByteBuffer, start: i64, count: i64) -> Result[void, MysqlError] {
-    for i in start..(start + count) { try mysql_put(out, input.at(i) orelse 0) }
-    return Ok(void)
-}
-
-fn mysql_copy_match(out: ByteBuffer, length: i64, distance: i64) -> Result[void, MysqlError] {
-    let start = out.len() - distance
-    for i in start..(start + length) { try mysql_put(out, out.at(i) orelse 0) }
-    return Ok(void)
-}
-
 fn mysql_adler32(input: ByteBuffer) -> u32 {
     let mut a: u32 = 1
     let mut b: u32 = 0
@@ -316,6 +282,7 @@ fn mysql_zlib_encode_into(out: ByteBuffer, input: ByteBuffer) -> Result[void, My
     let slots = try MysqlList[u32].create(16384)
     defer slots.destroy()
     slots.bytes.set_len(MYSQL_STORAGE_PREFIX + 16384 * 4)
+    for i in 0..16384 { slots.replace(i, 0) }
     try mysql_put(out, 0x78)
     try mysql_put(out, 0x01)
     let mut writer = MysqlDeflateWriter { out: out, bits: 0, count: 0 }
@@ -329,7 +296,7 @@ fn mysql_zlib_encode_into(out: ByteBuffer, input: ByteBuffer) -> Result[void, My
             let previous = (slots.get(index) orelse 0) as i64 - 1
             slots.replace(index, (offset + 1) as u32)
             distance = offset - previous
-            if previous >= 0 && distance <= 32768 {
+            if previous >= 0 && distance > 0 && distance <= 32768 {
                 while length < 258 && length < input.len() - offset &&
                     input.at(offset + length) == input.at(previous + length) {
                     length += 1

@@ -3,8 +3,7 @@
 package x.mysql
 
 import types
-import wire
-import zlib
+import packet
 import zstd_fse
 
 import std.bytes.{ByteBuffer}
