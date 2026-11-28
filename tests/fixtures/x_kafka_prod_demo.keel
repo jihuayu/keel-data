@@ -1158,8 +1158,22 @@ fn transaction_records(producer: AsyncProducer) -> Result[void, KafkaError] {
     try producer.begin_transaction()
     let third = try producer.send(record)
     defer third.destroy()
-    try producer.abort_transaction()
+    try producer.flush()
     try expect_delivery(third, 202)
+    let bad = try producer.send(KafkaProduceRecord {
+        topic: "missing", partition: 0, key: None, value: Some(value), headers: headers,
+    })
+    defer bad.destroy()
+    try producer.flush()
+    match bad.await() {
+        Ok(result) => { result.destroy(); require(false, "unroutable batch must fail") },
+        Err(error) => { require(error.code == 3, "rejected batch reports its routing error") },
+    }
+    match producer.commit_transaction() {
+        Ok(_) => { require(false, "transaction cannot commit after a batch was rejected") },
+        Err(error) => { require(error.code == 3, "commit reports the rejected batch error") },
+    }
+    try producer.abort_transaction()
     return Ok(void)
 }
 

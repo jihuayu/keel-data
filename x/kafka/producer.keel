@@ -333,7 +333,10 @@ impl AsyncProducer {
     }
 
     fn dispatch(self, target: KafkaProduceTarget) -> void {
-        let leader = self.pool.leader_id(target.topic, target.partition) catch |_| { -1 as i32 }
+        let leader = self.pool.leader_id(target.topic, target.partition) catch |error| {
+            if !retry_transport(error) { self.reject_target(target, error); return }
+            -1 as i32
+        }
         let metadata = self.pool.metadata() catch |error| { self.reject_target(target, error); return }
         defer metadata.destroy()
         let job = self.take_job(target, leader, metadata) catch |error| { self.reject_target(target, error); return }
@@ -380,6 +383,7 @@ impl AsyncProducer {
     }
 
     fn reject_target(self, target: KafkaProduceTarget, error: KafkaError) -> void {
+        if let Some(transaction) = self.transaction { transaction.fail(error) }
         self.gate.lock()
         defer self.gate.unlock()
         for index in 0..self.queue.items.len() {
