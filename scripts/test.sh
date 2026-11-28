@@ -49,6 +49,7 @@ run_fixture x_sql_pool_demo
 run_fixture x_sql_hook_demo
 run_fixture x_obs_demo
 run_fixture x_sql_types_demo
+run_fixture x_migrate_demo
 run_fixture x_driver_pools_demo
 run_fixture std_data_demo
 run_fixture x_pg_prod_demo
@@ -57,6 +58,7 @@ run_fixture x_mysql_demo
 run_fixture std_pg_demo
 run_fixture std_redis_demo
 run_fixture x_kafka_demo
+run_fixture x_kafka_prod_demo
 
 assert_no_matches() {
     local pattern=$1 status=0
@@ -71,4 +73,4 @@ assert_no_matches() {
 printf '\n'
 assert_no_matches 'std.internal'
 assert_no_matches 'keel/runtime/'
-printf '\nPASS 2 native builds, 13 fixtures, and 2 source scans\n'
+printf '\nPASS 2 native builds, 16 fixtures, and 2 source scans\n'
