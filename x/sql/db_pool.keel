@@ -42,6 +42,8 @@ impl ConnManager for DbDriverManager {
 pub struct DbPool {
     inner: SqlConnPool[i64, DbErr],
     driver: dyn DbDriver,
+    observer: Option[SqlObserver],
+    system: String,
 }
 
 pub struct DbConn {
@@ -71,7 +73,7 @@ fn open_db_pool[M: ConnManager](driver: dyn DbDriver, manager: M, config: DbPool
     let inner = sql_pool_open[i64, DbErr, M](manager, config) catch |error| {
         return Err(db_pool_error(error))
     }
-    return Ok(DbPool { inner: inner, driver: driver })
+    return Ok(DbPool { inner: inner, driver: driver, observer: config.observer, system: config.driver })
 }
 
 impl DbPool {
@@ -84,6 +86,14 @@ impl DbPool {
     // or session reset. It must manage the handles used by driver.
     pub fn open_with_manager[M: ConnManager](driver: dyn DbDriver, manager: M, config: DbPoolConfig) -> Result[DbPool, DbErr] {
         return open_db_pool[M](driver, manager, config)
+    }
+
+    // Use a request-local pool handle with the same physical pool. Only
+    // execution and transaction events from this copy inherit the parent.
+    pub fn with_trace_parent(self, parent: SqlTraceContext) -> DbPool {
+        let mut pool = self
+        if let Some(observer) = self.observer { pool.observer = Some(observer.with_parent(parent)) }
+        return pool
     }
 
     pub fn acquire(self) -> Result[DbConn, DbErr] {
@@ -119,6 +129,24 @@ impl DbPool {
     }
 
     fn exec_lease(self, lease: Pooled[i64, DbErr], query: SqlQuery, transaction: bool) -> Result[i64, DbErr] {
+        if let Some(observer) = self.observer {
+            let event = observer.start(self.system, "exec", query.sql, query.params.len, Some(lease.pool_wait_ns()))
+            let result = self.run_exec(lease, query, transaction)
+            return match result {
+                Ok(affected) => {
+                    observer.finish(event, Some(affected), None)
+                    Ok(affected)
+                },
+                Err(error) => {
+                    observer.finish(event, None, Some(db_hook_error(error)))
+                    Err(error)
+                },
+            }
+        }
+        return self.run_exec(lease, query, transaction)
+    }
+
+    fn run_exec(self, lease: Pooled[i64, DbErr], query: SqlQuery, transaction: bool) -> Result[i64, DbErr] {
         let state = self.inner.enter() catch |error| { return Err(db_lease_error(error, transaction)) }
         defer state.leave()
         let slot = state.checkout(lease) catch |error| { return Err(db_lease_error(error, transaction)) }
@@ -130,7 +158,7 @@ impl DbPool {
         let driver = self.driver
         let affected = driver.exec(handle, query) catch |error| {
             if error == DbErr.ConnectionLost {
-                state.finish(lease.slot_index, slot, true)
+                state.finish(lease.slot_index, slot, SqlRecycleReason.Broken)
             } else {
                 state.checkin(lease.slot_index)
             }
@@ -138,6 +166,28 @@ impl DbPool {
         }
         state.checkin(lease.slot_index)
         return Ok(affected)
+    }
+
+    fn control(self, lease: Pooled[i64, DbErr], connection: i64, action: DbTxAction) -> Result[void, DbErr] {
+        if let Some(observer) = self.observer {
+            let sql = match action {
+                DbTxAction.Begin => "BEGIN",
+                DbTxAction.Commit => "COMMIT",
+                DbTxAction.Rollback => "ROLLBACK",
+            }
+            let start = observer.start(self.system, "exec", sql, 0, Some(lease.pool_wait_ns()))
+            return sql_finish_exec_status[DbErr](observer, start, self.control_raw(connection, action), db_hook_error)
+        }
+        return self.control_raw(connection, action)
+    }
+
+    fn control_raw(self, connection: i64, action: DbTxAction) -> Result[void, DbErr] {
+        let driver = self.driver
+        return match action {
+            DbTxAction.Begin => driver.begin(connection),
+            DbTxAction.Commit => driver.commit(connection),
+            DbTxAction.Rollback => driver.rollback(connection),
+        }
     }
 
     pub fn close(self) -> Result[void, DbErr] {
@@ -168,6 +218,8 @@ fn db_slot_handle(slot: PoolSlot[i64]) -> i64 {
     }
 }
 
+enum DbTxAction { Begin, Commit, Rollback, }
+
 // The transaction exclusively owns its lease until commit, rollback, or close.
 pub struct DbTx {
     pool: DbPool,
@@ -178,15 +230,13 @@ impl DbTx {
     pub fn begin(pool: DbPool) -> Result[DbTx, DbErr] {
         let state = pool.inner.enter() catch |error| { return Err(db_pool_error(error)) }
         defer state.leave()
-        let index = state.reserve() catch |error| { return Err(db_pool_error(error)) }
-        let lease = state.acquire_slot(index) catch |error| { return Err(db_pool_error(error)) }
+        let lease = state.acquire() catch |error| { return Err(db_pool_error(error)) }
         let slot = state.checkout(lease) catch |error| { return Err(db_pool_error(error)) }
-        let driver = pool.driver
-        driver.begin(db_slot_handle(slot)) catch |error| {
-            state.finish(index, slot, true)
+        pool.control(lease, db_slot_handle(slot), DbTxAction.Begin) catch |error| {
+            state.finish(lease.slot_index, slot, SqlRecycleReason.Explicit)
             return Err(error)
         }
-        state.checkin(index)
+        state.checkin(lease.slot_index)
         return Ok(DbTx { pool: pool, lease: lease })
     }
 
@@ -205,13 +255,32 @@ impl DbTx {
         defer state.leave()
         let slot = state.checkout(self.lease) catch |error| { return Err(db_lease_error(error, true)) }
         let handle = db_slot_handle(slot)
-        let driver = self.pool.driver
-        let result = if commit { driver.commit(handle) } else { driver.rollback(handle) }
-        result catch |error| {
-            state.finish(self.lease.slot_index, slot, true)
+        let action = if commit { DbTxAction.Commit } else { DbTxAction.Rollback }
+        self.pool.control(self.lease, handle, action) catch |error| {
+            state.finish(self.lease.slot_index, slot, SqlRecycleReason.Explicit)
             return Err(error)
         }
-        state.finish(self.lease.slot_index, slot, false)
+        state.finish(self.lease.slot_index, slot, SqlRecycleReason.Returned)
         return Ok(void)
     }
+}
+
+
+fn db_hook_error(error: DbErr) -> SqlHookError {
+    let kind = match error {
+        DbErr.InvalidPoolSize => "InvalidPoolSize",
+        DbErr.PoolExhausted => "PoolExhausted",
+        DbErr.AcquireTimeout => "AcquireTimeout",
+        DbErr.Canceled => "Canceled",
+        DbErr.OutOfMemory => "OutOfMemory",
+        DbErr.PoolBusy => "PoolBusy",
+        DbErr.PoolClosed => "PoolClosed",
+        DbErr.InvalidLease => "InvalidLease",
+        DbErr.TransactionClosed => "TransactionClosed",
+        DbErr.InvalidQuery => "InvalidQuery",
+        DbErr.ParameterMismatch => "ParameterMismatch",
+        DbErr.DriverError => "DriverError",
+        DbErr.ConnectionLost => "ConnectionLost",
+    }
+    return SqlHookError { kind: kind, message: "database execution failed" }
 }

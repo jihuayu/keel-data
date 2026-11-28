@@ -41,6 +41,7 @@ struct PoolCounters {
     next_waiter_id: u64,
     free_head: i64,
     idle_head: i64,
+    revision: u64,
 }
 
 struct PoolWaiter {
@@ -63,12 +64,19 @@ struct PoolReservation {
     counters: PoolCounters,
 }
 
+struct PoolAdmission {
+    index: i64,
+    wait_ns: i64,
+    queued: bool,
+}
+
 struct SqlPoolState[C, E] {
     identity: ArenaRef[i64],
     arena: ArenaMgr,
     gate: CoMutex,
     counters_address: i64,
     config: PoolConfig,
+    opened_at_ns: i64,
     manager: ManagerOps[C, E],
     slots: Vec[PoolSlot[C]],
     waiters: Vec[PoolWaiter],
@@ -97,7 +105,8 @@ impl[C, E] SqlPoolState[C, E] {
         return unsafe { ptr_load[PoolCounters](self.counters_address, 0) }
     }
 
-    fn update(self, counters: PoolCounters) -> void {
+    fn update(self, mut counters: PoolCounters) -> void {
+        if self.config.observed() { counters.revision = counters.revision.wrapping_add(1) }
         unsafe { ptr_store[PoolCounters](self.counters_address, 0, counters) }
     }
 
@@ -216,38 +225,39 @@ impl[C, E] SqlPoolState[C, E] {
         self.update(self.recycle_slot(index, keep, self.counters()))
     }
 
-    fn reserve(self) -> Result[i64, PoolErr[E]] {
+    fn reserve(self, started: i64) -> Result[PoolAdmission, PoolErr[E]] {
         self.lock()
         let mut counters = self.counters()
         if counters.phase != PoolPhase.Open {
             self.unlock()
-            return Err(PoolErr[E].Closed)
+            return self.admission_error(PoolErr[E].Closed, started)
         }
         if is_canceled() {
             self.unlock()
-            return Err(PoolErr[E].Canceled)
+            return self.admission_error(PoolErr[E].Canceled, started)
         }
         if self.has_slot(counters) {
             let reserved = self.reserve_slot(counters)
             self.update(reserved.counters)
             self.unlock()
-            return Ok(reserved.index)
+            return Ok(PoolAdmission { index: reserved.index, wait_ns: 0, queued: false })
         }
         if self.config.acquire_timeout_ms == 0 {
             self.unlock()
-            return Err(PoolErr[E].PoolExhausted)
+            return self.admission_error(PoolErr[E].PoolExhausted, started)
         }
 
         let signal = Completion.try_create() orelse {
             self.unlock()
-            return Err(PoolErr[E].OutOfMemory)
+            return self.admission_error(PoolErr[E].OutOfMemory, started)
         }
         defer signal.destroy()
         if !self.waiters.try_reserve(self.waiters.len() + 1) {
             self.unlock()
-            return Err(PoolErr[E].OutOfMemory)
+            return self.admission_error(PoolErr[E].OutOfMemory, started)
         }
-        let deadline = monotonic_now_ns().saturating_add(pool_ns(self.config.acquire_timeout_ms))
+        let queued_at = monotonic_now_ns()
+        let deadline = queued_at.saturating_add(pool_ns(self.config.acquire_timeout_ms))
         let id = counters.next_waiter_id
         counters.next_waiter_id = id.wrapping_add(1)
         self.waiters.push(PoolWaiter { id: id, signal: signal, deadline_ns: deadline, grant: WAITING })
@@ -255,11 +265,71 @@ impl[C, E] SqlPoolState[C, E] {
         self.update(counters)
         self.unlock()
 
+        if let Some(observer) = self.config.observer {
+            counters.revision = counters.revision.wrapping_add(1)
+            observer.hook.on_pool_wait(SqlPoolWait {
+                pool: self.depth(counters), queued_at_ns: queued_at,
+            })
+        }
+
         let wait_error: Option[SyncErr] = match signal.wait_until(deadline) {
             Ok(_) => None,
             Err(error) => Some(error),
         }
-        return self.finish_wait(id, wait_error)
+        let result = self.finish_wait(id, wait_error)
+        let wait = if !self.config.observed() { 0 } else { monotonic_now_ns() - queued_at }
+        let index = result catch |error| {
+            self.report_error("wait", error, started, Some(wait))
+            return Err(error)
+        }
+        return Ok(PoolAdmission { index: index, wait_ns: wait, queued: true })
+    }
+
+    fn admission_error(self, error: PoolErr[E], started: i64) -> Result[PoolAdmission, PoolErr[E]] {
+        self.report_error("acquire", error, started, None)
+        return Err(error)
+    }
+
+    fn depth(self, counters: PoolCounters) -> SqlPoolDepth {
+        return SqlPoolDepth {
+            id: self.identity.address() as u64, opened_at_ns: self.opened_at_ns, revision: counters.revision,
+            name: if self.config.pool_name == "" { self.config.driver } else { self.config.pool_name },
+            driver: self.config.driver,
+            stats: PoolStats {
+                active: counters.active, idle: counters.idle, waiting: counters.waiting, max_size: self.config.max_size,
+            },
+        }
+    }
+
+    fn snapshot_depth(self) -> SqlPoolDepth {
+        self.lock()
+        defer self.unlock()
+        return self.depth(self.counters())
+    }
+
+    fn observed_time(self) -> i64 {
+        return if self.config.observed() { monotonic_now_ns() } else { 0 }
+    }
+
+    fn report_error(self, operation: String, error: PoolErr[E], started: i64, wait: Option[i64]) -> void {
+        if let Some(observer) = self.config.observer {
+            let info = match error {
+                PoolErr.InvalidConfig => SqlHookError { kind: "InvalidConfig", message: "invalid pool configuration" },
+                PoolErr.PoolExhausted => SqlHookError { kind: "Exhausted", message: "pool has no available connection" },
+                PoolErr.AcquireTimeout => SqlHookError { kind: "AcquireTimeout", message: "pool wait timed out" },
+                PoolErr.Canceled => SqlHookError { kind: "Canceled", message: "pool operation canceled" },
+                PoolErr.Closed => SqlHookError { kind: "Closed", message: "pool is closed" },
+                PoolErr.Busy => SqlHookError { kind: "Busy", message: "pool is busy" },
+                PoolErr.InvalidLease => SqlHookError { kind: "InvalidLease", message: "pool lease is invalid" },
+                PoolErr.OutOfMemory => SqlHookError { kind: "OutOfMemory", message: "pool allocation failed" },
+                PoolErr.Driver(_) => SqlHookError { kind: "Connect", message: "driver could not open a connection" },
+            }
+            observer.hook.on_error(SqlErrorEvent {
+                driver: self.config.driver, operation: operation, statement: "", error: info,
+                duration_ns: monotonic_now_ns() - started, trace: observer.parent,
+                pool: Some(self.snapshot_depth()), pool_wait_ns: wait,
+            })
+        }
     }
 
     fn finish_wait(self, id: u64, wait_error: Option[SyncErr]) -> Result[i64, PoolErr[E]] {

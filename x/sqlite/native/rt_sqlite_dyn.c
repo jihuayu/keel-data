@@ -55,6 +55,7 @@ SQLITE_WASM_ABI int64_t keel_sqlite_prepare_next(int64_t db, const char* sql, in
     (void)db; (void)sql; (void)offset; return 0;
 }
 STUB1(int64_t, next_offset, stmt, 0)
+STUB1(const char*, statement_sql, stmt, "")
 STUB1(int32_t, bind_parameter_count, stmt, 0)
 SQLITE_WASM_ABI int32_t keel_sqlite_bind_parameter_index(int64_t stmt, const char* name) {
     (void)stmt; (void)name; return 0;
@@ -216,6 +217,7 @@ typedef void (*sqlite_destructor_t)(void*);
     X(int, sqlite3_get_autocommit, (sqlite3*))
 
 #define SQLITE_OPTIONAL_SYMBOLS(X) \
+    X(const char*, sqlite3_sql, (sqlite3_stmt*)) \
     X(const char*, sqlite3_db_filename, (sqlite3*, const char*)) \
     X(void, sqlite3_randomness, (int, void*)) \
     X(int, sqlite3_wal_checkpoint_v2, (sqlite3*, const char*, int, int*, int*)) \
@@ -1233,6 +1235,13 @@ DB_CALL(int64_t, prepare_next, (int64_t handle, const char* sql, int64_t offset)
         prepare(db, sql, offset, false))
 
 STMT_CALL(int64_t, next_offset, (int64_t handle), 0, stmt->next_offset)
+// Borrow SQLite's original SQL while the statement owner keeps it open.
+static const char* statement_sql(sqlite3_stmt* stmt) {
+    const char* sql = sqlite.sqlite3_sql ? sqlite.sqlite3_sql(stmt) : NULL;
+    return sql ? sql : "";
+}
+
+STMT_CALL(const char*, statement_sql, (int64_t handle), "", statement_sql(stmt->native))
 STMT_CALL(int32_t, bind_parameter_count, (int64_t handle), KEEL_SQLITE_CLOSED,
           sqlite.sqlite3_bind_parameter_count(stmt->native))
 STMT_CALL(int32_t, bind_parameter_index, (int64_t handle, const char* name), KEEL_SQLITE_CLOSED,

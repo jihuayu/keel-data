@@ -7,6 +7,7 @@ import wire
 import auth
 import storage
 
+import x.sql.{SqlObserver}
 import std.bytes.{ByteBuffer}
 import std.collections.{Vec}
 import std.mem.{ArenaMgr, ArenaRef, UnsafeCell}
@@ -114,6 +115,8 @@ impl PgSlot {
 // Client copies share the same session. Closing any copy invalidates all of
 // them. Serialize all operations on a connection.
 pub struct PgClient {
+    observer: Option[SqlObserver],
+    observed_wait_ns: Option[i64],
     slot: PgSlot,
 }
 
@@ -230,7 +233,7 @@ impl PgClient {
             conn.disconnect(false)
             return Err(error)
         }
-        return Ok(PgClient { slot: slot })
+        return Ok(PgClient { slot: slot, observer: None, observed_wait_ns: None })
     }
 
     pub fn is_open(self) -> bool { return self.slot.reference.is_valid() }

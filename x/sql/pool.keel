@@ -41,6 +41,9 @@ pub struct PoolConfig {
     pub max_lifetime_jitter_ms: i64,
     pub idle_timeout_ms: i64, // Zero disables idle expiry.
     pub test_on_acquire_idle_ms: i64, // Zero checks every reused connection.
+    pub observer: Option[SqlObserver],
+    pub pool_name: String,
+    pub driver: String,
 }
 
 impl PoolConfig {
@@ -48,8 +51,32 @@ impl PoolConfig {
         return PoolConfig {
             max_size: max_size, min_idle: 0, acquire_timeout_ms: 0,
             max_lifetime_ms: 0, max_lifetime_jitter_ms: 0, idle_timeout_ms: 0,
-            test_on_acquire_idle_ms: 0,
+            test_on_acquire_idle_ms: 0, observer: None, pool_name: "", driver: "sql",
         }
+    }
+
+    pub fn with_hook(self, name: String, driver: String, hook: dyn SqlHook) -> PoolConfig {
+        return self.with_observer(name, driver, SqlObserver.create(hook))
+    }
+
+    pub fn with_observer(self, name: String, driver: String, observer: SqlObserver) -> PoolConfig {
+        let mut config = self
+        config.pool_name = name
+        config.driver = driver
+        config.observer = Some(observer)
+        return config
+    }
+
+    // Driver adapters supply their protocol name and a default pool name.
+    pub fn for_driver(self, driver: String, default_name: String) -> PoolConfig {
+        let mut config = self
+        config.driver = driver
+        if config.pool_name == "" { config.pool_name = default_name }
+        return config
+    }
+
+    fn observed(self) -> bool {
+        return match self.observer { Some(_) => true, None => false }
     }
 
     fn valid(self) -> bool {
@@ -70,6 +97,11 @@ pub struct Pooled[C, E] {
     pool_id: ArenaRef[i64],
     slot_index: i64,
     generation: u64,
+    wait_ns: i64,
+}
+
+impl[C, E] Pooled[C, E] {
+    pub fn pool_wait_ns(self) -> i64 { return self.wait_ns }
 }
 
 // Stage1 collects type names globally. Qualify the name here so drivers
@@ -172,11 +204,12 @@ impl[C, E] SqlConnPool[C, E] {
         let state = SqlPoolState[C, E] {
             identity: identity, arena: arena, gate: gate, counters_address: counters.address() as i64,
             config: config, manager: ops,
+            opened_at_ns: if config.observed() { monotonic_now_ns() } else { 0 },
             slots: slots, waiters: waiters,
         }
         state.update(PoolCounters {
             phase: PoolPhase.Open, active: 0, idle: 0, waiting: 0, next_waiter_id: 0,
-            free_head: 0, idle_head: NO_SLOT,
+            free_head: 0, idle_head: NO_SLOT, revision: 0,
         })
         let address = reference.address() as i64
         unsafe {
@@ -185,7 +218,9 @@ impl[C, E] SqlConnPool[C, E] {
         }
         let pool = SqlConnPool[C, E] { identity: identity, state: address, max_size: config.max_size }
         for i in 0..config.min_idle {
+            let started = state.observed_time()
             state.prewarm() catch |error| {
+                state.report_error("prewarm", error, started, None)
                 pool.destroy() catch |_| {}
                 return Err(error)
             }
@@ -208,8 +243,7 @@ impl[C, E] SqlConnPool[C, E] {
     pub fn acquire(self) -> Result[Pooled[C, E], PoolErr[E]] {
         let state = try self.enter()
         defer state.leave()
-        let index = try state.reserve()
-        return state.acquire_slot(index)
+        return state.acquire()
     }
 
     // Use the connection only for the duration of the callback.
@@ -220,16 +254,24 @@ impl[C, E] SqlConnPool[C, E] {
     pub fn release(self, lease: Pooled[C, E]) -> Result[void, PoolErr[E]] {
         let state = try self.enter()
         defer state.leave()
-        let slot = try state.checkout(lease)
-        state.finish(lease.slot_index, slot, false)
+        let started = state.observed_time()
+        let slot = state.checkout(lease) catch |error| {
+            state.report_error("release", error, started, None)
+            return Err(error)
+        }
+        state.finish(lease.slot_index, slot, SqlRecycleReason.Returned)
         return Ok(void)
     }
 
     pub fn discard(self, lease: Pooled[C, E]) -> Result[void, PoolErr[E]] {
         let state = try self.enter()
         defer state.leave()
-        let slot = try state.checkout(lease)
-        state.finish(lease.slot_index, slot, true)
+        let started = state.observed_time()
+        let slot = state.checkout(lease) catch |error| {
+            state.report_error("discard", error, started, None)
+            return Err(error)
+        }
+        state.finish(lease.slot_index, slot, SqlRecycleReason.Explicit)
         return Ok(void)
     }
 
@@ -255,13 +297,20 @@ impl[C, E] SqlConnPool[C, E] {
         let now = monotonic_now_ns()
         for i in 0..self.max_size {
             if state.take_idle(i, now) {
-                state.finish(i, state.slot(i), true)
+                let slot = state.slot(i)
+                let reason = if now >= slot.expires_at_ns { SqlRecycleReason.Lifetime } else { SqlRecycleReason.Idle }
+                state.finish(i, slot, reason)
                 count += 1
             }
         }
         let mut warmed = 0
         while warmed < state.config.min_idle {
-            if !(try state.prewarm()) { break }
+            let started = state.observed_time()
+            let filled = state.prewarm() catch |error| {
+                state.report_error("prewarm", error, started, None)
+                return Err(error)
+            }
+            if !filled { break }
             warmed += 1
         }
         return Ok(count)
@@ -275,10 +324,14 @@ impl[C, E] SqlConnPool[C, E] {
             }
         }
         defer state.leave()
-        let drain = try state.start_close()
+        let started = state.observed_time()
+        let drain = state.start_close() catch |error| {
+            state.report_error("close", error, started, None)
+            return Err(error)
+        }
         if drain {
             for i in 0..self.max_size {
-                if state.take_idle(i, 0) { state.finish(i, state.slot(i), true) }
+                if state.take_idle(i, 0) { state.finish(i, state.slot(i), SqlRecycleReason.Closing) }
             }
             state.finish_close()
         }

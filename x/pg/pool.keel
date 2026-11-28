@@ -2,7 +2,7 @@
 
 package x.pg
 
-import x.sql.{ConnManager, PoolConfig, PoolErr, PoolStats, Pooled, RecycleAction, SqlConnPool}
+import x.sql.{ConnManager, PoolConfig, PoolErr, PoolStats, Pooled, RecycleAction, SqlConnPool, SqlObserver}
 import std.tls.{TlsClientConfig}
 
 // Cross-package trait specialization requires public manager methods.
@@ -36,6 +36,7 @@ impl ConnManager for PgPoolManager {
 pub type PgLease = Pooled[PgClient, PgError]
 
 pub struct PgPool {
+    observer: Option[SqlObserver],
     pool: SqlConnPool[PgClient, PgError],
 }
 
@@ -52,15 +53,20 @@ impl PgPool {
 
     fn open_with_tls(host: String, port: i64, config: PgConfig, pool_config: PoolConfig,
                      tls: Option[TlsClientConfig]) -> Result[PgPool, PoolErr[PgError]] {
+        let options = pool_config.for_driver("postgresql", "pg")
         let manager = PgPoolManager { host: host, port: port, config: config, tls: tls }
-        let pool = try SqlConnPool[PgClient, PgError].open[PgPoolManager](manager, pool_config)
-        return Ok(PgPool { pool: pool })
+        let pool = try SqlConnPool[PgClient, PgError].open[PgPoolManager](manager, options)
+        return Ok(PgPool { pool: pool, observer: options.observer })
     }
 
     pub fn acquire(self) -> Result[PgLease, PoolErr[PgError]] { return self.pool.acquire() }
 
     // Use the client only within the callback.
     pub fn with_conn[R](self, lease: PgLease, use_conn: fn(PgClient) -> R) -> Result[R, PoolErr[PgError]] {
+        if let Some(observer) = self.observer {
+            let wait = lease.pool_wait_ns()
+            return self.pool.with_conn[R](lease, |client: PgClient| use_conn(client.observed_lease(observer, wait)))
+        }
         return self.pool.with_conn[R](lease, use_conn)
     }
 

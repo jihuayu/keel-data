@@ -94,6 +94,7 @@ int64_t keel_sqlite_prepare(int64_t db, const char* sql);
 int64_t keel_sqlite_prepare_next(int64_t db, const char* sql, int64_t offset);
 int64_t keel_sqlite_next_offset(int64_t stmt);
 int32_t keel_sqlite_stmt_is_open(int64_t stmt);
+const char* keel_sqlite_statement_sql(int64_t stmt);
 int32_t keel_sqlite_bind_parameter_count(int64_t stmt);
 /* The name includes its SQLite prefix. Unknown names return zero. */
 int32_t keel_sqlite_bind_parameter_index(int64_t stmt, const char* name);

@@ -2,7 +2,7 @@
 
 package x.sqlite
 
-import x.sql.{ConnManager, PoolConfig, PoolErr, PoolStats, Pooled, RecycleAction, SqlConnPool, sql_pool_open, sql_pool_with_conn}
+import x.sql.{ConnManager, PoolConfig, PoolErr, PoolStats, Pooled, RecycleAction, SqlConnPool, SqlObserver, sql_pool_open, sql_pool_with_conn}
 
 // Cross-package trait specialization requires public manager methods.
 pub struct SqlitePoolManager {
@@ -45,6 +45,7 @@ pub struct SqlitePoolStats {
 }
 
 pub struct SqlitePool {
+    observer: Option[SqlObserver],
     writer: SqlConnPool[SqliteDb, SqliteError],
     readers: SqlConnPool[SqliteDb, SqliteError],
 }
@@ -57,6 +58,16 @@ impl SqlitePool {
 
     pub fn open_with_timeout(config: SqliteConfig, reader_max: i64,
                              acquire_timeout_ms: i64) -> Result[SqlitePool, PoolErr[SqliteError]] {
+        return SqlitePool.open_configured(config, reader_max, acquire_timeout_ms, None)
+    }
+
+    pub fn open_observed(config: SqliteConfig, reader_max: i64, acquire_timeout_ms: i64,
+                         observer: SqlObserver) -> Result[SqlitePool, PoolErr[SqliteError]] {
+        return SqlitePool.open_configured(config, reader_max, acquire_timeout_ms, Some(observer))
+    }
+
+    fn open_configured(config: SqliteConfig, reader_max: i64, acquire_timeout_ms: i64,
+                       observer: Option[SqlObserver]) -> Result[SqlitePool, PoolErr[SqliteError]] {
         if reader_max <= 0 || acquire_timeout_ms < 0 { return Err(PoolErr[SqliteError].InvalidConfig) }
         let mut writer_options = config
         writer_options.read_only = false
@@ -73,6 +84,11 @@ impl SqlitePool {
         reader_config.min_idle = 1
         reader_config.acquire_timeout_ms = acquire_timeout_ms
 
+        writer_config = writer_config.for_driver("sqlite", "sqlite.writer")
+        writer_config.observer = observer
+        reader_config = reader_config.for_driver("sqlite", "sqlite.readers")
+        reader_config.observer = observer
+
         // Enable WAL before opening the first read-only handle.
         let writer = try sql_pool_open[SqliteDb, SqliteError, SqlitePoolManager](
             SqlitePoolManager { config: writer_options }, writer_config)
@@ -81,13 +97,18 @@ impl SqlitePool {
                 writer.destroy() catch |_| {}
                 return Err(error)
             }
-        return Ok(SqlitePool { writer: writer, readers: readers })
+        return Ok(SqlitePool { writer: writer, readers: readers, observer: observer })
     }
 
     pub fn acquire_writer(self) -> Result[SqliteLease, PoolErr[SqliteError]] { return self.writer.acquire() }
 
     // Finish statements and close BLOBs before returning a lease.
     pub fn with_writer[R](self, lease: SqliteLease, use_db: fn(SqliteDb) -> R) -> Result[R, PoolErr[SqliteError]] {
+        if let Some(observer) = self.observer {
+            let wait = lease.pool_wait_ns()
+            return sql_pool_with_conn[SqliteDb, SqliteError, R](self.writer, lease,
+                |db: SqliteDb| use_db(db.observed_lease(observer, wait)))
+        }
         return sql_pool_with_conn[SqliteDb, SqliteError, R](self.writer, lease, use_db)
     }
 
@@ -96,6 +117,11 @@ impl SqlitePool {
     pub fn acquire_reader(self) -> Result[SqliteLease, PoolErr[SqliteError]] { return self.readers.acquire() }
 
     pub fn with_reader[R](self, lease: SqliteLease, use_db: fn(SqliteDb) -> R) -> Result[R, PoolErr[SqliteError]] {
+        if let Some(observer) = self.observer {
+            let wait = lease.pool_wait_ns()
+            return sql_pool_with_conn[SqliteDb, SqliteError, R](self.readers, lease,
+                |db: SqliteDb| use_db(db.observed_lease(observer, wait)))
+        }
         return sql_pool_with_conn[SqliteDb, SqliteError, R](self.readers, lease, use_db)
     }
 
