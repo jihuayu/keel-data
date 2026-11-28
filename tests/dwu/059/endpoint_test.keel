@@ -6,6 +6,7 @@ import x.amqp.tls.{
     AmqpEndpoint,
     AmqpTlsConfig,
     AmqpTlsError,
+    AmqpTlsSession,
     amqp_select_tls,
 }
 
@@ -24,6 +25,18 @@ fn expect_invalid(result: Result[AmqpEndpoint, AmqpTlsError], label: String) -> 
                 AmqpTlsError.Invalid(_) => {},
                 AmqpTlsError.Url(_) => {},
                 _ => { require(false, label ++ " returned the wrong error") },
+            }
+        },
+    }
+}
+
+fn expect_session_invalid(result: Result[AmqpTlsSession, AmqpTlsError], message: String) -> void {
+    match result {
+        Ok(mut session) => { session.destroy(); require(false, "session accepted invalid configuration") },
+        Err(error) => {
+            match error {
+                AmqpTlsError.Invalid(actual) => { require(actual == message, "session configuration error") },
+                _ => { require(false, "session returned the wrong error") },
             }
         },
     }
@@ -88,6 +101,12 @@ fn main() -> i64 {
     expect_invalid(AmqpEndpoint.parse("amqp://localhost/vhost#fragment"), "fragment rejected")
 
     let ca = "tests/dwu/059/certs/ca.pem"
+    expect_session_invalid(AmqpTlsSession.connect("amqps://localhost", None),
+        "amqps:// URL requires TLS configuration")
+    expect_session_invalid(AmqpTlsSession.connect_endpoint(plain, None),
+        "AMQP TLS session requires an amqps:// URL")
+    expect_session_invalid(AmqpTlsSession.connect_endpoint(plain, Some(AmqpTlsConfig.create(ca))),
+        "amqp:// URL cannot use TLS configuration")
     match amqp_select_tls(secure, None) {
         Ok(_) => { require(false, "amqps accepted missing TLS configuration") },
         Err(error) => {
