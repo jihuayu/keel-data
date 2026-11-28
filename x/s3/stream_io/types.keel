@@ -50,7 +50,7 @@ pub struct ReaderConfig {
     // Negative means no object-size limit. The declared size is checked before
     // the first range request.
     pub max_object_bytes: i64,
-    // Optional trust configuration for HTTPS endpoints.
+    // Overrides the S3 client's TLS configuration for range requests.
     pub tls: Option[TlsClientConfig],
 }
 

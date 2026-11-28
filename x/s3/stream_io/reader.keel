@@ -3,6 +3,7 @@
 package x.s3.stream_io
 
 import cancel
+import client_tls
 import http
 import types
 
@@ -313,13 +314,15 @@ fn stream_reader(client: S3Client, bucket: String, key: String, object_size: i64
     config: ReaderConfig, cancel: Option[CancelToken],
 ) -> Reader {
     let canceled = stream_cancel_requested(cancel)
+    let mut effective_config = config
+    if effective_config.tls == None { effective_config.tls = stream_client_tls(client) }
     return Reader {
         client: client,
         bucket: bucket,
         key: key,
         etag: etag,
         object_size: object_size,
-        config: config,
+        config: effective_config,
         cancel: cancel,
         current: None,
         current_pos: 0,

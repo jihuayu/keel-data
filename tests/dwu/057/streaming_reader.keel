@@ -11,8 +11,40 @@ import std.sync.{Channel}
 import std.task.{TaskMgr, monotonic_now_ns}
 import std.text.scan.{byte_len, byte_slice, find_byte_offset}
 import std.text.{parse_i64, split_once}
+import std.tls.{TlsClientConfig, TlsServerConfig, TlsStream, backend_available}
 
 const DATA = "abcdefghij"
+// Self-signed localhost certificate and test key for the loopback fixture.
+const TLS_PEM = "tests/dwu/057/localhost_tls.pem"
+
+struct ReaderFixtureSocket {
+    tcp: TcpStream,
+    tls: Option[TlsStream],
+}
+
+impl ReaderFixtureSocket {
+    fn close(mut self) -> void {
+        if let Some(tls) = self.tls {
+            tls.abort()
+        } else {
+            self.tcp.close()
+        }
+    }
+
+    fn recv(self, count: i64) -> Result[ByteBuffer, NetErr] {
+        if let Some(tls) = self.tls {
+            return Ok(tls.recv_owned_bytes(count) catch |_| { return Err(NetErr.IoFailed) })
+        }
+        return self.tcp.recv_owned_bytes(count)
+    }
+
+    fn send(self, text: String) -> Result[i64, NetErr] {
+        if let Some(tls) = self.tls {
+            return Ok(tls.send(text) catch |_| { return Err(NetErr.IoFailed) })
+        }
+        return self.tcp.send(text)
+    }
+}
 
 fn require(ok: bool, label: String) -> void {
     if !ok { eprintln(label) }
@@ -26,9 +58,9 @@ fn own (text: String) -> ByteBuffer {
     }
 }
 
-fn receive(stream: TcpStream, out: ByteBuffer, count: i64) -> Result[void, NetErr] {
+fn receive(stream: ReaderFixtureSocket, out: ByteBuffer, count: i64) -> Result[void, NetErr] {
     while out.len() < count {
-        let chunk = try stream.recv_owned_bytes(count - out.len())
+        let chunk = try stream.recv(count - out.len())
         defer chunk.destroy()
         if chunk.is_empty() { return Err(NetErr.IoFailed) }
         out.append_bytes(chunk) catch |_| { return Err(NetErr.OutOfMemory) }
@@ -36,7 +68,7 @@ fn receive(stream: TcpStream, out: ByteBuffer, count: i64) -> Result[void, NetEr
     return Ok(void)
 }
 
-fn read_head(stream: TcpStream) -> Result[String, NetErr] {
+fn read_head(stream: ReaderFixtureSocket) -> Result[String, NetErr] {
     let out = own ("")
     defer out.destroy()
     while true {
@@ -50,7 +82,7 @@ fn read_head(stream: TcpStream) -> Result[String, NetErr] {
     return Err(NetErr.IoFailed)
 }
 
-fn send_text(stream: TcpStream, text: String) -> Result[void, NetErr] {
+fn send_text(stream: ReaderFixtureSocket, text: String) -> Result[void, NetErr] {
     let mut offset = 0
     while offset < byte_len(text) {
         let count = try stream.send(byte_slice(text, offset, byte_len(text)))
@@ -61,7 +93,7 @@ fn send_text(stream: TcpStream, text: String) -> Result[void, NetErr] {
 }
 
 fn respond(
-    stream: TcpStream,
+    stream: ReaderFixtureSocket,
     status: String,
     headers: String,
     body: String,
@@ -92,10 +124,17 @@ fn serve(mode: i64, port: Channel) -> Result[void, NetErr] {
     let mut listener = try tcp_listen_loopback()
     defer listener.close()
     port.send(listener.port) catch |_| { return Err(NetErr.IoFailed) }
-    let count = if mode == 0 || mode == 4 { 5 } else { 2 }
+    let count = if mode == 0 || mode == 4 { 5 } else if mode == 5 { 3 } else { 2 }
     let length = if mode == 0 { 10 } else if mode == 1 || mode == 4 { 8 } else { 4 }
     for index in 0..count {
-        let mut stream = try listener.accept()
+        let mut tcp = try listener.accept()
+        let tls: Option[TlsStream] = if mode == 5 {
+            Some(TlsStream.accept(tcp, TlsServerConfig.create(TLS_PEM, TLS_PEM)) catch |_| {
+                tcp.close()
+                return Err(NetErr.IoFailed)
+            })
+        } else { None }
+        let mut stream = ReaderFixtureSocket { tcp: tcp, tls: tls }
         defer stream.close()
         let head = try read_head(stream)
         let first_end = find_byte_offset(head, "\r\n", 0) orelse { return Err(NetErr.IoFailed) }
@@ -150,7 +189,7 @@ fn serve(mode: i64, port: Channel) -> Result[void, NetErr] {
             try send_text(stream, "HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n" ++
                 partial_headers ++ "Connection: close\r\n\r\nab",
             )
-        } else if mode == 3 {
+        } else if mode == 3 || mode == 5 {
             require(start == 0 && end == 3, "small object range")
             try respond(stream, "206 Partial Content", partial_headers, "abcd")
         } else {
@@ -337,6 +376,32 @@ fn test_content_range(port: i64) -> Result[void, StreamError] {
     return Ok(void)
 }
 
+fn test_tls(port: i64) -> Result[void, StreamError] {
+    let mut s3_config = S3Config.create("https://127.0.0.1:" ++ fmt_i64(port),
+        "us-east-1", "access", "secret",
+    )
+    let trust = TlsClientConfig.create("localhost").with_ca(TLS_PEM)
+    s3_config.tls = Some(trust)
+    let client = S3Client.create(s3_config) catch |e| { return Err(StreamError.S3(e)) }
+    let mut inherited = try Reader.create(client, "bucket", "dir/object", ReaderConfig.create())
+    defer inherited.destroy()
+    let first = (try inherited.read_chunk()) orelse { return Err(StreamError.Invalid("missing TLS range")) }
+    defer first.destroy()
+    require((first.data.to_str() catch |e| { return Err(StreamError.Bytes(e)) }) == "abcd", "inherited TLS range")
+
+    s3_config.tls = Some(TlsClientConfig.create("wrong-host").with_ca(TLS_PEM))
+    let client = S3Client.create(s3_config) catch |e| { return Err(StreamError.S3(e)) }
+    let mut reader_config = ReaderConfig.create()
+    reader_config.tls = Some(trust)
+    let mut overridden = try Reader.open_known(client, "bucket", "dir/object", 4, "\"reader\"", reader_config, None)
+    defer overridden.destroy()
+    let second = (try overridden.read_chunk()) orelse { return Err(StreamError.Invalid("missing overridden TLS range")) }
+    defer second.destroy()
+    require((second.data.to_str() catch |e| { return Err(StreamError.Bytes(e)) }) == "abcd", "overridden TLS range")
+    println("DWU 057 TLS inheritance and override PASS")
+    return Ok(void)
+}
+
 fn run_case(manager: TaskMgr, mode: i64) -> Result[void, StreamError] {
     let port = Channel.create(1)
     defer port.destroy()
@@ -352,8 +417,10 @@ fn run_case(manager: TaskMgr, mode: i64) -> Result[void, StreamError] {
         try test_truncated(ready)
     } else if mode == 3 {
         try test_final_tail(ready)
-    } else {
+    } else if mode == 4 {
         try test_content_range(ready)
+    } else {
+        try test_tls(ready)
     }
     if !manager.join(monotonic_now_ns() + 5000000000) {
         return Err(StreamError.Invalid("join reader mock"))
@@ -366,6 +433,11 @@ fn main() -> i64 {
     defer manager.destroy()
     for mode in 0..5 {
         run_case(manager, mode) catch |_| { return mode + 1 }
+    }
+    if backend_available() {
+        run_case(manager, 5) catch |_| { return 6 }
+    } else {
+        println("DWU 057 TLS skipped because the TLS backend is unavailable")
     }
     println("DWU 057 streaming reader PASS")
     return 0
