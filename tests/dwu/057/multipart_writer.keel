@@ -77,7 +77,7 @@ fn serve(mode: i64, port: Channel) -> Result[void, NetErr] {
     let mut listener = try tcp_listen_loopback()
     defer listener.close()
     port.send(listener.port) catch |_| { return Err(NetErr.IoFailed) }
-    let count = if mode == 0 { 5 } else if mode == 1 { 4 } else { 3 }
+    let count = if mode == 0 { 5 } else if mode == 1 { 7 } else { 3 }
     for index in 0..count {
         let mut stream = try listener.accept()
         defer stream.close()
@@ -106,7 +106,15 @@ fn serve(mode: i64, port: Channel) -> Result[void, NetErr] {
 
         if method == "DELETE" {
             require(find_byte_offset(target, "uploadId=up", 0) != None, "abort multipart")
-            try respond(stream, "204 No Content", "", "")
+            if mode == 1 && index < 6 {
+                try respond(stream, "500 Internal Server Error", "",
+                    "<Error><Code>InternalError</Code><Message>abort failed</Message></Error>",
+                )
+            } else if mode == 1 {
+                try respond(stream, "404 Not Found", "", "<Error><Code>NoSuchUpload</Code></Error>")
+            } else {
+                try respond(stream, "204 No Content", "", "")
+            }
             continue
         }
 
@@ -278,11 +286,30 @@ fn test_partial_failure(port: i64) -> Result[void, StreamError] {
         stats.parts_uploaded == 1 && stats.parts_pending == 0 && stats.buffered == 0,
         "failed part ledger",
     )
-    require(!stats.upload_id_present && !stats.upload_active, "failed upload aborted")
-    require(stats.cleanup_aborts == 1 && stats.cleanup_errors == 0 && stats.released_buffers == 1,
+    require(stats.upload_id_present && !stats.upload_active, "failed abort retained upload ID")
+    require(stats.cleanup_aborts == 1 && stats.cleanup_errors == 1 && stats.released_buffers == 1,
         "failed writer cleanup",
     )
-    match stats.cleanup_reason {
+    match writer.abort() {
+        Err(StreamError.S3(S3Error.Service(status, code, _))) => {
+            require(status == 500 && code == "InternalError", "abort retry error details")
+        },
+        _ => { return Err(StreamError.Invalid("abort retry lost service error")) },
+    }
+    match writer.close() {
+        Err(StreamError.S3(S3Error.Service(status, code, _))) => {
+            require(status == 500 && code == "InternalError", "close retry error details")
+        },
+        _ => { return Err(StreamError.Invalid("close retry lost service error")) },
+    }
+    require(writer.stats().closed && writer.upload_id() == Some("up"), "close preserved pending cleanup")
+    try writer.close()
+    let retried = writer.stats()
+    require(!retried.upload_id_present && retried.state == StreamState.Failed, "retry confirmed cleanup")
+    require(retried.cleanup_aborts == 4 && retried.cleanup_errors == 3 && retried.released_buffers == 1,
+        "abort retry counters",
+    )
+    match retried.cleanup_reason {
         Some(CleanupReason.Failed) => {},
         _ => { return Err(StreamError.Invalid("missing failure reason")) },
     }

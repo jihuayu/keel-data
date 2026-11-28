@@ -322,17 +322,18 @@ impl Writer {
     }
 
     pub fn abort(mut self) -> Result[void, StreamError] {
-        if self.state == StreamState.Completed || self.state == StreamState.Aborted ||
-        self.state == StreamState.Canceled {
-            return Ok(void)
+        if self.state == StreamState.Open {
+            self.state = StreamState.Aborted
+            return self.cleanup(CleanupReason.Aborted)
         }
-        let result = self.cleanup(CleanupReason.Aborted)
-        self.state = StreamState.Aborted
-        return result
+        if self.upload_id == None { return Ok(void) }
+        return self.cleanup(self.cleanup_reason orelse CleanupReason.Aborted)
     }
 
     fn cleanup(mut self, reason: CleanupReason) -> Result[void, StreamError] {
-        let mut failure: Option[StreamError] = None
+        self.parts_len = 0
+        self.release_buffer()
+        self.cleanup_reason = Some(reason)
         if let Some(id) = self.upload_id {
             self.upload_active = true
             self.peak_inflight = 1
@@ -341,22 +342,13 @@ impl Writer {
             self.upload_active = false
             self.uploads_closed += 1
             self.cleanup_aborts += 1
-            match result {
-                Ok(_) => {},
-                Err(e) => {
-                    self.cleanup_errors += 1
-                    failure = Some(e)
-                },
+            result catch |e| {
+                self.cleanup_errors += 1
+                return Err(e)
             }
             self.upload_id = None
         }
-        self.parts_len = 0
-        self.release_buffer()
-        self.cleanup_reason = Some(reason)
-        match failure {
-            Some(error) => { return Err(error) },
-            None => { return Ok(void) },
-        }
+        return Ok(void)
     }
 
     fn release_buffer(mut self) -> void {
@@ -400,28 +392,19 @@ impl Writer {
     }
 
     pub fn close(mut self) -> Result[void, StreamError] {
-        if self.closed { return Ok(void) }
         self.closed = true
-        if self.state == StreamState.Open {
-            let result = self.cleanup(CleanupReason.Aborted)
-            self.state = StreamState.Aborted
-            return result
-        }
-        self.release_buffer()
-        return Ok(void)
+        return self.abort()
     }
 
     // Best-effort idempotent release for defer/error paths.
     pub fn destroy(self) -> void {
-        if self.upload_id != None && self.state == StreamState.Open {
-            if let Some(id) = self.upload_id {
-                match stream_shielded_abort(self.client, self.bucket, self.key, id) {
-                    Ok(_) => {},
-                    Err(_) => {},
-                }
+        if let Some(buffer) = self.buffer { buffer.destroy() }
+        if let Some(id) = self.upload_id {
+            match stream_shielded_abort(self.client, self.bucket, self.key, id) {
+                Ok(_) => {},
+                Err(_) => {},
             }
         }
-        if let Some(buffer) = self.buffer { buffer.destroy() }
     }
 }
 
@@ -489,6 +472,11 @@ fn stream_shielded_abort(client: S3Client, bucket: String, key: String,
     )
     return match result {
         Ok(_) => { Ok(void) },
-        Err(e) => { Err(StreamError.S3(e)) },
+        Err(e) => {
+            if let S3Error.Service(status, code, _) = e {
+                if status == 404 && code == "NoSuchUpload" { return Ok(void) }
+            }
+            Err(StreamError.S3(e))
+        },
     }
 }
