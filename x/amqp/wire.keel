@@ -61,14 +61,10 @@ fn amqp_write(out: ByteBuffer, value: u64, width: i64) -> Result[void, AmqpError
 }
 
 fn amqp_shortstr(out: ByteBuffer, value: String) -> Result[void, AmqpError] {
-    if byte_len(value) > 255 { return Err(AmqpError.Invalid("AMQP short string exceeds 255 bytes")) }
+    if byte_len(value) > 255 || amqp_has_zero(value) {
+        return Err(AmqpError.Invalid("AMQP short string contains NUL or exceeds 255 bytes"))
+    }
     try amqp_write(out, byte_len(value) as u64, 1)
-    return amqp_text(out, value)
-}
-
-fn amqp_longstr(out: ByteBuffer, value: String) -> Result[void, AmqpError] {
-    if byte_len(value) > 4294967295 { return Err(AmqpError.Invalid("AMQP long string exceeds wire limit")) }
-    try amqp_write(out, byte_len(value) as u64, 4)
     return amqp_text(out, value)
 }
 

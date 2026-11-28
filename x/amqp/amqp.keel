@@ -3,8 +3,11 @@
 package x.amqp
 
 import wire
+import channels
+import delivery
 
 import std.bytes.{BytesErr}
+import std.collections.{Vec}
 import std.net.{TcpStream, NetErr}
 import std.text.scan.{byte_at, byte_len, contains}
 import std.task.{monotonic_now_ns}
@@ -18,6 +21,9 @@ pub enum AmqpError {
     FrameTooLarge,
     Closed,
     ChannelClosed(u16),
+    ChannelPaused(u16),
+    DeliveryLimit,
+    OutOfMemory,
 }
 
 pub struct AmqpConfig {
@@ -27,6 +33,9 @@ pub struct AmqpConfig {
     pub channel_max: u16,
     pub frame_max: i64,
     pub heartbeat_secs: u16,
+    pub max_message_bytes: i64,
+    pub max_pending_bytes: i64,
+    pub max_pending_events: i64,
 }
 
 impl AmqpConfig {
@@ -34,6 +43,7 @@ impl AmqpConfig {
         return AmqpConfig {
             user: user, password: password, vhost: vhost,
             channel_max: 2047, frame_max: 131072, heartbeat_secs: 30,
+            max_message_bytes: 67108864, max_pending_bytes: 134217728, max_pending_events: 1024,
         }
     }
 }
@@ -41,6 +51,12 @@ impl AmqpConfig {
 pub struct AmqpClient {
     wire: AmqpWire,
     channel_max: u16,
+    channels: Vec[AmqpChannel],
+    pending: Vec[AmqpEvent],
+    pending_bytes: i64,
+    max_message_bytes: i64,
+    max_pending_bytes: i64,
+    max_pending_events: i64,
 }
 
 fn amqp_has_zero(text: String) -> bool {
@@ -71,13 +87,25 @@ impl AmqpClient {
         if host == "" || port < 1 || port > 65535 || config.user == "" || config.vhost == "" ||
             byte_len(config.vhost) > 255 || amqp_has_zero(config.user) || amqp_has_zero(config.password) ||
             amqp_has_zero(config.vhost) || config.frame_max < 4096 || config.frame_max > 16777216 ||
-            byte_len(config.user) + byte_len(config.password) > config.frame_max - 128 {
+            byte_len(config.user) + byte_len(config.password) > config.frame_max - 128 ||
+            config.max_message_bytes < 0 || config.max_pending_bytes < 0 || config.max_pending_events < 1 {
             return Err(AmqpError.Invalid("invalid AMQP connection settings"))
         }
-        let stream = TcpStream.connect(host, port) catch |e| { return Err(AmqpError.Network(e)) }
+        let channels = Vec[AmqpChannel].try_owned_with_capacity(0) orelse { return Err(AmqpError.OutOfMemory) }
+        let pending = Vec[AmqpEvent].try_owned_with_capacity(0) orelse {
+            channels.destroy()
+            return Err(AmqpError.OutOfMemory)
+        }
+        let stream = TcpStream.connect(host, port) catch |e| {
+            channels.destroy()
+            pending.destroy()
+            return Err(AmqpError.Network(e))
+        }
         let mut client = AmqpClient {
             wire: AmqpWire { stream: stream, frame_max: config.frame_max, heartbeat_secs: 0, last_write_ns: monotonic_now_ns() },
-            channel_max: 0,
+            channel_max: 0, channels: channels, pending: pending, pending_bytes: 0,
+            max_message_bytes: config.max_message_bytes, max_pending_bytes: config.max_pending_bytes,
+            max_pending_events: config.max_pending_events,
         }
         client.handshake(config) catch |e| { client.destroy(); return Err(e) }
         return Ok(client)
@@ -177,7 +205,8 @@ impl AmqpClient {
 
     pub fn heartbeat_secs(self) -> i64 { return self.wire.heartbeat_secs }
 
-    // Send a heartbeat when the application is idle and has negotiated a heartbeat interval.
+    // Reads service peer heartbeats. When idle, send at half the negotiated
+    // interval from the owning application's poll loop.
     pub fn heartbeat(mut self) -> Result[void, AmqpError] {
         if !self.is_open() { return Err(AmqpError.Closed) }
         return Ok(self.wire.heartbeat() catch |e| { self.destroy(); return Err(e) })
@@ -190,7 +219,7 @@ impl AmqpClient {
         try amqp_shortstr(close, "")
         try amqp_write(close, 0, 4)
         try self.wire.send_frame(1, 0, close)
-        let frame = try self.connection_frame(51)
+        let frame = try self.expect_method(0, 10, 51)
         defer frame.destroy()
         return frame.fields().done()
     }
@@ -202,5 +231,26 @@ impl AmqpClient {
     }
 
     // Release the socket immediately, including after an application error.
-    pub fn destroy(mut self) -> void { self.wire.stream.close() }
+    pub fn destroy(mut self) -> void {
+        if !self.is_open() { return }
+        self.wire.stream.close()
+        for i in 0..self.channels.len() {
+            if let Some(incoming) = self.channels.iter_get(i).incoming { incoming.destroy() }
+        }
+        for i in 0..self.pending.len() { self.pending.iter_get(i).destroy() }
+        let channels = self.channels
+        let pending = self.pending
+        channels.destroy()
+        pending.destroy()
+    }
+
+    fn wire_result[T](mut self, result: Result[T, AmqpError]) -> Result[T, AmqpError] {
+        return Ok(result catch |error| {
+            match error {
+                AmqpError.Broker(channel, _, _, _, _) => { if channel == 0 { self.destroy() } },
+                _ => { self.destroy() },
+            }
+            return Err(error)
+        })
+    }
 }
