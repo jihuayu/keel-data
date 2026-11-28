@@ -1,6 +1,6 @@
 //! Exact SQL values and unified driver scanning.
 
-import x.sql.{Decimal, DecimalErr, DecimalRounding, Date, Time, Timestamp, TemporalErr, Uuid, UuidErr}
+import x.sql.{Decimal, DecimalErr, DecimalRounding, Date, Time, Timestamp, TemporalErr, Uuid, UuidErr, SqlScanner, SqlRow, SqlRowView, SqlValue, ScanErr, Null}
 import std.text.{repeat}
 
 fn decimal(text: String) -> Decimal {
@@ -164,9 +164,57 @@ fn check_uuid() -> Result[void, UuidErr] {
     return Ok(void)
 }
 
+pub struct DemoSqlRow {}
+
+impl SqlRow for DemoSqlRow {
+    pub fn column_count(self) -> i64 { return 3 }
+
+    pub fn column_name(self, index: i64) -> Option[String] {
+        return match index { 0 | 1 => Some("id"), 2 => Some("missing"), _ => None }
+    }
+
+    pub fn value_at(self, index: i64) -> Result[SqlValue, ScanErr] {
+        return match index {
+            0 => Ok(SqlValue.Int(42)),
+            1 => Ok(SqlValue.Text("1970-01-01 00:00:00.000001")),
+            2 => Ok(SqlValue.Null),
+            _ => Err(ScanErr.IndexOutOfBounds),
+        }
+    }
+}
+
+pub struct DemoId { value: i64, }
+
+impl SqlScanner for DemoId {
+    pub fn scan_value(value: SqlValue) -> Result[DemoId, ScanErr] {
+        return match value {
+            SqlValue.Int(id) => Ok(DemoId { value: id }),
+            _ => Err(ScanErr.TypeMismatch),
+        }
+    }
+}
+
+fn check_scanner() -> Result[void, ScanErr] {
+    let row = SqlRowView[DemoSqlRow].create(DemoSqlRow {})
+    assert(row.column_count() == 3 && row.column_name(5) == None)
+    assert(row.column_index("id") == Some(0) && row.column_index("ID") == None)
+    assert((try row.scan[DemoId](0)).value == 42)
+    assert(try row.get_i64(0) == 42)
+    assert((try row.get_timestamp(1)).to_string() == "1970-01-01T00:00:00.000001Z")
+    assert((try row.get_null_i64(0)).value() == Some(42))
+    assert((try row.scan[Null[DemoId]](2)).is_null())
+    assert((try row.get_null_decimal(2)).unwrap_or(decimal("3.14")).eq(decimal("3.14")))
+    assert(match row.get_i64(2) { Err(ScanErr.NullValue) => true, _ => false })
+    assert(match row.scan[Null[i64]](1) { Err(ScanErr.TypeMismatch) => true, _ => false })
+    assert(match row.value_at(-1) { Err(ScanErr.IndexOutOfBounds) => true, _ => false })
+    assert(match row.value_at(3) { Err(ScanErr.IndexOutOfBounds) => true, _ => false })
+    return Ok(void)
+}
+
 fn main() -> i32 {
     check_decimal() catch |_| { assert_msg(false, "decimal fixture") }
     check_temporal() catch |_| { assert_msg(false, "temporal fixture") }
     check_uuid() catch |_| { assert_msg(false, "UUID fixture") }
+    check_scanner() catch |_| { assert_msg(false, "scanner fixture") }
     return 0
 }

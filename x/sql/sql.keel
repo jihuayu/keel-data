@@ -8,6 +8,7 @@ import dsn
 import pool
 import pool_slots
 import retry
+import scanner
 import temporal
 import uuid
 
