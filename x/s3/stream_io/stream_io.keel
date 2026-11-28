@@ -1,0 +1,6 @@
+//! Bounded-memory S3 object streaming.
+
+package x.s3.stream_io
+
+import types
+import cancel
