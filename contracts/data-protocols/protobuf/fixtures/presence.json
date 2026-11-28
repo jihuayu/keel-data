@@ -1,0 +1,67 @@
+{
+  "schema": "keel.protobuf.interop.v1",
+  "kind": "presence",
+  "message": "keel.contracts.data.v1.Presence",
+  "cases": [
+    {
+      "id": "absent",
+      "wire_hex": "",
+      "wire_fields": [],
+      "explicit_i64": null,
+      "implicit_i64": 0,
+      "explicit_text": null,
+      "implicit_text": "",
+      "samples": []
+    },
+    {
+      "id": "explicit-zero",
+      "wire_hex": "0800",
+      "wire_fields": [1],
+      "explicit_i64": 0,
+      "implicit_i64": 0,
+      "explicit_text": null,
+      "implicit_text": "",
+      "samples": []
+    },
+    {
+      "id": "implicit-zero-on-wire",
+      "wire_hex": "1000",
+      "wire_fields": [2],
+      "explicit_i64": null,
+      "implicit_i64": 0,
+      "explicit_text": null,
+      "implicit_text": "",
+      "samples": []
+    },
+    {
+      "id": "explicit-empty-text",
+      "wire_hex": "1a00",
+      "wire_fields": [3],
+      "explicit_i64": null,
+      "implicit_i64": 0,
+      "explicit_text": "",
+      "implicit_text": "",
+      "samples": []
+    },
+    {
+      "id": "implicit-empty-text-on-wire",
+      "wire_hex": "2200",
+      "wire_fields": [4],
+      "explicit_i64": null,
+      "implicit_i64": 0,
+      "explicit_text": null,
+      "implicit_text": "",
+      "samples": []
+    },
+    {
+      "id": "all-fields",
+      "wire_hex": "08f9ffffffffffffffff01102a1a03e78cab220572656164792a0c0102ffffffffffffffffff01",
+      "wire_fields": [1, 2, 3, 4, 5],
+      "explicit_i64": -7,
+      "implicit_i64": 42,
+      "explicit_text": "猫",
+      "implicit_text": "ready",
+      "samples": [1, 2, -1]
+    }
+  ]
+}

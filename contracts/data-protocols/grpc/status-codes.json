@@ -1,0 +1,22 @@
+{
+  "schema": "keel.grpc-status-codes.v1",
+  "codes": [
+    { "code": 0, "name": "OK", "http_status": 200, "retryable": false },
+    { "code": 1, "name": "CANCELLED", "http_status": 499, "retryable": false },
+    { "code": 2, "name": "UNKNOWN", "http_status": 500, "retryable": false },
+    { "code": 3, "name": "INVALID_ARGUMENT", "http_status": 400, "retryable": false },
+    { "code": 4, "name": "DEADLINE_EXCEEDED", "http_status": 504, "retryable": false },
+    { "code": 5, "name": "NOT_FOUND", "http_status": 404, "retryable": false },
+    { "code": 6, "name": "ALREADY_EXISTS", "http_status": 409, "retryable": false },
+    { "code": 7, "name": "PERMISSION_DENIED", "http_status": 403, "retryable": false },
+    { "code": 8, "name": "RESOURCE_EXHAUSTED", "http_status": 429, "retryable": true },
+    { "code": 9, "name": "FAILED_PRECONDITION", "http_status": 400, "retryable": false },
+    { "code": 10, "name": "ABORTED", "http_status": 409, "retryable": false },
+    { "code": 11, "name": "OUT_OF_RANGE", "http_status": 400, "retryable": false },
+    { "code": 12, "name": "UNIMPLEMENTED", "http_status": 501, "retryable": false },
+    { "code": 13, "name": "INTERNAL", "http_status": 500, "retryable": false },
+    { "code": 14, "name": "UNAVAILABLE", "http_status": 503, "retryable": true },
+    { "code": 15, "name": "DATA_LOSS", "http_status": 500, "retryable": false },
+    { "code": 16, "name": "UNAUTHENTICATED", "http_status": 401, "retryable": false }
+  ]
+}

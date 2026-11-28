@@ -1,0 +1,22 @@
+{
+  "schema": "keel.protobuf.interop.v1",
+  "kind": "unknown_fields",
+  "message": "keel.contracts.data.v1.UnknownEnvelope",
+  "cases": [
+    {
+      "id": "all-wire-types",
+      "wire_hex": "0a0570726f6265a0019601a9010102030405060708b20103aabbccbd01deadbeefc3010809120b67726f75702d6368696c64c401",
+      "known": {
+        "name": "probe"
+      },
+      "unknown_fields_hex": [
+        "a0019601",
+        "a9010102030405060708",
+        "b20103aabbcc",
+        "bd01deadbeef",
+        "c3010809120b67726f75702d6368696c64c401"
+      ],
+      "reserialized_hex": "0a0570726f6265a0019601a9010102030405060708b20103aabbccbd01deadbeefc3010809120b67726f75702d6368696c64c401"
+    }
+  ]
+}

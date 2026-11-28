@@ -1,0 +1,368 @@
+{
+  "schema": "keel.grpc-interop.v1",
+  "frame_contract": {
+    "prefix_bytes": 5,
+    "max_message_bytes": 4194304,
+    "compression_flags": {
+      "identity": 0
+    }
+  },
+  "scenarios": [
+    {
+      "id": "unary-ok",
+      "kind": "unary",
+      "method": "/keel.contracts.data.v1.InteropService/Unary",
+      "deadline": { "wire": "5S", "milliseconds": 5000 },
+      "request_headers": [
+        { "name": ":method", "value": "POST" },
+        { "name": ":scheme", "value": "https" },
+        { "name": ":path", "value": "/keel.contracts.data.v1.InteropService/Unary" },
+        { "name": ":authority", "value": "grpc.keel.test" },
+        { "name": "content-type", "value": "application/grpc+proto" },
+        { "name": "te", "value": "trailers" },
+        { "name": "grpc-timeout", "value": "5S" }
+      ],
+      "client_messages": [
+        {
+          "payload_hex": "0a0568656c6c6f1001",
+          "frame_hex": "00000000090a0568656c6c6f1001",
+          "compressed": false
+        }
+      ],
+      "server_messages": [
+        {
+          "payload_hex": "0a0568656c6c6f10011801",
+          "frame_hex": "000000000b0a0568656c6c6f10011801",
+          "compressed": false
+        }
+      ],
+      "events": [
+        { "direction": "client", "type": "message", "message_index": 0 },
+        { "direction": "client", "type": "half_close" },
+        { "direction": "server", "type": "headers", "http_status": 200 },
+        { "direction": "server", "type": "message", "message_index": 0 },
+        { "direction": "server", "type": "trailers", "grpc_status": 0 }
+      ],
+      "expected": {
+        "outcome": "complete",
+        "status_code": 0,
+        "status_source": "remote",
+        "trailers_received": true,
+        "response_message_count": 1
+      }
+    },
+    {
+      "id": "unary-not-found",
+      "kind": "unary",
+      "method": "/keel.contracts.data.v1.InteropService/Unary",
+      "deadline": { "wire": "5S", "milliseconds": 5000 },
+      "request_headers": [
+        { "name": ":method", "value": "POST" },
+        { "name": ":scheme", "value": "https" },
+        { "name": ":path", "value": "/keel.contracts.data.v1.InteropService/Unary" },
+        { "name": ":authority", "value": "grpc.keel.test" },
+        { "name": "content-type", "value": "application/grpc+proto" },
+        { "name": "te", "value": "trailers" },
+        { "name": "grpc-timeout", "value": "5S" }
+      ],
+      "client_messages": [
+        {
+          "payload_hex": "0a076d697373696e671002",
+          "frame_hex": "000000000b0a076d697373696e671002",
+          "compressed": false
+        }
+      ],
+      "server_messages": [],
+      "events": [
+        { "direction": "client", "type": "message", "message_index": 0 },
+        { "direction": "client", "type": "half_close" },
+        {
+          "direction": "server",
+          "type": "trailers_only",
+          "grpc_status": 5,
+          "grpc_message": "record%20not%20found"
+        }
+      ],
+      "expected": {
+        "outcome": "remote_error",
+        "status_code": 5,
+        "status_source": "remote",
+        "trailers_received": true,
+        "response_message_count": 0
+      }
+    },
+    {
+      "id": "server-streaming",
+      "kind": "server_streaming",
+      "method": "/keel.contracts.data.v1.InteropService/ServerStream",
+      "deadline": { "wire": "5S", "milliseconds": 5000 },
+      "request_headers": [
+        { "name": ":method", "value": "POST" },
+        { "name": ":scheme", "value": "https" },
+        { "name": ":path", "value": "/keel.contracts.data.v1.InteropService/ServerStream" },
+        { "name": ":authority", "value": "grpc.keel.test" },
+        { "name": "content-type", "value": "application/grpc+proto" },
+        { "name": "te", "value": "trailers" },
+        { "name": "grpc-timeout", "value": "5S" }
+      ],
+      "client_messages": [
+        {
+          "payload_hex": "0a0673747265616d1001",
+          "frame_hex": "000000000a0a0673747265616d1001",
+          "compressed": false
+        }
+      ],
+      "server_messages": [
+        {
+          "payload_hex": "0a06706172742d3010011801",
+          "frame_hex": "000000000c0a06706172742d3010011801",
+          "compressed": false
+        },
+        {
+          "payload_hex": "0a06706172742d3110021802",
+          "frame_hex": "000000000c0a06706172742d3110021802",
+          "compressed": false
+        },
+        {
+          "payload_hex": "0a06706172742d3210031803",
+          "frame_hex": "000000000c0a06706172742d3210031803",
+          "compressed": false
+        }
+      ],
+      "events": [
+        { "direction": "client", "type": "message", "message_index": 0 },
+        { "direction": "client", "type": "half_close" },
+        { "direction": "server", "type": "headers", "http_status": 200 },
+        { "direction": "server", "type": "message", "message_index": 0 },
+        { "direction": "server", "type": "message", "message_index": 1 },
+        { "direction": "server", "type": "message", "message_index": 2 },
+        { "direction": "server", "type": "trailers", "grpc_status": 0 }
+      ],
+      "expected": {
+        "outcome": "complete",
+        "status_code": 0,
+        "status_source": "remote",
+        "trailers_received": true,
+        "response_message_count": 3
+      }
+    },
+    {
+      "id": "client-streaming",
+      "kind": "client_streaming",
+      "method": "/keel.contracts.data.v1.InteropService/ClientStream",
+      "deadline": { "wire": "5S", "milliseconds": 5000 },
+      "request_headers": [
+        { "name": ":method", "value": "POST" },
+        { "name": ":scheme", "value": "https" },
+        { "name": ":path", "value": "/keel.contracts.data.v1.InteropService/ClientStream" },
+        { "name": ":authority", "value": "grpc.keel.test" },
+        { "name": "content-type", "value": "application/grpc+proto" },
+        { "name": "te", "value": "trailers" },
+        { "name": "grpc-timeout", "value": "5S" }
+      ],
+      "client_messages": [
+        {
+          "payload_hex": "0a01611001",
+          "frame_hex": "00000000050a01611001",
+          "compressed": false
+        },
+        {
+          "payload_hex": "0a01621002",
+          "frame_hex": "00000000050a01621002",
+          "compressed": false
+        },
+        {
+          "payload_hex": "0a01631003",
+          "frame_hex": "00000000050a01631003",
+          "compressed": false
+        }
+      ],
+      "server_messages": [
+        {
+          "payload_hex": "0a08616363657074656410001803",
+          "frame_hex": "000000000e0a08616363657074656410001803",
+          "compressed": false
+        }
+      ],
+      "events": [
+        { "direction": "client", "type": "message", "message_index": 0 },
+        { "direction": "client", "type": "message", "message_index": 1 },
+        { "direction": "client", "type": "message", "message_index": 2 },
+        { "direction": "client", "type": "half_close" },
+        { "direction": "server", "type": "headers", "http_status": 200 },
+        { "direction": "server", "type": "message", "message_index": 0 },
+        { "direction": "server", "type": "trailers", "grpc_status": 0 }
+      ],
+      "expected": {
+        "outcome": "complete",
+        "status_code": 0,
+        "status_source": "remote",
+        "trailers_received": true,
+        "response_message_count": 1
+      }
+    },
+    {
+      "id": "bidi-deadline",
+      "kind": "bidi_streaming",
+      "method": "/keel.contracts.data.v1.InteropService/BidiStream",
+      "deadline": { "wire": "250m", "milliseconds": 250 },
+      "request_headers": [
+        { "name": ":method", "value": "POST" },
+        { "name": ":scheme", "value": "https" },
+        { "name": ":path", "value": "/keel.contracts.data.v1.InteropService/BidiStream" },
+        { "name": ":authority", "value": "grpc.keel.test" },
+        { "name": "content-type", "value": "application/grpc+proto" },
+        { "name": "te", "value": "trailers" },
+        { "name": "grpc-timeout", "value": "250m" }
+      ],
+      "client_messages": [
+        {
+          "payload_hex": "0a0271301001",
+          "frame_hex": "00000000060a0271301001",
+          "compressed": false
+        },
+        {
+          "payload_hex": "0a0271311002",
+          "frame_hex": "00000000060a0271311002",
+          "compressed": false
+        }
+      ],
+      "server_messages": [
+        {
+          "payload_hex": "0a05666972737410011801",
+          "frame_hex": "000000000b0a05666972737410011801",
+          "compressed": false
+        }
+      ],
+      "events": [
+        { "direction": "client", "type": "message", "message_index": 0 },
+        { "direction": "server", "type": "headers", "http_status": 200 },
+        { "direction": "client", "type": "message", "message_index": 1 },
+        { "direction": "server", "type": "message", "message_index": 0 },
+        { "direction": "server", "type": "deadline_expired" },
+        { "direction": "server", "type": "trailers", "grpc_status": 4 }
+      ],
+      "expected": {
+        "outcome": "deadline_exceeded",
+        "status_code": 4,
+        "status_source": "remote",
+        "trailers_received": true,
+        "response_message_count": 1
+      }
+    },
+    {
+      "id": "bidi-cancel",
+      "kind": "bidi_streaming",
+      "method": "/keel.contracts.data.v1.InteropService/BidiStream",
+      "deadline": { "wire": "5S", "milliseconds": 5000 },
+      "request_headers": [
+        { "name": ":method", "value": "POST" },
+        { "name": ":scheme", "value": "https" },
+        { "name": ":path", "value": "/keel.contracts.data.v1.InteropService/BidiStream" },
+        { "name": ":authority", "value": "grpc.keel.test" },
+        { "name": "content-type", "value": "application/grpc+proto" },
+        { "name": "te", "value": "trailers" },
+        { "name": "grpc-timeout", "value": "5S" }
+      ],
+      "client_messages": [
+        {
+          "payload_hex": "0a0663616e63656c1001",
+          "frame_hex": "000000000a0a0663616e63656c1001",
+          "compressed": false
+        }
+      ],
+      "server_messages": [
+        {
+          "payload_hex": "0a07776f726b696e6710011801",
+          "frame_hex": "000000000d0a07776f726b696e6710011801",
+          "compressed": false
+        }
+      ],
+      "events": [
+        { "direction": "client", "type": "message", "message_index": 0 },
+        { "direction": "server", "type": "headers", "http_status": 200 },
+        { "direction": "server", "type": "message", "message_index": 0 },
+        { "direction": "client", "type": "reset", "error_code": 8 }
+      ],
+      "expected": {
+        "outcome": "cancelled",
+        "status_code": 8,
+        "status_source": "local",
+        "trailers_received": false,
+        "response_message_count": 1
+      }
+    },
+    {
+      "id": "server-streaming-backpressure",
+      "kind": "server_streaming",
+      "method": "/keel.contracts.data.v1.InteropService/ServerStream",
+      "deadline": { "wire": "5S", "milliseconds": 5000 },
+      "request_headers": [
+        { "name": ":method", "value": "POST" },
+        { "name": ":scheme", "value": "https" },
+        { "name": ":path", "value": "/keel.contracts.data.v1.InteropService/ServerStream" },
+        { "name": ":authority", "value": "grpc.keel.test" },
+        { "name": "content-type", "value": "application/grpc+proto" },
+        { "name": "te", "value": "trailers" },
+        { "name": "grpc-timeout", "value": "5S" }
+      ],
+      "client_messages": [
+        {
+          "payload_hex": "0a0673747265616d1001",
+          "frame_hex": "000000000a0a0673747265616d1001",
+          "compressed": false
+        }
+      ],
+      "server_messages": [
+        {
+          "payload_hex": "0a076c656173652d3010011801",
+          "frame_hex": "000000000d0a076c656173652d3010011801",
+          "compressed": false
+        },
+        {
+          "payload_hex": "0a076c656173652d3110021802",
+          "frame_hex": "000000000d0a076c656173652d3110021802",
+          "compressed": false
+        },
+        {
+          "payload_hex": "0a076c656173652d3210031803",
+          "frame_hex": "000000000d0a076c656173652d3210031803",
+          "compressed": false
+        }
+      ],
+      "events": [
+        { "direction": "client", "type": "message", "message_index": 0 },
+        { "direction": "client", "type": "half_close" },
+        { "direction": "server", "type": "headers", "http_status": 200 },
+        { "direction": "server", "type": "message", "message_index": 0 },
+        { "direction": "server", "type": "message", "message_index": 1 },
+        { "direction": "server", "type": "message", "message_index": 2 },
+        { "direction": "server", "type": "trailers", "grpc_status": 0 }
+      ],
+      "flow_control": {
+        "initial_window": 40,
+        "steps": [
+          { "action": "send", "message": 0, "window_after": 22 },
+          { "action": "send", "message": 1, "window_after": 4 },
+          {
+            "action": "pause",
+            "next_message": 2,
+            "reason": "insufficient_window",
+            "available_window": 4,
+            "required_window": 18
+          },
+          { "action": "window_update", "increment": 32, "window_after": 36 },
+          { "action": "resume" },
+          { "action": "send", "message": 2, "window_after": 18 }
+        ]
+      },
+      "expected": {
+        "outcome": "complete",
+        "status_code": 0,
+        "status_source": "remote",
+        "trailers_received": true,
+        "response_message_count": 3
+      }
+    }
+  ]
+}

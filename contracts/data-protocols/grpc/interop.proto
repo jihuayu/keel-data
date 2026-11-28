@@ -1,0 +1,22 @@
+syntax = "proto3";
+
+package keel.contracts.data.v1;
+
+service InteropService {
+  rpc Unary(EchoRequest) returns (EchoResponse);
+  rpc ServerStream(EchoRequest) returns (stream EchoResponse);
+  rpc ClientStream(stream EchoRequest) returns (EchoResponse);
+  rpc BidiStream(stream EchoRequest) returns (stream EchoResponse);
+}
+
+message EchoRequest {
+  string text = 1;
+  uint32 sequence = 2;
+  bytes payload = 3;
+}
+
+message EchoResponse {
+  string text = 1;
+  uint32 sequence = 2;
+  uint64 delivered = 3;
+}

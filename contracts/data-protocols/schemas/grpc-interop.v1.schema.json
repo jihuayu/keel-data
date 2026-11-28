@@ -1,0 +1,225 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.keel.dev/data-protocols/grpc-interop.v1.schema.json",
+  "title": "Keel gRPC interoperability fixtures",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "frame_contract", "scenarios"],
+  "properties": {
+    "schema": { "const": "keel.grpc-interop.v1" },
+    "frame_contract": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["prefix_bytes", "max_message_bytes", "compression_flags"],
+      "properties": {
+        "prefix_bytes": { "const": 5 },
+        "max_message_bytes": { "const": 4194304 },
+        "compression_flags": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["identity"],
+          "properties": {
+            "identity": { "const": 0 }
+          }
+        }
+      }
+    },
+    "scenarios": {
+      "type": "array",
+      "minItems": 7,
+      "items": { "$ref": "#/$defs/scenario" }
+    }
+  },
+  "$defs": {
+    "hex": { "type": "string", "pattern": "^(?:[0-9a-f]{2})*$" },
+    "header": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "value"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "value": { "type": "string" }
+      }
+    },
+    "message": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["payload_hex", "frame_hex", "compressed"],
+      "properties": {
+        "payload_hex": { "$ref": "#/$defs/hex" },
+        "frame_hex": { "$ref": "#/$defs/hex" },
+        "compressed": { "const": false }
+      }
+    },
+    "event": {
+      "type": "object",
+      "required": ["direction", "type"],
+      "properties": {
+        "direction": { "enum": ["client", "server"] },
+        "type": {
+          "enum": [
+            "headers",
+            "message",
+            "half_close",
+            "trailers",
+            "trailers_only",
+            "reset",
+            "deadline_expired"
+          ]
+        },
+        "message_index": { "type": "integer", "minimum": 0 },
+        "http_status": { "type": "integer", "minimum": 100, "maximum": 599 },
+        "grpc_status": { "type": "integer", "minimum": 0, "maximum": 16 },
+        "grpc_message": { "type": "string" },
+        "error_code": { "type": "integer", "minimum": 0, "maximum": 16 }
+      },
+      "additionalProperties": false
+    },
+    "flowStep": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["action", "message", "window_after"],
+          "properties": {
+            "action": { "const": "send" },
+            "message": { "type": "integer", "minimum": 0 },
+            "window_after": { "type": "integer", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "action",
+            "next_message",
+            "reason",
+            "available_window",
+            "required_window"
+          ],
+          "properties": {
+            "action": { "const": "pause" },
+            "next_message": { "type": "integer", "minimum": 0 },
+            "reason": { "const": "insufficient_window" },
+            "available_window": { "type": "integer", "minimum": 0 },
+            "required_window": { "type": "integer", "minimum": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["action", "increment", "window_after"],
+          "properties": {
+            "action": { "const": "window_update" },
+            "increment": { "type": "integer", "minimum": 1 },
+            "window_after": { "type": "integer", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["action"],
+          "properties": {
+            "action": { "const": "resume" }
+          }
+        }
+      ]
+    },
+    "scenario": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "kind",
+        "method",
+        "deadline",
+        "request_headers",
+        "client_messages",
+        "server_messages",
+        "events",
+        "expected"
+      ],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "kind": {
+          "enum": [
+            "unary",
+            "client_streaming",
+            "server_streaming",
+            "bidi_streaming"
+          ]
+        },
+        "method": {
+          "type": "string",
+          "pattern": "^/keel\\.contracts\\.data\\.v1\\.InteropService/[A-Za-z]+$"
+        },
+        "deadline": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["wire", "milliseconds"],
+          "properties": {
+            "wire": { "type": "string", "pattern": "^[0-9]+[HMSmun]$" },
+            "milliseconds": { "type": "integer", "minimum": 1 }
+          }
+        },
+        "request_headers": {
+          "type": "array",
+          "minItems": 7,
+          "items": { "$ref": "#/$defs/header" }
+        },
+        "client_messages": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/message" }
+        },
+        "server_messages": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/message" }
+        },
+        "events": {
+          "type": "array",
+          "minItems": 3,
+          "items": { "$ref": "#/$defs/event" }
+        },
+        "flow_control": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["initial_window", "steps"],
+          "properties": {
+            "initial_window": { "type": "integer", "minimum": 0 },
+            "steps": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "$ref": "#/$defs/flowStep" }
+            }
+          }
+        },
+        "expected": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "outcome",
+            "status_code",
+            "status_source",
+            "trailers_received",
+            "response_message_count"
+          ],
+          "properties": {
+            "outcome": {
+              "enum": [
+                "complete",
+                "remote_error",
+                "deadline_exceeded",
+                "cancelled"
+              ]
+            },
+            "status_code": { "type": "integer", "minimum": 0, "maximum": 16 },
+            "status_source": { "enum": ["remote", "local"] },
+            "trailers_received": { "type": "boolean" },
+            "response_message_count": { "type": "integer", "minimum": 0 }
+          }
+        }
+      }
+    }
+  }
+}

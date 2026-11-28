@@ -1,0 +1,178 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.keel.dev/data-protocols/protobuf-interop.v1.schema.json",
+  "title": "Keel Protobuf interoperability fixtures",
+  "oneOf": [
+    { "$ref": "#/$defs/presenceFixture" },
+    { "$ref": "#/$defs/evolutionFixture" },
+    { "$ref": "#/$defs/unknownFieldsFixture" }
+  ],
+  "$defs": {
+    "hex": {
+      "type": "string",
+      "pattern": "^(?:[0-9a-f]{2})*$"
+    },
+    "int64": {
+      "type": "integer",
+      "minimum": -9223372036854775808,
+      "maximum": 9223372036854775807
+    },
+    "presenceCase": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "wire_hex",
+        "wire_fields",
+        "explicit_i64",
+        "implicit_i64",
+        "explicit_text",
+        "implicit_text",
+        "samples"
+      ],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "wire_hex": { "$ref": "#/$defs/hex" },
+        "wire_fields": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "integer", "minimum": 1, "maximum": 536870911 }
+        },
+        "explicit_i64": {
+          "oneOf": [
+            { "$ref": "#/$defs/int64" },
+            { "type": "null" }
+          ]
+        },
+        "implicit_i64": { "$ref": "#/$defs/int64" },
+        "explicit_text": {
+          "type": ["string", "null"]
+        },
+        "implicit_text": { "type": "string" },
+        "samples": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": -2147483648,
+            "maximum": 2147483647
+          }
+        }
+      }
+    },
+    "presenceFixture": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "kind", "message", "cases"],
+      "properties": {
+        "schema": { "const": "keel.protobuf.interop.v1" },
+        "kind": { "const": "presence" },
+        "message": { "const": "keel.contracts.data.v1.Presence" },
+        "cases": {
+          "type": "array",
+          "minItems": 6,
+          "items": { "$ref": "#/$defs/presenceCase" }
+        }
+      }
+    },
+    "evolutionCase": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "reader_message",
+        "source_wire_hex",
+        "decoded",
+        "unknown_fields_hex",
+        "reserialized_hex"
+      ],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "reader_message": {
+          "enum": [
+            "keel.contracts.data.v1.EvolutionV1",
+            "keel.contracts.data.v1.EvolutionV2"
+          ]
+        },
+        "source_wire_hex": { "$ref": "#/$defs/hex" },
+        "decoded": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id", "revision"],
+          "properties": {
+            "id": { "type": "string" },
+            "revision": { "type": "integer" },
+            "label": { "type": ["string", "null"] },
+            "shards": {
+              "type": "array",
+              "items": { "type": "integer", "minimum": 0 }
+            },
+            "archived": { "type": ["boolean", "null"] }
+          }
+        },
+        "unknown_fields_hex": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/hex" }
+        },
+        "reserialized_hex": { "$ref": "#/$defs/hex" }
+      }
+    },
+    "evolutionFixture": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "kind", "cases"],
+      "properties": {
+        "schema": { "const": "keel.protobuf.interop.v1" },
+        "kind": { "const": "evolution" },
+        "cases": {
+          "type": "array",
+          "minItems": 3,
+          "items": { "$ref": "#/$defs/evolutionCase" }
+        }
+      }
+    },
+    "unknownFieldCase": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "wire_hex",
+        "known",
+        "unknown_fields_hex",
+        "reserialized_hex"
+      ],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "wire_hex": { "$ref": "#/$defs/hex" },
+        "known": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name"],
+          "properties": {
+            "name": { "type": "string" }
+          }
+        },
+        "unknown_fields_hex": {
+          "type": "array",
+          "minItems": 5,
+          "items": { "$ref": "#/$defs/hex" }
+        },
+        "reserialized_hex": { "$ref": "#/$defs/hex" }
+      }
+    },
+    "unknownFieldsFixture": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "kind", "message", "cases"],
+      "properties": {
+        "schema": { "const": "keel.protobuf.interop.v1" },
+        "kind": { "const": "unknown_fields" },
+        "message": { "const": "keel.contracts.data.v1.UnknownEnvelope" },
+        "cases": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/unknownFieldCase" }
+        }
+      }
+    }
+  }
+}

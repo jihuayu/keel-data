@@ -1,0 +1,32 @@
+syntax = "proto3";
+
+package keel.contracts.data.v1;
+
+// Presence distinguishes an absent optional scalar from a present default.
+message Presence {
+  optional int64 explicit_i64 = 1;
+  int64 implicit_i64 = 2;
+  optional string explicit_text = 3;
+  string implicit_text = 4;
+  repeated int32 samples = 5;
+}
+
+// EvolutionV1 is the frozen reader for the initial two-field schema.
+message EvolutionV1 {
+  string id = 1;
+  int32 revision = 2;
+}
+
+// EvolutionV2 adds fields without reusing a field number or changing a wire
+// type. EvolutionV1 readers must preserve all fields above number 2.
+message EvolutionV2 {
+  string id = 1;
+  int32 revision = 2;
+  optional string label = 3;
+  repeated uint64 shards = 4;
+  optional bool archived = 1000;
+}
+
+message UnknownEnvelope {
+  string name = 1;
+}

@@ -1,0 +1,49 @@
+{
+  "schema": "keel.protobuf.interop.v1",
+  "kind": "evolution",
+  "cases": [
+    {
+      "id": "v2-reads-v1",
+      "reader_message": "keel.contracts.data.v1.EvolutionV2",
+      "source_wire_hex": "0a07616363742d34321007",
+      "decoded": {
+        "id": "acct-42",
+        "revision": 7,
+        "label": null,
+        "shards": [],
+        "archived": null
+      },
+      "unknown_fields_hex": [],
+      "reserialized_hex": "0a07616363742d34321007"
+    },
+    {
+      "id": "v2-round-trip",
+      "reader_message": "keel.contracts.data.v1.EvolutionV2",
+      "source_wire_hex": "0a07616363742d343210071a0663616e6172792203010203c03e01",
+      "decoded": {
+        "id": "acct-42",
+        "revision": 7,
+        "label": "canary",
+        "shards": [1, 2, 3],
+        "archived": true
+      },
+      "unknown_fields_hex": [],
+      "reserialized_hex": "0a07616363742d343210071a0663616e6172792203010203c03e01"
+    },
+    {
+      "id": "v1-preserves-v2-fields",
+      "reader_message": "keel.contracts.data.v1.EvolutionV1",
+      "source_wire_hex": "0a07616363742d343210071a0663616e6172792203010203c03e01",
+      "decoded": {
+        "id": "acct-42",
+        "revision": 7
+      },
+      "unknown_fields_hex": [
+        "1a0663616e617279",
+        "2203010203",
+        "c03e01"
+      ],
+      "reserialized_hex": "0a07616363742d343210071a0663616e6172792203010203c03e01"
+    }
+  ]
+}
