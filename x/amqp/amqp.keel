@@ -98,15 +98,22 @@ impl AmqpClient {
             channels.destroy()
             return Err(AmqpError.OutOfMemory)
         }
-        let stream = TcpStream.connect(host, port) catch |e| {
+        let mut stream = TcpStream.connect(host, port) catch |e| {
             channels.destroy()
             pending.destroy()
             return Err(AmqpError.Network(e))
+        }
+        let buffered_input = amqp_buffer(0) catch |e| {
+            stream.close()
+            channels.destroy()
+            pending.destroy()
+            return Err(e)
         }
         let mut client = AmqpClient {
             wire: AmqpWire {
                 stream: stream, frame_max: config.frame_max, heartbeat_secs: 0,
                 last_write_ns: monotonic_now_ns(), last_read_ns: monotonic_now_ns(),
+                buffered_input: Some(buffered_input), buffered_offset: 0,
             },
             channel_max: 0, channels: channels, pending: pending, pending_bytes: 0,
             max_message_bytes: config.max_message_bytes, max_pending_bytes: config.max_pending_bytes,
@@ -239,6 +246,10 @@ impl AmqpClient {
     // Release the socket immediately, including after an application error.
     pub fn destroy(mut self) -> void {
         if !self.is_open() { return }
+        if let Some(buffered_input) = self.wire.buffered_input {
+            buffered_input.destroy()
+            self.wire.buffered_input = None
+        }
         self.wire.stream.close()
         for i in 0..self.channels.len() {
             if let Some(incoming) = self.channels.iter_get(i).incoming { incoming.destroy() }
