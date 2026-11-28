@@ -56,12 +56,8 @@ impl PgClient {
     }
 
     fn query_observed(self, sql: String, params: PgBindings, simple: bool) -> Result[PgRows, PgError] {
-        if let Some(observer) = self.observer {
-            let start = observer.start("postgresql", "query", sql, params.len(), self.observed_wait_ns)
-            return sql_finish_exec[PgRows, PgError](observer, start, self.query_raw(sql, params, simple),
-                |rows| pg_tag_affected(rows.command_tag()), pg_hook_error)
-        }
-        return self.query_raw(sql, params, simple)
+        return pg_query_observed(self.observer, self.observed_wait_ns, sql, params.len(),
+            || self.query_raw(sql, params, simple))
     }
 
     fn query_raw(self, sql: String, params: PgBindings, simple: bool) -> Result[PgRows, PgError] {
@@ -106,6 +102,16 @@ impl PgClient {
 }
 
 // INSERT tags include an object ID before the count.
+fn pg_query_observed(observer: Option[SqlObserver], wait_ns: Option[i64], sql: String, count: i64,
+                     run: fn() -> Result[PgRows, PgError]) -> Result[PgRows, PgError] {
+    if let Some(hook) = observer {
+        let start = hook.start("postgresql", "query", sql, count, wait_ns)
+        return sql_finish_exec[PgRows, PgError](hook, start, run(),
+            |rows| pg_tag_affected(rows.command_tag()), pg_hook_error)
+    }
+    return run()
+}
+
 fn pg_tag_affected(tag: String) -> Option[i64] {
     if !starts_with(tag, "INSERT ") && !starts_with(tag, "UPDATE ") &&
         !starts_with(tag, "DELETE ") && !starts_with(tag, "MERGE ") && !starts_with(tag, "COPY ") {

@@ -64,7 +64,7 @@ fn write_fetch_fields(body: ByteBuffer, request: KafkaPartitionFetch, version: i
         try integer(body, 0, 4)
         try integer(body, -1, 4)
     }
-    try write_single_partition(body, request.topic, request.partition)
+    try write_single_partition(body, request.topic, request.partition, false)
     if version >= 9 { try integer(body, -1, 4) }
     try integer(body, request.offset, 8)
     if version >= 5 { try integer(body, -1, 8) }
@@ -155,7 +155,7 @@ fn list_partition_offset_body(topic: String, partition: i32, timestamp: i64, ver
     let mut complete = false
     defer { if !complete { body.destroy() } }
     try write_list_offsets_header(body, version, isolation)
-    try write_single_partition(body, topic, partition)
+    try write_single_partition(body, topic, partition, false)
     try write_list_offset_timestamp(body, version, timestamp)
     complete = true
     return Ok(body)

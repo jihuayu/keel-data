@@ -18,6 +18,7 @@ pub enum ScanErr {
     Decimal(DecimalErr),
     Temporal(TemporalErr),
     Uuid(UuidErr),
+    UnknownTimeZone,
 }
 
 pub struct Null[T] {
@@ -153,20 +154,27 @@ fn sql_timestamp_text(text: String) -> Result[Timestamp, TemporalErr] {
     // SQL engines commonly send civil datetimes with a space and no offset.
     // Interpret zone-less datetimes as UTC for deterministic scans.
     if text.len < 19 { return Err(TemporalErr.InvalidSyntax) }
-    let separator = byte_at(text, 10)
-    if separator != 32 && separator != 84 && separator != 116 { return Err(TemporalErr.InvalidSyntax) }
-    let mut zone = 19
+    let mut split = 0
+    while split < text.len {
+        let ch = byte_at(text, split)
+        if ch == 32 || ch == 84 || ch == 116 { break }
+        split += 1
+    }
+    if split > text.len - 9 { return Err(TemporalErr.InvalidSyntax) }
+    let mut zone = split + 9
     while zone < text.len {
         let ch = byte_at(text, zone)
         if ch == 43 || ch == 45 || ch == 90 || ch == 122 { break }
         zone += 1
     }
     if zone == text.len {
-        let date = try Date.parse(byte_slice(text, 0, 10))
-        let time = try Time.parse(byte_slice(text, 11, text.len))
+        let date = try Date.parse(byte_slice(text, 0, split))
+        let time = try Time.parse(byte_slice(text, split + 1, text.len))
         return Timestamp.from_date_time(date, time, Some(0))
     }
-    let rfc = if separator == 32 { byte_slice(text, 0, 10) ++ "T" ++ byte_slice(text, 11, text.len) } else { text }
+    let rfc = if byte_at(text, split) == 32 {
+        byte_slice(text, 0, split) ++ "T" ++ byte_slice(text, split + 1, text.len)
+    } else { text }
     return Timestamp.parse(rfc)
 }
 

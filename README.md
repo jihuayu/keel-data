@@ -17,11 +17,12 @@ All packages depend strictly on public `std.*` APIs (zero `std.internal` imports
 
 ## Session time zones
 
-MySQL renders `TIMESTAMP` values in the session time zone. The scanner assumes
-UTC until `set_time_zone_offset(offset_seconds)` or
-`with_time_zone_offset(offset_seconds)` is called; either helper updates the
-server session and records the offset on subsequent result sets. `DATETIME`
-values are wall-clock values and are not shifted by that setting.
+MySQL renders `TIMESTAMP` values in the session time zone. On a fresh or reset
+connection, call `set_time_zone_offset(offset_seconds)` or
+`with_time_zone_offset(offset_seconds)` before scanning `TIMESTAMP` values.
+Either helper updates the server session and records the offset on subsequent
+result sets. Typed `TIMESTAMP` scans return `ScanErr.UnknownTimeZone` until
+the offset is set. The scanner treats `DATETIME` values as UTC wall-clock times.
 
 ## Requirements
 

@@ -39,7 +39,7 @@ struct MysqlSession {
     stmt_clock: u64,
     stream: Option[MysqlStreamState],
     stream_generation: u64,
-    time_zone_offset: i32,
+    time_zone_offset: Option[i32],
 }
 
 struct MysqlConn {
@@ -95,7 +95,7 @@ fn mysql_connection(tcp: TcpStream, limit: i64) -> Result[MysqlSessionSlot, Mysq
     with (mem: arena) {
         let session = MysqlSession {
             wire: Some(MysqlWire.Tcp(tcp)), status: 0, statements: None, stmt_clock: 0, stream: None,
-            stream_generation: 0, time_zone_offset: 0,
+            stream_generation: 0, time_zone_offset: None,
         }
         let conn = MysqlConn {
             reader: MysqlReader.create(limit),
@@ -198,8 +198,8 @@ impl MysqlClient {
         return Ok(rows)
     }
 
-    // TIMESTAMP text follows the MySQL session time zone. This helper sets
-    // both sides and keeps UTC as the default assumption for existing sessions.
+    // TIMESTAMP values follow the MySQL session time zone. This helper sets
+    // the server's offset and records it for typed scans.
     pub fn set_time_zone_offset(self, offset_seconds: i32) -> Result[void, MysqlError] {
         if !mysql_valid_time_zone(offset_seconds) {
             return Err(mysql_protocol("MySQL time zone must be a whole-minute offset from -13:59 to +14:00"))
@@ -224,7 +224,10 @@ impl MysqlClient {
         let slot = self.slot orelse { return Err(mysql_closed()) }
         let conn = try slot.acquire()
         defer slot.release()
-        return Ok(conn.session.get().time_zone_offset)
+        let offset = conn.session.get().time_zone_offset orelse {
+            return Err(mysql_protocol("MySQL session time zone has not been set"))
+        }
+        return Ok(offset)
     }
 
     pub fn exec(self, sql: String) -> Result[MysqlExecResult, MysqlError] {
@@ -327,7 +330,7 @@ impl MysqlConn {
         self.discard_statements()
         self.session.set(MysqlSession {
             wire: None, status: 0, statements: None, stmt_clock: 0, stream: None, stream_generation: 0,
-            time_zone_offset: 0,
+            time_zone_offset: None,
         })
         arena.destroy()
         if let Some(stream) = wire { stream.close(graceful) }
@@ -343,14 +346,14 @@ impl MysqlConn {
         try self.sql(wire, 3, mysql_time_zone_sql(offset_seconds))
         try self.expect_ok(wire)
         let mut state = self.session.get()
-        state.time_zone_offset = offset_seconds
+        state.time_zone_offset = Some(offset_seconds)
         self.session.set(state)
         return Ok(void)
     }
 
     fn reset_time_zone_offset(self) -> void {
         let mut state = self.session.get()
-        state.time_zone_offset = 0
+        state.time_zone_offset = None
         self.session.set(state)
     }
 

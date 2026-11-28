@@ -3,6 +3,7 @@
 package x.pg
 
 import commands
+import client
 import response
 import rows
 import storage
@@ -31,19 +32,30 @@ impl PgClient {
     // Requests binary result columns. Use sql_row to decode them.
     // Parameters use the same encoding as query_typed.
     pub fn query_binary(self, sql: String, params: Vec[PgParam]) -> Result[PgRows, PgError] {
-        let conn = try self.slot.acquire()
-        defer self.slot.release()
-        return conn.pg_scan_query_binary(sql, "", PgBindings.Typed(params))
+        return pg_query_observed(self.observer, self.observed_wait_ns, sql, params.len(), || {
+            let conn = try self.slot.acquire()
+            defer self.slot.release()
+            return conn.pg_scan_query_binary(sql, "", PgBindings.Typed(params))
+        })
     }
 }
 
 impl PgStmt {
     pub fn query_binary(self, params: Vec[PgParam]) -> Result[PgRows, PgError] {
-        let conn = try self.slot.acquire()
-        defer self.slot.release()
-        let index = conn.prepared_index(self.id) orelse { return Err(pg_closed()) }
-        let entry = try conn.touch_statement(index)
-        return conn.pg_scan_query_binary("", entry.name.text, PgBindings.Typed(params))
+        let conn = self.slot.acquire() catch |error| {
+            return pg_query_observed(self.observer, self.observed_wait_ns, "", params.len(), || Err(error))
+        }
+        let index = conn.prepared_index(self.id)
+        let mut sql = ""
+        if let Some(i) = index {
+            if let Some(entry) = conn.prepared.get(i) { sql = entry.sql.text }
+        }
+        return pg_query_observed(self.observer, self.observed_wait_ns, sql, params.len(), || {
+            defer self.slot.release()
+            let i = index orelse { return Err(pg_closed()) }
+            let entry = try conn.touch_statement(i)
+            return conn.pg_scan_query_binary("", entry.name.text, PgBindings.Typed(params))
+        })
     }
 }
 

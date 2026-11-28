@@ -13,6 +13,7 @@ import rows
 
 import std.bytes.{ByteBuffer}
 import std.collections.{Vec}
+import x.sql.{SqlObserver}
 
 const PG_CACHE_CAPACITY: i64 = 32
 const PG_PREPARED_LIMIT: i64 = 1024
@@ -22,6 +23,8 @@ const PG_PREPARED_LIMIT: i64 = 1024
 pub struct PgStmt {
     slot: PgSlot,
     id: u64,
+    observer: Option[SqlObserver],
+    observed_wait_ns: Option[i64],
 }
 
 impl PgStmt {
@@ -74,10 +77,10 @@ impl PgClient {
         if name == "" { return Err(pg_protocol("a PostgreSQL prepared statement requires a name")) }
         if let Some(entry) = conn.named_statement(name) {
             if entry.sql.text != sql { return Err(pg_protocol("statement name already identifies different SQL")) }
-            return Ok(PgStmt { slot: self.slot, id: entry.id })
+            return Ok(self.statement_handle(entry.id))
         }
         let id = try conn.prepare_statement(name, sql, false)
-        return Ok(PgStmt { slot: self.slot, id: id })
+        return Ok(self.statement_handle(id))
     }
 
     pub fn prepare_cached(self, sql: String) -> Result[PgStmt, PgError] {
@@ -92,7 +95,7 @@ impl PgClient {
             if entry.cached {
                 if entry.sql.text == sql {
                     let used = try conn.touch_statement(i)
-                    return Ok(PgStmt { slot: self.slot, id: used.id })
+                    return Ok(self.statement_handle(used.id))
                 }
                 count += 1
                 if oldest == None || entry.last_used < last_used {
@@ -112,7 +115,11 @@ impl PgClient {
         }
         defer name.destroy()
         let id = try conn.prepare_statement(name.text, sql, true)
-        return Ok(PgStmt { slot: self.slot, id: id })
+        return Ok(self.statement_handle(id))
+    }
+
+    fn statement_handle(self, id: u64) -> PgStmt {
+        return PgStmt { slot: self.slot, id: id, observer: self.observer, observed_wait_ns: self.observed_wait_ns }
     }
 
     pub fn clear_statement_cache(self) -> Result[void, PgError] {

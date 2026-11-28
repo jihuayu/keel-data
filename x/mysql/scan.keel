@@ -29,7 +29,7 @@ impl SqlRow for MysqlResultRow {
     pub fn value_at(self, index: i64) -> Result[SqlValue, ScanErr] {
         let column = self.rows.columns.get(index) orelse { return Err(ScanErr.IndexOutOfBounds) }
         let cell = self.rows.cell(self.index, index) orelse { return Ok(SqlValue.Null) }
-        return mysql_scan_cell(column, cell, self.rows.time_zone_offset())
+        return mysql_scan_cell(column, cell, self.rows.time_zone_offset)
     }
 }
 
@@ -47,7 +47,7 @@ fn mysql_scan_civil_timestamp(text: String, offset_seconds: i32) -> Result[Times
     return Ok(stamp)
 }
 
-fn mysql_scan_cell(column: MysqlColumn, cell: MysqlValue, time_zone_offset: i32) -> Result[SqlValue, ScanErr] {
+fn mysql_scan_cell(column: MysqlColumn, cell: MysqlValue, time_zone_offset: Option[i32]) -> Result[SqlValue, ScanErr] {
     let text = cell.text orelse { return Ok(SqlValue.Bytes(cell.bytes)) }
     let value = SqlValue.Text(text)
     return match column.field_type {
@@ -64,7 +64,8 @@ fn mysql_scan_cell(column: MysqlColumn, cell: MysqlValue, time_zone_offset: i32)
         },
         7 => {
             // TIMESTAMP is rendered in the session time zone.
-            Ok(SqlValue.Timestamp(try mysql_scan_civil_timestamp(text, time_zone_offset)))
+            let offset = time_zone_offset orelse { return Err(ScanErr.UnknownTimeZone) }
+            Ok(SqlValue.Timestamp(try mysql_scan_civil_timestamp(text, offset)))
         },
         12 => {
             // DATETIME has no zone; preserve its wall clock as UTC.

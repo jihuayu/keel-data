@@ -42,6 +42,8 @@ fn test_redaction() -> void {
         "SELECT password FROM café WHERE password = ? AND token:?")
     assert_eq(redact_sql("SELECT /* private */ 1 -- private\nFROM café"), "SELECT /* ? */ ? -- ?\nFROM café")
     assert_eq(redact_sql("SELECT 'unterminated private"), "SELECT '?'")
+    assert_eq(redact_sql("SELECT [order]] history], 'private'"), "SELECT [?], '?'")
+    assert_eq(redact_sql("SELECT ARRAY['secret]leak', 'more_secret']"), "SELECT ARRAY[?]")
     assert_eq(redact_sql("SELECT 'ambiguous\\'private', token"), "SELECT '?'")
     assert_eq(redact_sql("SELECT postgres://alice:private@host/db, 9"), "SELECT ?, ?")
     assert_eq(redact_sql("SELECT jdbc:postgresql://alice:private@host/db"), "SELECT ?")
@@ -143,7 +145,7 @@ fn test_observer(parent: SqlTraceContext) -> void {
     assert_eq(metrics.snapshot().fresh_connect_count, 1)
     let scratch = ArenaMgr.create(4096)
     with (mem: scratch) {
-        assert_msg(match request.exec(first, sql"SELECT 'private-data'") {
+        assert_msg(match request.exec(first, sql"SELECT ARRAY['secret]leak', 'more_secret']") {
             Err(DbErr.DriverError) => true, _ => false,
         }, "capture driver error")
     }
@@ -201,7 +203,8 @@ fn test_observer(parent: SqlTraceContext) -> void {
     assert_eq(success.parent_span_id, Some(parent.span_id))
     assert_msg(failed.trace.span_id != success.trace.span_id, "unique child span IDs")
     assert_msg(failed.start_unix_ns > 0 && failed.end_unix_ns >= failed.start_unix_ns, "span timestamps")
-    assert_eq(failed.statement, "SELECT '?'")
+    assert_eq(failed.statement, "SELECT ARRAY[?]")
+    assert_eq(failed_log.statement, "SELECT ARRAY[?]")
     assert_eq(success.statement, "SELECT ?")
     assert_eq(success.param_count, 1)
     assert_eq(success.rows_affected, Some(3))

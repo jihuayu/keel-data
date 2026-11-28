@@ -462,7 +462,7 @@ impl AsyncProducer {
 
     fn resolve_ack(self, batch: KafkaPreparedProduce, failure: Option[KafkaError]) -> Result[KafkaProduceAck, KafkaError] {
         if let Some(error) = failure { return self.replay_batch(batch, error) }
-        let ack = batch.ack orelse { return Err(protocol("missing Kafka Produce reply")) }
+        let ack = batch.ack orelse { return Err(ambiguous_produce()) }
         if ack.code == 0 || (self.config.idempotent && ack.code == 46) { return Ok(ack) }
         return self.replay_batch(batch, broker_error(ack.code))
     }
@@ -486,7 +486,9 @@ impl AsyncProducer {
     fn replay_batch(self, batch: KafkaPreparedProduce, first: KafkaError) -> Result[KafkaProduceAck, KafkaError] {
         let mut error = first
         let mut uncertain = uncertain_produce(first)
-        let single = try OwnedVec[KafkaPreparedProduce].create(1)
+        let single = OwnedVec[KafkaPreparedProduce].create(1) catch |failure| {
+            return Err(if uncertain { ambiguous_produce() } else { failure })
+        }
         defer single.items.destroy()
         let mut replay = batch
         replay.ack = None
@@ -507,16 +509,13 @@ impl AsyncProducer {
                 uncertain = uncertain || uncertain_produce(send)
                 continue
             }
-            let ack = single.items.iter_get(0).ack orelse { return Err(protocol("missing Kafka Produce reply")) }
+            let ack = single.items.iter_get(0).ack orelse { return Err(ambiguous_produce()) }
             if ack.code == 0 || (self.config.idempotent && ack.code == 46) { return Ok(ack) }
             error = broker_error(ack.code)
             uncertain = uncertain || uncertain_produce(error)
         }
         // A later routing rejection cannot resolve an earlier lost reply.
-        if uncertain && !producer_sequence_failure(error.code) {
-            return Err(kafka_error(KafkaErrorKind.AmbiguousDelivery, "Kafka Produce delivery could not be confirmed"))
-        }
-        return Err(error)
+        return Err(if uncertain { ambiguous_produce() } else { error })
     }
 
     fn next_sequence(self, batch: KafkaQueuedBatch) -> Result[i32, KafkaError] {
@@ -644,12 +643,16 @@ fn init_producer_on(peer: KafkaPoolPeer, pool: KafkaBrokerPool, init: KafkaInitI
 }
 
 fn retry_produce(error: KafkaError, idempotent: bool) -> bool {
-    return error.code == 19 || (idempotent && (retry_transport(error) || error.code == 7 ||
-           error.code == 20 || error.code == 56))
+    return error.code == 19 || (idempotent && uncertain_produce(error))
 }
 
 fn uncertain_produce(error: KafkaError) -> bool {
-    return retry_transport(error) || error.code == 7 || error.code == 20 || error.code == 56
+    return error.kind == KafkaErrorKind.AmbiguousDelivery ||
+           retry_transport(error) || error.code == 7 || error.code == 20 || error.code == 56
+}
+
+fn ambiguous_produce() -> KafkaError {
+    return kafka_error(KafkaErrorKind.AmbiguousDelivery, "Kafka Produce delivery could not be confirmed")
 }
 
 fn producer_sequence_failure(code: i16) -> bool {
@@ -681,9 +684,10 @@ fn send_producer_request(producer: AsyncProducer, batches: Vec[KafkaPreparedProd
     }
     let reply = try peer.request(producer.pool, 0, version, false, body)
     defer reply.destroy()
-    let r = try kafka_response_body(reply, false)
+    let r = kafka_response_body(reply, false) catch |_| { return Err(ambiguous_produce()) }
     defer r.destroy()
-    return read_producer_reply(r, batches, version)
+    read_producer_reply(r, batches, version) catch |_| { return Err(ambiguous_produce()) }
+    return Ok(void)
 }
 
 fn write_producer_topics(out: ByteBuffer, batches: Vec[KafkaPreparedProduce]) -> Result[void, KafkaError] {

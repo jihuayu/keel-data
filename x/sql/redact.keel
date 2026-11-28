@@ -53,6 +53,12 @@ fn hook_quote_end(sql: SqlRedactInput, start: i64, quote: i64) -> i64 {
     while at < sql.length {
         let ch = sql.at(at)
         if ch == 92 { return -1 }
+        // Brackets also delimit array expressions. A quoted token or comment
+        // may contain a closing bracket, so suppress the ambiguous suffix.
+        if quote == 93 && (ch == 39 || ch == 34 || ch == 96 || ch == 36 || ch == 35 ||
+           (ch == 45 && sql.at(at + 1) == 45) || (ch == 47 && sql.at(at + 1) == 42)) {
+            return -1
+        }
         at += 1
         if ch == quote {
             if sql.at(at) != quote { return at }

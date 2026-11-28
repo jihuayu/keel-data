@@ -31,8 +31,8 @@ pub struct AsyncConsumerConfig {
     pub isolation_level: KafkaIsolationLevel,
     pub offset_reset: KafkaOffsetReset,
     // Callbacks run on the group worker. The partition list is borrowed for
-    // the duration of the callback. Callbacks may commit, and must return
-    // before the consumer can finish rejoining or closing.
+    // the duration of the callback. Callbacks may commit assigned offsets
+    // and must return before the consumer can finish rejoining or closing.
     pub on_partitions_revoked: Option[fn(Vec[KafkaConsumerPartition]) -> void],
     pub on_partitions_assigned: Option[fn(Vec[KafkaConsumerPartition]) -> void],
 }
@@ -82,6 +82,7 @@ struct KafkaConsumerState {
     in_flight: i64,
     scan_from: i64,
     next_token: i64,
+    assignment_lost: bool,
 }
 
 struct KafkaConsumerPosition {
@@ -143,7 +144,8 @@ impl AsyncConsumer {
         let ready = try OwnedVec[KafkaPrefetchedBatch].create(config.max_prefetch_batches)
         defer { if !transferred { ready.items.destroy() } }
         let state = try OwnedSlot[KafkaConsumerState].create(KafkaConsumerState {
-            stopping: false, wake: None, group_error: None, fetch_error: None, in_flight: 0, scan_from: 0, next_token: 1,
+            stopping: false, wake: None, group_error: None, fetch_error: None,
+            in_flight: 0, scan_from: 0, next_token: 1, assignment_lost: false,
         })
         let consumer = AsyncConsumer {
             pool: pool, group: group, topics: names, config: config, positions: positions, ready: ready, state: state,
@@ -188,7 +190,14 @@ impl AsyncConsumer {
     pub fn commit(self, topic: String, partition: i32, next_offset: i64) -> Result[void, KafkaError] {
         self.group_gate.lock()
         defer self.group_gate.unlock()
-        return self.group.get().offset_commit_impl(topic, partition, next_offset)
+        let group = self.group.get()
+        try group.require_active()
+        if !self.owns(KafkaConsumerPartition { topic: topic, partition: partition }) { return Err(broker_error(27)) }
+        group.offset_commit_impl(topic, partition, next_offset) catch |error| {
+            self.invalidate_on_membership_loss(error)
+            return Err(error)
+        }
+        return Ok(void)
     }
 
     // Capture the generation and member ID for a transactional offset commit.
@@ -279,12 +288,26 @@ impl AsyncConsumer {
         defer self.group_gate.unlock()
         let group = self.group.get()
         group.heartbeat_impl() catch |error| {
+            self.invalidate_on_membership_loss(error)
             let mut state = group.state.get()
             state.active = false
             group.state.set(state)
             return Err(error)
         }
         return Ok(void)
+    }
+
+    fn invalidate_on_membership_loss(self, error: KafkaError) -> void {
+        if error.code != 22 && error.code != 25 { return }
+        self.gate.lock()
+        defer self.gate.unlock()
+        let mut state = self.state.get()
+        state.assignment_lost = true
+        state.fetch_error = None
+        self.state.set(state)
+        // Keep the targets only until the group worker can notify the callback.
+        while let Some(batch) = self.ready.items.pop() { batch.result.destroy() }
+        self.wake_prefetch()
     }
 
     fn wait_group(self, delay_ms: i64) -> bool {
@@ -318,13 +341,14 @@ impl AsyncConsumer {
     }
 
     fn rebalance(self) -> Result[i64, KafkaError] {
+        try self.revoke_lost_assignment()
         let owned = try self.owned_partitions()
         defer destroy_borrowed_assignments(owned)
-        let assigned = try self.join_and_sync(owned)
+        let revoked = try self.revocation_buffer()
+        defer revoked.destroy()
+        let assigned = try self.join_and_sync(owned, revoked)
         defer destroy_kafka_assignments(assigned)
         let heartbeat_at = self.next_heartbeat()
-        let revoked = try self.revoke_partitions(assigned)
-        defer revoked.destroy()
         if !revoked.is_empty() {
             if let Some(on_revoked) = self.config.on_partitions_revoked { on_revoked(revoked) }
         }
@@ -333,12 +357,26 @@ impl AsyncConsumer {
         return Ok(if revoked.is_empty() { next_heartbeat } else { 0 })
     }
 
-    fn join_and_sync(self, owned: Vec[KafkaTopicAssignment]) -> Result[Vec[KafkaTopicAssignment], KafkaError] {
+    fn join_and_sync(self, owned: Vec[KafkaTopicAssignment],
+                     revoked: Vec[KafkaConsumerPartition]) -> Result[Vec[KafkaTopicAssignment], KafkaError] {
         self.group_gate.lock()
         defer self.group_gate.unlock()
-        let join = try self.group.get().join_impl(self.topics, owned, self.config.session_timeout_ms)
+        if self.assignment_lost() { return Err(broker_error(27)) }
+        let group = self.group.get()
+        let join = group.join_impl(self.topics, owned, self.config.session_timeout_ms) catch |error| {
+            self.invalidate_on_membership_loss(error)
+            return Err(error)
+        }
         defer join.destroy()
-        return self.group.get().sync_impl(join)
+        let assigned = group.sync_impl(join) catch |error| {
+            self.invalidate_on_membership_loss(error)
+            return Err(error)
+        }
+        // Publish the revocation before a commit can use the new generation.
+        self.gate.lock()
+        self.revoke_partitions(Some(assigned), revoked)
+        self.gate.unlock()
+        return Ok(assigned)
     }
 
     fn owned_partitions(self) -> Result[Vec[KafkaTopicAssignment], KafkaError] {
@@ -361,22 +399,47 @@ impl AsyncConsumer {
         return Ok(owned.items)
     }
 
-    fn revoke_partitions(self, assigned: Vec[KafkaTopicAssignment]) -> Result[Vec[KafkaConsumerPartition], KafkaError] {
+    fn revocation_buffer(self) -> Result[Vec[KafkaConsumerPartition], KafkaError] {
         self.gate.lock()
         defer self.gate.unlock()
-        let revoked = try OwnedVec[KafkaConsumerPartition].create(self.positions.items.len())
+        return Ok((try OwnedVec[KafkaConsumerPartition].create(self.positions.items.len())).items)
+    }
+
+    fn assignment_lost(self) -> bool {
+        self.gate.lock()
+        defer self.gate.unlock()
+        return self.state.get().assignment_lost
+    }
+
+    fn revoke_lost_assignment(self) -> Result[void, KafkaError] {
+        if !self.assignment_lost() { return Ok(void) }
+        let revoked = try self.revocation_buffer()
+        defer revoked.destroy()
+        self.gate.lock()
+        self.revoke_partitions(None, revoked)
+        let mut state = self.state.get()
+        state.assignment_lost = false
+        self.state.set(state)
+        self.gate.unlock()
+        if !revoked.is_empty() {
+            if let Some(on_revoked) = self.config.on_partitions_revoked { on_revoked(revoked) }
+        }
+        return Ok(void)
+    }
+
+    fn revoke_partitions(self, assigned: Option[Vec[KafkaTopicAssignment]], revoked: Vec[KafkaConsumerPartition]) -> void {
         let mut index = self.positions.items.len()
         while index > 0 {
             index -= 1
             let position = self.positions.items.iter_get(index)
-            if !in_consumer_assignment(assigned, position.target) {
-                let _removed = self.positions.items.remove(index)
-                revoked.items.push(position.target)
-                self.discard_prefetch(position.token)
+            if let Some(partitions) = assigned {
+                if in_consumer_assignment(partitions, position.target) { continue }
             }
+            let _removed = self.positions.items.remove(index)
+            if position.enabled { revoked.push(position.target) }
+            self.discard_prefetch(position.token)
         }
         self.wake_prefetch()
-        return Ok(revoked.items)
     }
 
     fn discard_prefetch(self, token: i64) -> void {
@@ -464,12 +527,17 @@ impl AsyncConsumer {
         defer result.destroy()
         let done = Completion.try_create() orelse { return Err(memory()) }
         defer done.destroy()
+        let cancel = Completion.try_create() orelse { return Err(memory()) }
+        defer cancel.destroy()
         self.workers.spawn(move || {
-            result.set(KafkaOffsetOutcome { value: self.resolve_offset(source, target) })
+            result.set(KafkaOffsetOutcome { value: self.resolve_offset(source, target, cancel) })
             done.complete()
         }) catch |_| { return Err(memory()) }
         // The lookup still owns these handles if a heartbeat ends the rebalance.
-        defer { done.wait() catch |_| {} }
+        defer {
+            cancel.complete()
+            done.wait() catch |_| {}
+        }
 
         let mut deadline = heartbeat_at
         while true {
@@ -483,6 +551,7 @@ impl AsyncConsumer {
         let offset = result.get().value catch |error| {
             self.group_gate.lock()
             defer self.group_gate.unlock()
+            self.invalidate_on_membership_loss(error)
             try self.group.get().status(error.code)
             return Err(error)
         }
@@ -496,16 +565,25 @@ impl AsyncConsumer {
         return Ok(KafkaOffsetSource { peer: try group.pooled_coordinator(), group_id: group.state.get().id })
     }
 
-    fn resolve_offset(self, source: KafkaOffsetSource, target: KafkaConsumerPartition) -> Result[i64, KafkaError] {
+    fn resolve_offset(self, source: KafkaOffsetSource, target: KafkaConsumerPartition, cancel: Completion) -> Result[i64, KafkaError] {
         let peer = source.peer
-        let version = try peer.version(self.pool, 9, 1, 5)
-        let body = try group_offset_fetch_body(source.group_id, target.topic, target.partition)
+        let stable = self.config.isolation_level == KafkaIsolationLevel.ReadCommitted
+        let version = if stable { try peer.version(self.pool, 9, 7, 7) } else { try peer.version(self.pool, 9, 1, 7) }
+        let body = try group_offset_fetch_body(source.group_id, target.topic, target.partition, version, stable)
         defer body.destroy()
-        let reply = try peer.request(self.pool, 9, version, false, body)
-        defer reply.destroy()
-        let committed = try read_group_offset(reply, version, target.topic, target.partition)
-        if committed.offset >= 0 { return Ok(committed.offset) }
-        return self.reset_offset(target)
+        let backoff = if self.pool.reconnect_backoff_ms > 10 { self.pool.reconnect_backoff_ms } else { 10 }
+        while true {
+            let reply = try peer.request(self.pool, 9, version, version >= 6, body)
+            defer reply.destroy()
+            let committed = read_group_offset(reply, version, target.topic, target.partition) catch |error| {
+                if !stable || error.code != 88 { return Err(error) }
+                if let Ok(_) = cancel.wait_until(monotonic_now_ns() + backoff * 1000000) { return Err(closed()) }
+                continue
+            }
+            if committed.offset >= 0 { return Ok(committed.offset) }
+            return self.reset_offset(target)
+        }
+        return Err(closed())
     }
 
     fn reset_offset(self, target: KafkaConsumerPartition) -> Result[i64, KafkaError] {
@@ -564,7 +642,7 @@ impl AsyncConsumer {
         let mut state = self.state.get()
         let mut deadline = 0
         let positions = self.positions.items
-        if !state.stopping && state.in_flight < self.config.max_in_flight &&
+        if !state.stopping && !state.assignment_lost && state.in_flight < self.config.max_in_flight &&
            self.ready.items.len() + state.in_flight < self.config.max_prefetch_batches {
             let now = monotonic_now_ns()
             for scan in 0..positions.len() {
@@ -599,6 +677,7 @@ impl AsyncConsumer {
     }
 
     fn position_index(self, token: i64) -> Option[i64] {
+        if self.state.get().assignment_lost { return None }
         for index in 0..self.positions.items.len() {
             if self.positions.items.iter_get(index).token == token { return Some(index) }
         }
@@ -606,6 +685,13 @@ impl AsyncConsumer {
     }
 
     fn prefetch(self, position: KafkaConsumerPosition) -> void {
+        self.gate.lock()
+        if self.position_index(position.token) == None {
+            self.release_prefetch()
+            self.gate.unlock()
+            return
+        }
+        self.gate.unlock()
         let target = position.target
         let reply = self.pool.fetch(target.topic, target.partition, position.offset, self.config.fetch_max_bytes,
                                     self.config.fetch_max_wait_ms, self.config.isolation_level) catch |error| {

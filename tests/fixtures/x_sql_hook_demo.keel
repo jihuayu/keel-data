@@ -108,6 +108,7 @@ impl CountingHook {
     fn verify(self, minimum_exec: i64) -> void {
         let counts = self.counts.get()
         assert_msg(counts.before >= minimum_exec, self.system)
+        if self.system == "postgresql" { assert_eq(counts.before, 4) }
         assert_eq(counts.after, counts.before)
         assert_eq(counts.acquire, 1)
         assert_eq(counts.wait, 1)
@@ -142,6 +143,15 @@ impl SqlHook for CountingHook {
     pub fn after_exec(self, event: SqlExecEnd) -> void {
         assert_msg(event.duration_ns >= 0, "execution duration")
         if event.start.statement == "INSERT INTO t VALUES ('?')" { assert_eq(event.rows_affected, Some(2)) }
+        if self.system == "postgresql" && event.start.operation == "query" {
+            if event.error != None {
+                assert_eq(event.start.statement, "SELECT ARRAY[?]")
+            } else {
+                assert_msg(event.start.statement == "SELECT '?' AS direct_binary" ||
+                           event.start.statement == "SELECT '?' AS prepared_binary", "binary query hook uses redacted SQL")
+                assert_msg(event.rows_affected == None, "SELECT reports no affected rows")
+            }
+        }
         let _ = self.counts.update(|value| {
             let mut counts = value
             counts.after += 1
@@ -229,8 +239,26 @@ fn serve_hook_pg(listener: TcpListener) -> void {
     expect_text(data, 0, "INSERT INTO t VALUES ('private-data')")
     send_hex(peer, "430000000f494e5345525420302032005a0000000549")
     pg_recv(peer, data, 81)
-    expect_text(data, 0, "SELECT missing")
+    expect_text(data, 0, "SELECT ARRAY['secret]leak', 'more_secret']")
     send_hex(peer, "450000001b534552524f5200433432363031004d73656372657400005a0000000549")
+    pg_recv(peer, data, 80)
+    expect_text(data, 1, "SELECT 'private-data' AS direct_binary")
+    pg_recv(peer, data, 66)
+    pg_recv(peer, data, 68)
+    pg_recv(peer, data, 69)
+    pg_recv(peer, data, 83)
+    send_hex(peer, "310000000432000000046e00000004430000000d53454c4543542031005a0000000549")
+    pg_recv(peer, data, 80)
+    expect_text(data, 0, "binary")
+    expect_text(data, 7, "SELECT 'private-data' AS prepared_binary")
+    pg_recv(peer, data, 68)
+    pg_recv(peer, data, 83)
+    send_hex(peer, "3100000004740000000600006e000000045a0000000549")
+    pg_recv(peer, data, 66)
+    pg_recv(peer, data, 68)
+    pg_recv(peer, data, 69)
+    pg_recv(peer, data, 83)
+    send_hex(peer, "32000000046e00000004430000000d53454c4543542032005a0000000549")
     pg_recv(peer, data, 88)
 }
 
@@ -242,10 +270,19 @@ fn exercise_hook_pg(port: i64, observer: SqlObserver) -> void {
     assert_msg(match pool.acquire() { Err(PoolErr[PgError].AcquireTimeout) => true, _ => false }, "PostgreSQL queue timeout")
     checked(pool.with_conn[void](lease, |client| {
         assert_eq(checked(client.exec("INSERT INTO t VALUES ('private-data')"), "PostgreSQL exec"), "INSERT 0 2")
-        assert_msg(match client.query("SELECT missing") {
+        assert_msg(match client.query("SELECT ARRAY['secret]leak', 'more_secret']") {
             Err(error) => error.kind == PgErrorKind.Server,
             Ok(rows) => { rows.destroy(); false },
         }, "PostgreSQL server error")
+        let params = Vec[PgParam].create()
+        defer params.destroy()
+        let direct = checked(client.query_binary("SELECT 'private-data' AS direct_binary", params), "direct binary query")
+        assert_eq(direct.command_tag(), "SELECT 1")
+        direct.destroy()
+        let stmt = checked(client.prepare("binary", "SELECT 'private-data' AS prepared_binary"), "prepare binary query")
+        let prepared = checked(stmt.query_binary(params), "prepared binary query")
+        assert_eq(prepared.command_tag(), "SELECT 2")
+        prepared.destroy()
     }), "use PostgreSQL lease")
     checked(pool.discard(lease), "discard PostgreSQL lease")
 }

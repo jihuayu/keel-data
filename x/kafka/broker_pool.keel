@@ -464,7 +464,12 @@ impl KafkaPeer {
                 }
             }
         }
-        return result.get().value
+        let reply = result.get().value catch |error| {
+            // Once submitted, even a local response failure can hide a Produce append.
+            if key == 0 && !retry_transport(error) { return Err(ambiguous_produce()) }
+            return Err(error)
+        }
+        return Ok(reply)
     }
 
     fn submit(self, pool: KafkaBrokerPool, key: i16, version: i16, flexible: bool, body: ByteBuffer,

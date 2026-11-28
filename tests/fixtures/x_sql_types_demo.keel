@@ -233,6 +233,10 @@ fn check_scanner() -> Result[void, ScanErr] {
     assert((try row.scan[DemoId](0)).value == 42)
     assert(try row.get_i64(0) == 42)
     assert((try row.get_timestamp(1)).to_string() == "1970-01-01T00:00:00.000001Z")
+    let expanded = Timestamp.from_unix_seconds(253402300800)
+    let scanned = try Timestamp.scan_value(SqlValue.Text(expanded.to_string()))
+    assert(scanned.eq(expanded) && scanned.to_string() == "+10000-01-01T00:00:00Z")
+    assert((try Timestamp.scan_value(SqlValue.Text("+10000-01-01 08:00:00+08:00"))).eq(expanded))
     assert((try row.get_null_i64(0)).value() == Some(42))
     assert((try row.scan[Null[DemoId]](2)).is_null())
     assert((try row.get_null_decimal(2)).unwrap_or(decimal("3.14")).eq(decimal("3.14")))
@@ -623,6 +627,10 @@ fn mysql_mock_set_time_zone(peer: TcpStream, expected: String) -> Result[void, N
         if request.at(i + 1) != sql.at(i) { return Err(NetErr.IoFailed) }
         i += 1
     }
+    return mysql_mock_ok(peer)
+}
+
+fn mysql_mock_ok(peer: TcpStream) -> Result[void, NetErr] {
     let out = wire_bytes()
     let body = wire_bytes()
     defer out.destroy()
@@ -759,7 +767,14 @@ fn mysql_mock(peer: TcpStream) -> Result[void, NetErr] {
     try mysql_mock_reply(peer, false)
     try mysql_mock_command(peer, 23)
     try mysql_mock_reply(peer, true)
-    return mysql_mock_command(peer, 25)
+    try mysql_mock_command(peer, 25)
+    try mysql_mock_command(peer, 0x1f)
+    try mysql_mock_ok(peer)
+    try mysql_mock_command(peer, 3)
+    try mysql_mock_reply(peer, false)
+    try mysql_mock_set_time_zone(peer, "SET time_zone = '+00:00'")
+    try mysql_mock_command(peer, 3)
+    return mysql_mock_reply(peer, false)
 }
 
 fn check_mysql_rows(rows: MysqlRows) -> Result[void, ScanErr] {
@@ -769,7 +784,7 @@ fn check_mysql_rows(rows: MysqlRows) -> Result[void, ScanErr] {
     assert((try row.get_decimal(0)).eq(decimal("-12345678901234567890123456789.123456")))
     assert((try row.get_date(1)).to_string() == "2000-02-29")
     assert((try row.get_time(2)).to_string() == "12:34:56.123456")
-    assert((try row.get_timestamp(3)).to_string() == "2024-02-29T23:01:02.123456Z")
+    assert(match row.get_timestamp(3) { Err(ScanErr.UnknownTimeZone) => true, _ => false })
     assert((try row.get_timestamp(4)).to_string() == "2024-03-01T00:00:00.000001Z")
     let id = try row.get_uuid(5)
     assert(id.to_string() == "00112233-4455-6677-8899-aabbccddeeff" && (try row.get_uuid(12)).eq(id))
@@ -826,6 +841,16 @@ fn check_mysql() -> Result[void, ScanErr] {
     defer binary_offset.destroy()
     try check_mysql_offset_rows(binary_offset)
     stmt.close() catch |error| { error.destroy(); return Err(ScanErr.DriverError) }
+    client.reset_connection() catch |error| { error.destroy(); return Err(ScanErr.DriverError) }
+    let reset = client.query("SELECT text_values") catch |error| { error.destroy(); return Err(ScanErr.DriverError) }
+    defer reset.destroy()
+    try check_mysql_rows(reset)
+    try check_mysql_offset_rows(text_offset)
+    client.set_time_zone_offset(0) catch |error| { error.destroy(); return Err(ScanErr.DriverError) }
+    let utc = client.query("SELECT text_values") catch |error| { error.destroy(); return Err(ScanErr.DriverError) }
+    defer utc.destroy()
+    let row = utc.sql_row(0) orelse { return Err(ScanErr.IndexOutOfBounds) }
+    assert((try row.get_timestamp(3)).to_string() == "2024-02-29T23:01:02.123456Z")
     client.close() catch |error| { error.destroy(); return Err(ScanErr.DriverError) }
     assert(mgr.join(monotonic_now_ns() + 5000000000))
     return Ok(void)

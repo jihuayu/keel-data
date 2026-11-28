@@ -213,12 +213,12 @@ pub struct MysqlRows {
     columns: MysqlList[MysqlColumn],
     cells: MysqlList[Option[MysqlValue]],
     count: i64,
-    time_zone_offset: i32,
+    time_zone_offset: Option[i32],
     result: MysqlExecResult,
 }
 
 impl MysqlRows {
-    fn create(count: i64, time_zone_offset: i32) -> Result[MysqlRows, MysqlError] {
+    fn create(count: i64, time_zone_offset: Option[i32]) -> Result[MysqlRows, MysqlError] {
         let columns = try MysqlList[MysqlColumn].create(count)
         let cells = MysqlList[Option[MysqlValue]].create(0) catch |error| {
             columns.destroy()
@@ -232,7 +232,7 @@ impl MysqlRows {
 
     pub fn row_count(self) -> i64 { return self.count }
     pub fn col_count(self) -> i64 { return self.columns.len() }
-    pub fn time_zone_offset(self) -> i32 { return self.time_zone_offset }
+    pub fn time_zone_offset(self) -> i32 { return self.time_zone_offset orelse 0 }
 
     pub fn col_name(self, index: i64) -> Option[String] {
         let column = self.columns.get(index) orelse { return None }
