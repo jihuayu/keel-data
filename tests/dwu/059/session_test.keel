@@ -89,7 +89,9 @@ fn broker_exchange(stream: TlsStream) -> void {
     send_hex(stream, "ce08000000000000ce")
 
     expect_bytes(stream, "0100000000000b000a003200c80000000000ce", "Connection.Close before TLS shutdown")
-    send_hex(stream, "01000000000004000a0033ce")
+    // Basic.Ack on channel seven and a heartbeat are in flight before Close-Ok.
+    send_hex(stream, "0100070000000d003c0050000000000000000100ce" ++
+        "08000000000000ce" ++ "01000000000004000a0033ce")
     let eof = stream.recv_owned_bytes(1) catch |_| { return fail[void]("client TLS close_notify") }
     defer eof.destroy()
     assert_msg(eof.is_empty(), "client sent close_notify after Connection.Close-Ok")

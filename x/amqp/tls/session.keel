@@ -112,7 +112,10 @@ impl AmqpTlsSession {
             if frame.channel == 0 && frame.is_method(10, method_id) { return Ok(frame) }
             let heartbeat = frame.kind == 8
             frame.destroy()
-            if !heartbeat { return Err(amqp_tls_protocol("unexpected AMQP connection method")) }
+            // Other broker frames can still arrive while waiting for Connection.Close-Ok.
+            if !heartbeat && method_id != 51 {
+                return Err(amqp_tls_protocol("unexpected AMQP connection method"))
+            }
         }
         return Err(AmqpTlsError.Closed)
     }
