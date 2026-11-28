@@ -4,13 +4,19 @@ package x.nats
 
 import std.bytes.{Bytes, ByteBuffer}
 import std.collections.{Vec}
-import std.net.{TcpStream}
+import std.net.{TcpStream, NetErr}
 import std.text.scan.{byte_at, byte_len, byte_slice}
+import std.task.{monotonic_now_ns}
+
+extern "c" fn keel_default_reactor() -> i64
+extern "c" fn keel_cancel_current() -> i64
+extern "c" fn keel_reactor_wait_fd(reactor: i64, fd: i64, events: i64, cancel: i64, deadline_ns: u64) -> i32
 
 struct NatsWire {
     stream: TcpStream,
     chunk: Option[ByteBuffer],
     offset: i64,
+    read_deadline_ns: i64,
 }
 
 struct NatsSpan {
@@ -61,11 +67,26 @@ impl NatsWire {
         self.stream.close()
     }
 
+    fn wait_readable(self, deadline_ns: i64) -> Result[void, NatsError] {
+        let reactor = unsafe { keel_default_reactor() }
+        if reactor == 0 { return Err(NatsError.Network(NetErr.IoFailed)) }
+        let ready = unsafe {
+            keel_reactor_wait_fd(reactor, self.stream.fd, 1, keel_cancel_current(), deadline_ns as u64)
+        }
+        if ready == 0 { return Ok(void) }
+        if ready == 9 { return Err(NatsError.RequestTimeout) }
+        return Err(NatsError.Network(NetErr.IoFailed))
+    }
+
     fn available(mut self) -> Result[ByteBuffer, NatsError] {
         if let Some(chunk) = self.chunk {
             if self.offset < chunk.len() { return Ok(chunk) }
             chunk.destroy()
             self.chunk = None
+        }
+        if self.read_deadline_ns > 0 {
+            if monotonic_now_ns() >= self.read_deadline_ns { return Err(NatsError.RequestTimeout) }
+            try self.wait_readable(self.read_deadline_ns)
         }
         let chunk = self.stream.recv_owned_bytes(32768) catch |e| { return Err(NatsError.Network(e)) }
         if chunk.is_empty() { chunk.destroy(); return Err(NatsError.Closed) }

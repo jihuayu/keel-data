@@ -85,9 +85,11 @@ fn nats_mock_handshake(stream: TcpStream, mode: i64) -> Result[void, NetErr] {
     let line = try mq_line(stream)
     mq_require(starts_with(line, "CONNECT "), "NATS CONNECT")
     mq_require(contains(line, "\"headers\":true"), "NATS opted into headers")
+    mq_require(contains(line, "\"no_responders\":true"), "NATS opted into no responders")
     if mode == 0 {
         mq_require(line == "CONNECT {\"verbose\":true,\"pedantic\":true,\"lang\":\"keel\",\"version\":\"0.1\",\"protocol\":1," ++
-            "\"headers\":true,\"user\":\"alice\",\"pass\":\"p\\\"ass\",\"name\":\"fixture\"}", "NATS CONNECT JSON auth and options")
+            "\"headers\":true,\"no_responders\":true,\"user\":\"alice\",\"pass\":\"p\\\"ass\",\"name\":\"fixture\"}",
+            "NATS CONNECT JSON auth and options")
     }
     try mq_expect(stream, "PING")
     if mode == 2 {
@@ -139,12 +141,16 @@ fn nats_mock(port: Channel) -> Result[void, NetErr] {
     let mut listener = try tcp_listen_loopback()
     defer listener.close()
     port.send(listener.port) catch |_| { return Err(NetErr.IoFailed) }
-    for mode in 0..3 {
+    let modes = [0, 3, 4, 1, 2]
+    for i in 0..5 {
+        let mode = modes[i]
         let mut stream = try listener.accept()
         defer stream.close()
         try nats_mock_handshake(stream, mode)
         if mode == 0 { try nats_mock_main(stream) }
         if mode == 1 { try mq_text(stream, "MSG broken 1 1\r\nx!!") }
+        if mode == 3 { try nats_mock_no_responders(stream) }
+        if mode == 4 { try nats_mock_request_timeout(stream) }
     }
     return Ok(void)
 }
@@ -230,6 +236,85 @@ fn nats_bad_frames(port: i64) -> Result[void, NatsError] {
     return Ok(void)
 }
 
+fn nats_mock_request(stream: TcpStream, subject: String) -> Result[String, NetErr] {
+    let sub = try mq_line(stream)
+    let fields = split_vec(sub, " ")
+    defer fields.destroy()
+    mq_require(fields.len() == 3 && fields.iter_get(0) == "SUB" && fields.iter_get(2) == "1", "NATS request SUB")
+    let inbox = fields.iter_get(1)
+    mq_require(starts_with(inbox, "_INBOX.") && byte_len(inbox) == 39, "NATS request inbox")
+    try mq_expect(stream, "UNSUB 1 1")
+    try mq_expect(stream, "PUB " ++ subject ++ " " ++ inbox ++ " 3")
+    try mq_expect(stream, "why")
+    return Ok(inbox)
+}
+
+fn nats_mock_no_responders(stream: TcpStream) -> Result[void, NetErr] {
+    let inbox = try nats_mock_request(stream, "missing")
+    let headers = "NATS/1.0 503\r\n\r\n"
+    try mq_text(stream, "HMSG " ++ inbox ++ " 1 " ++ fmt_i64(byte_len(headers)) ++ " " ++ fmt_i64(byte_len(headers)) ++ "\r\n")
+    try mq_text(stream, headers ++ "\r\n")
+    try mq_expect(stream, "PING")
+    try mq_text(stream, "PONG\r\n")
+    try mq_expect(stream, "PUB done 0")
+    try mq_expect(stream, "")
+    let eof = try stream.recv_owned_bytes(1)
+    defer eof.destroy()
+    mq_require(eof.is_empty(), "NATS no-responders client closed cleanly")
+    return Ok(void)
+}
+
+fn nats_mock_request_timeout(stream: TcpStream) -> Result[void, NetErr] {
+    let _inbox = try nats_mock_request(stream, "slow")
+    let eof = try stream.recv_owned_bytes(1)
+    defer eof.destroy()
+    mq_require(eof.is_empty(), "NATS timed-out request closed the connection")
+    return Ok(void)
+}
+
+fn nats_no_responders(port: i64) -> Result[void, NatsError] {
+    let mut client = try NatsClient.connect("127.0.0.1", port, NatsConfig.create())
+    defer client.destroy()
+    let payload = mq_bytes("why")
+    defer payload.destroy()
+    match client.request("missing", payload) {
+        Ok(message) => { message.destroy(); mq_require(false, "NATS 503 returned a reply") },
+        Err(error) => {
+            match error {
+                NatsError.NoResponders => {},
+                _ => { mq_require(false, "unexpected NATS no-responders error") },
+            }
+        },
+    }
+    mq_require(client.is_open(), "NATS no responders preserved the connection")
+    try client.flush()
+    let empty = mq_bytes("")
+    defer empty.destroy()
+    try client.publish("done", empty)
+    client.close()
+    return Ok(void)
+}
+
+fn nats_request_timeout(port: i64) -> Result[void, NatsError] {
+    let mut config = NatsConfig.create()
+    config.request_timeout_ms = 100
+    let mut client = try NatsClient.connect("127.0.0.1", port, config)
+    defer client.destroy()
+    let payload = mq_bytes("why")
+    defer payload.destroy()
+    match client.request("slow", payload) {
+        Ok(message) => { message.destroy(); mq_require(false, "NATS timed-out request returned a reply") },
+        Err(error) => {
+            match error {
+                NatsError.RequestTimeout => {},
+                _ => { mq_require(false, "unexpected NATS request timeout error") },
+            }
+        },
+    }
+    mq_require(!client.is_open(), "NATS request timeout closed the desynchronized connection")
+    return Ok(void)
+}
+
 fn keel_vthread_entry(entry: i64, arg: i64) -> void {
     let port = Channel.from_task_arg(arg) orelse { mq_require(false, "broker mock channel"); return }
     if entry == 1 { nats_mock(port) catch |_| { mq_require(false, "NATS mock I/O") } }
@@ -253,6 +338,8 @@ fn main() -> i64 {
         }
         mq_require(false, "NATS live fixture")
     }
+    nats_no_responders(ready) catch |_| { mq_require(false, "NATS no-responders fixture") }
+    nats_request_timeout(ready) catch |_| { mq_require(false, "NATS request-timeout fixture") }
     nats_bad_frames(ready) catch |_| { mq_require(false, "NATS negative fixtures") }
     mq_require(manager.join(monotonic_now_ns() + 5000000000) && manager.completed() == 1, "join NATS mock")
     println("x.nats PASS")
