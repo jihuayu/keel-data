@@ -9,15 +9,10 @@ import storage
 
 import std.bytes.{ByteBuffer}
 import std.collections.{Vec}
-import std.internal.rt.{ManagedRef, keel_chunk_mgr_alloc, keel_chunk_validate,
-    keel_borrow_write_begin_ref, keel_borrow_write_end}
-import std.mem.{ArenaMgr, UnsafeCell}
+import std.mem.{ArenaMgr, ArenaRef, UnsafeCell}
 import std.net.{TcpStream, NetErr}
 import std.tls.{TlsClientConfig, TlsStream, TlsErr}
 import std.task.{monotonic_now_ns}
-
-pub extern "c" fn keel_chunk_mgr_create(bytes: i64) -> usize
-pub extern "c" fn keel_chunk_mgr_dispose(handle: usize) -> void
 
 struct PgSetting {
     name: PgOwnedText,
@@ -95,39 +90,31 @@ struct PgConn {
 }
 
 struct PgSlot {
-    reference: ManagedRef,
+    reference: ArenaRef[PgConn],
 }
 
 impl PgSlot {
     // The borrow pins the registered generation for the whole exchange,
     // including while I/O suspends. Never load a slot before acquiring it.
     fn acquire(self) -> Result[PgConn, PgError] {
-        if unsafe { keel_borrow_write_begin_ref(self.reference) } { return Ok(self.load()) }
-        if unsafe { keel_chunk_validate(self.reference) } {
+        if self.reference.try_borrow_write() { return Ok(self.load()) }
+        if self.reference.is_valid() {
             return Err(pg_protocol("PostgreSQL connection already has an operation in progress"))
         }
         return Err(pg_closed())
     }
 
     fn load(self) -> PgConn {
-        return unsafe { ptr_load[PgConn](self.reference.address as i64, 0) }
+        return unsafe { ptr_load[PgConn](self.reference.address() as i64, 0) }
     }
 
-    fn release(self) -> void { unsafe { keel_borrow_write_end(self.reference.address) } }
+    fn release(self) -> void { self.reference.end_borrow_write() }
 }
 
 // Client copies share the same session. Closing any copy invalidates all of
 // them. Serialize all operations on a connection.
 pub struct PgClient {
     slot: PgSlot,
-}
-
-// ArenaMgr carries the runtime arena handle in one ABI word.
-fn pg_arena_at(handle: usize, address: i64) -> ArenaMgr {
-    return unsafe {
-        ptr_store[i64](address, 0, handle as i64)
-        ptr_load[ArenaMgr](address, 0)
-    }
 }
 
 enum PgAuthOutcome {
@@ -141,15 +128,12 @@ struct PgAuthScratch {
 }
 
 fn pg_auth_scratch(initial: PgAuthStep) -> Result[PgAuthScratch, PgError] {
-    let handle = unsafe { keel_chunk_mgr_create(65536) }
-    if handle == 0 { return Err(pg_memory()) }
-    let reference = unsafe { keel_chunk_mgr_alloc(handle, sizeof[PgAuthOutcome]() as usize) }
-    if reference.address == 0 {
-        unsafe { keel_chunk_mgr_dispose(handle) }
+    let arena = ArenaMgr.try_create(65536) orelse { return Err(pg_memory()) }
+    let reference = ArenaRef[PgAuthOutcome].try_alloc(arena) orelse {
+        arena.destroy()
         return Err(pg_memory())
     }
-    let address = reference.address as i64
-    let arena = pg_arena_at(handle, address)
+    let address = reference.address() as i64
     unsafe { ptr_store[PgAuthOutcome](address, 0, PgAuthOutcome.Next(initial)) }
     return Ok(PgAuthScratch { arena: arena, step_slot: address })
 }
@@ -184,21 +168,18 @@ fn pg_session(wire: PgWire) -> Result[PgSlot, PgError] {
         settings.destroy()
         return Err(error)
     }
-    let handle = unsafe { keel_chunk_mgr_create(4096) }
-    if handle == 0 {
+    let arena = ArenaMgr.try_create(4096) orelse {
         settings.destroy()
         prepared.destroy()
         return Err(pg_memory())
     }
-    let reference = unsafe { keel_chunk_mgr_alloc(handle, sizeof[PgConn]() as usize) }
-    let address = reference.address as i64
-    if address == 0 {
-        unsafe { keel_chunk_mgr_dispose(handle) }
+    let reference = ArenaRef[PgConn].try_alloc(arena) orelse {
+        arena.destroy()
         settings.destroy()
         prepared.destroy()
         return Err(pg_memory())
     }
-    let arena = pg_arena_at(handle, address)
+    let address = reference.address() as i64
     with (mem: arena) {
         let conn = PgConn {
             wire: wire, reader: PgReader.create(), settings: settings, prepared: prepared, arena: arena,
@@ -252,7 +233,7 @@ impl PgClient {
         return Ok(PgClient { slot: slot })
     }
 
-    pub fn is_open(self) -> bool { return unsafe { keel_chunk_validate(self.slot.reference) } }
+    pub fn is_open(self) -> bool { return self.slot.reference.is_valid() }
 
     pub fn parameter(self, name: String) -> Option[String] {
         let conn = self.slot.acquire() catch |_| { return None }

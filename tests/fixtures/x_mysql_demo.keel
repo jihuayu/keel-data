@@ -7,11 +7,12 @@ import std.bytes.{ByteBuffer, Bytes}
 import std.collections.{Vec}
 import std.encoding.{hex_decode}
 import std.fmt.{fmt_i64}
-import std.internal.rt.{keel_argc, keel_argv, keel_bytes_data, keel_bytes_commit, keel_str_byte_at}
 import std.mem.{ArenaMgr, UnsafeCell}
 import std.net.{NetErr, TcpListener, TcpStream}
+import std.os.{args}
 import std.sync.{Channel}
 import std.task.{TaskMgr, monotonic_now_ns}
+import std.text.{byte_at}
 import std.tls.{TlsClientConfig, TlsErr, TlsServerConfig, TlsStream}
 
 extern "c" fn keel_rt_audit_live_bytes() -> i64
@@ -87,10 +88,9 @@ fn nul(out: ByteBuffer, value: String) -> void {
 fn fill(out: ByteBuffer, value: u8, count: i64) -> void {
     let start = out.len()
     out.reserve(count) catch |_| { fixture_fail("fixture reserve") }
-    let handle = out.runtime_handle()
     if start == 0 {
-        let _data = unsafe { memset(keel_bytes_data(handle), value as i32, count as usize) }
-        unsafe { keel_bytes_commit(handle, count) }
+        let _data = unsafe { memset(out.as_mut_ptr(), value as i32, count as usize) }
+        out.set_len(count)
     } else {
         let suffix = bytes(count)
         defer suffix.destroy()
@@ -559,8 +559,10 @@ fn tls_peer(mut tcp: TcpStream, release: Channel, aborting: bool) -> Result[void
     let request = try receive(tcp, next)
     defer request.destroy()
     require("SSLRequest negotiated before TLS upgrade", request.len() == 32 && number(request, 0, 4) == 0x2b8a0b)
-    let cert = unsafe { keel_argv(3) }
-    let key = unsafe { keel_argv(4) }
+    let argv = args()
+    defer argv.destroy()
+    let cert = argv.get(3) orelse ""
+    let key = argv.get(4) orelse ""
     let stream = TlsStream.accept(tcp, TlsServerConfig.create(cert, key)) catch |_| { return Err(NetErr.IoFailed) }
     upgraded = true
     defer stream.abort()
@@ -639,7 +641,7 @@ fn sentinel(client: MysqlClient) -> Result[void, MysqlError] {
     require("same-socket sentinel length", cell.len() == expected.len)
     let mut i = 0
     while i < expected.len {
-        require("same-socket sentinel byte", cell.at(i) == Some(unsafe { keel_str_byte_at(expected, i) } as u8))
+        require("same-socket sentinel byte", cell.at(i) == Some(byte_at(expected, i) as u8))
         i += 1
     }
     return Ok(void)
@@ -1098,7 +1100,7 @@ fn cli_port(text: String) -> i64 {
     let mut port = 0
     let mut i = 0
     while i < text.len {
-        let digit = unsafe { keel_str_byte_at(text, i) } - 48
+        let digit = byte_at(text, i) - 48
         require("numeric MySQL port", digit >= 0 && digit <= 9)
         port = port * 10 + digit
         i += 1
@@ -1222,9 +1224,9 @@ fn real_full_auth(port: i64, ca: String) -> Result[void, MysqlError] {
     return Err(test_error("expected full authentication on a fresh user"))
 }
 
-fn external_check(name: String, port: i64) -> Result[void, MysqlError] {
-    if name == "real" { return real_check(port, unsafe { keel_argv(3) }) }
-    if name == "real-full-auth" { return real_full_auth(port, unsafe { keel_argv(3) }) }
+fn external_check(name: String, port: i64, ca: String) -> Result[void, MysqlError] {
+    if name == "real" { return real_check(port, ca) }
+    if name == "real-full-auth" { return real_full_auth(port, ca) }
     return external_twin(name, port)
 }
 
@@ -1284,20 +1286,22 @@ fn run_tls_close(ca: String) -> Result[void, MysqlError] {
     return Ok(void)
 }
 
-fn run_cli() -> Result[void, MysqlError] {
-    let count = unsafe { keel_argc() }
+fn run_cli(argv: Vec[String]) -> Result[void, MysqlError] {
+    let count = argv.len()
     if count == 1 { return run_loopback() }
-    let name = unsafe { keel_argv(1) }
+    let name = argv.get(1) orelse ""
     if name == "tls-abort" {
         require("provide TLS CA, certificate, and key paths", count == 5)
-        return run_tls_close(unsafe { keel_argv(2) })
+        return run_tls_close(argv.get(2) orelse "")
     }
-    return external_check(name, cli_port(unsafe { keel_argv(2) }))
+    return external_check(name, cli_port(argv.get(2) orelse ""), argv.get(3) orelse "")
 }
 
 fn main() -> i64 {
+    let argv = args()
+    defer argv.destroy()
     let before = audit()
-    run_cli() catch |error| {
+    run_cli(argv) catch |error| {
         defer error.destroy()
         println(error.message)
         return 1

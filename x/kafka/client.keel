@@ -8,6 +8,7 @@ import record_batch
 
 import std.bytes.{ByteBuffer, Bytes}
 import std.collections.{Vec}
+import std.mem.{ArenaMgr}
 import std.tls.{TlsClientConfig}
 import std.text.scan.{byte_len}
 
@@ -18,7 +19,7 @@ pub struct KafkaClient {
 }
 
 struct KafkaSession {
-    arena: usize,
+    arena: ArenaMgr,
     state: OwnedSlot[ClientState],
     client_id: String,
     tls: Option[TlsClientConfig],
@@ -143,7 +144,7 @@ impl KafkaClient {
         }
         // Initialization is private until connect returns the token.
         session.refresh(None) catch |error| { session.destroy(); return Err(error) }
-        let address = location.handle.reference.address
+        let address = location.handle.reference.address()
         unsafe { ptr_store[KafkaSession](address as i64, 0, session) }
         return Ok(KafkaClient { handle: location.handle })
     }
@@ -200,7 +201,7 @@ impl KafkaSession {
         if let Some(sequences) = state.sequences { destroy_sequences(sequences.items) }
         free_text(state.endpoint.host)
         self.state.destroy()
-        unsafe { keel_chunk_mgr_dispose(arena) }
+        arena.destroy()
     }
 
     fn guard[T](self, result: Result[T, KafkaError]) -> Result[T, KafkaError] {

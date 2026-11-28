@@ -4,7 +4,7 @@ package x.sql
 
 import std.bytes.{ByteBuffer, Bytes}
 import std.collections.{Vec}
-import std.internal.rt.{keel_bytes_commit, keel_bytes_data, keel_str_byte_at}
+import std.text.{byte_at}
 
 extern "c" fn keel_utf8_validate(bytes: *mut u8, size: usize) -> bool
 extern "c" fn keel_bytes_borrow_cstr(handle: i64, start: i64) -> String
@@ -54,7 +54,7 @@ impl Dsn {
 }
 
 fn dsn_byte(raw: String, index: i64) -> i64 {
-    return unsafe { keel_str_byte_at(raw, index) }
+    return byte_at(raw, index)
 }
 
 fn dsn_find(raw: String, start: i64, end: i64, byte: i64) -> i64 {
@@ -99,7 +99,7 @@ fn dsn_decode(raw: String, start: i64, end: i64, storage: ByteBuffer) -> Result[
         i += 1
     }
     let length = storage.len() - offset
-    let base = unsafe { keel_bytes_data(storage.runtime_handle()) }
+    let base = storage.as_mut_ptr()
     // The first word is aligned scratch for native pointer arithmetic.
     let text_ptr = unsafe {
         let pointer = base as *mut *mut u8
@@ -267,7 +267,7 @@ pub fn parse_dsn(raw: String) -> Result[Dsn, DsnErr] {
     // fixed fields and keep all borrowed strings stable throughout parsing.
     let size = raw.len.checked_add(15) orelse { return Err(DsnErr.OutOfMemory) }
     let storage = Bytes.owned_with_capacity(size) catch |_| { return Err(DsnErr.OutOfMemory) }
-    unsafe { keel_bytes_commit(storage.runtime_handle(), 8) }
+    storage.set_len(8)
     let params = Vec[DsnParam].try_owned_with_capacity(count) orelse {
         storage.destroy()
         return Err(DsnErr.OutOfMemory)

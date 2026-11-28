@@ -6,10 +6,9 @@ import types
 
 import std.bytes.{Bytes, ByteBuffer}
 import std.collections.{Vec}
-import std.internal.rt.{ManagedRef, keel_borrow_write_begin_ref, keel_borrow_write_end, keel_chunk_mgr_alloc,
-    keel_chunk_validate, keel_str_address}
+import std.mem.{ArenaMgr, ArenaRef}
 import std.net.{TcpStream, NetErr}
-import std.text.scan.{byte_len}
+import std.text.{byte_address, byte_len}
 import std.tls.{TlsClientConfig, TlsStream, TlsErr}
 
 fn kafka_max_frame() -> i64 { return 67108864 }
@@ -160,42 +159,37 @@ fn finish_name(bytes: ByteBuffer) -> Result[String, KafkaError] {
 
 fn free_text(text: String) -> void {
     if text == "" { return }
-    let address = unsafe { keel_str_address(text) }
+    let address = byte_address(text)
     let owner = unsafe { ptr_load[i64](address - 8, 0) }
     unsafe { keel_bytes_destroy(owner) }
 }
 
 // The runtime index checks a token's generation before touching its chunk.
 struct KafkaClientHandle {
-    reference: ManagedRef,
+    reference: ArenaRef[KafkaSession],
 }
 
 struct KafkaClientLocation {
-    arena: usize,
+    arena: ArenaMgr,
     handle: KafkaClientHandle,
 }
 
-pub extern "c" fn keel_chunk_mgr_create(bytes: i64) -> usize
-pub extern "c" fn keel_chunk_mgr_dispose(handle: usize) -> void
-
 fn allocate_client() -> Result[KafkaClientLocation, KafkaError] {
     let size = sizeof[KafkaSession]()
-    let arena = unsafe { keel_chunk_mgr_create(size + 1024) }
-    if arena == 0 { return Err(memory()) }
-    let reference = unsafe { keel_chunk_mgr_alloc(arena, size as usize) }
-    if reference.address == 0 {
-        unsafe { keel_chunk_mgr_dispose(arena) }
+    let arena = ArenaMgr.try_create(size + 1024) orelse { return Err(memory()) }
+    let reference = ArenaRef[KafkaSession].try_alloc(arena) orelse {
+        arena.destroy()
         return Err(memory())
     }
     return Ok(KafkaClientLocation { arena: arena, handle: KafkaClientHandle { reference: reference } })
 }
 
 impl KafkaClientHandle {
-    fn valid(self) -> bool { return unsafe { keel_chunk_validate(self.reference) } }
+    fn valid(self) -> bool { return self.reference.is_valid() }
 
     fn acquire(self) -> Result[KafkaSession, KafkaError] {
-        if unsafe { keel_borrow_write_begin_ref(self.reference) } {
-            return Ok(unsafe { ptr_load[KafkaSession](self.reference.address as i64, 0) })
+        if self.reference.try_borrow_write() {
+            return Ok(unsafe { ptr_load[KafkaSession](self.reference.address() as i64, 0) })
         }
         if self.valid() {
             return Err(kafka_error(KafkaErrorKind.Busy, "Kafka session is busy"))
@@ -204,7 +198,7 @@ impl KafkaClientHandle {
     }
 
     // A successful borrow pins the chunk through I/O and teardown.
-    fn release(self) -> void { unsafe { keel_borrow_write_end(self.reference.address) } }
+    fn release(self) -> void { self.reference.end_borrow_write() }
 }
 
 // Fallible, reclaimable interior storage for serialized Kafka sessions.
@@ -341,7 +335,7 @@ impl KafkaWireReader {
         let size = try self.size(compact, 2)
         let start = try self.take(size)
         if size != byte_len(value) { return Ok(false) }
-        let address = unsafe { keel_str_address(value) }
+        let address = byte_address(value)
         for index in 0..size {
             if self.data.at(start + index) != Some(unsafe { ptr_load[u8](address, index) }) {
                 return Ok(false)

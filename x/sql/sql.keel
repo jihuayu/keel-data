@@ -8,6 +8,8 @@ import pool
 import pool_slots
 import retry
 
+import std.text.{byte_at}
+
 fn query_ident_start(ch: i64) -> bool {
     return (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95
 }
@@ -33,7 +35,7 @@ pub enum DbErr {
 }
 
 fn query_byte(statement: String, pos: i64) -> i64 {
-    return unsafe { keel_str_byte_at(statement, pos) }
+    return byte_at(statement, pos)
 }
 
 fn query_space(ch: i64) -> bool {

@@ -8,8 +8,7 @@ import rows
 
 import std.bytes.{BytesErr}
 import std.encoding.{ByteString}
-import std.text.{starts_with}
-import std.internal.rt.{byte_slice_raw}
+import std.text.{byte_slice, starts_with}
 
 pub struct PgConnectSpec {
     pub host: String,
@@ -124,7 +123,7 @@ impl PgConnectSpec {
                 if byte == 61 || pg_dsn_space(byte) { break }
                 pos += 1
             }
-            let key = byte_slice_raw(raw, start, pos)
+            let key = byte_slice(raw, start, pos)
             pos = pg_dsn_skip_space(input, pos)
             if input.at(pos) != Some(61 as u8) { return Err(pg_protocol("DSN keyword requires '='")) }
             pos = pg_dsn_skip_space(input, pos + 1)

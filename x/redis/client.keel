@@ -7,8 +7,7 @@ import resp
 import std.bytes.{Bytes, ByteBuffer}
 import std.collections.{Vec}
 import std.encoding.{ByteString}
-import std.internal.rt.{ManagedRef, keel_chunk_mgr_alloc, keel_chunk_validate}
-import std.mem.{ArenaMgr, UnsafeCell}
+import std.mem.{ArenaMgr, ArenaRef, UnsafeCell}
 import std.net.{TcpStream}
 import std.tls.{TlsClientConfig, TlsStream}
 
@@ -87,11 +86,8 @@ impl RedisReplies {
 // close the connection. A complete server error leaves it synchronized.
 // Copies borrow the same connection. Close releases its storage and
 // invalidates all copies.
-extern "c" fn keel_chunk_mgr_create(bytes: i64) -> usize
-extern "c" fn keel_chunk_mgr_dispose(handle: usize) -> void
-
 pub struct RedisClient {
-    reference: ManagedRef,
+    reference: ArenaRef[usize],
     arena: ArenaMgr,
     reader: RedisReader,
     state: UnsafeCell[RedisClientState],
@@ -107,21 +103,14 @@ struct RedisClientState {
 
 impl RedisClient {
     fn from_wire(wire: RedisWire) -> Result[RedisClient, RedisErr] {
-        let handle = unsafe { keel_chunk_mgr_create(4096) }
-        if handle == 0 {
+        let arena = ArenaMgr.try_create(4096) orelse {
             wire.close()
             return Err(RedisErr.OutOfMemory)
         }
-        let reference = unsafe { keel_chunk_mgr_alloc(handle, sizeof[usize]() as usize) }
-        if reference.address == 0 {
-            unsafe { keel_chunk_mgr_dispose(handle) }
+        let reference = ArenaRef[usize].try_alloc(arena) orelse {
+            arena.destroy()
             wire.close()
             return Err(RedisErr.OutOfMemory)
-        }
-        let address = reference.address as i64
-        let arena = unsafe {
-            ptr_store[usize](address, 0, handle)
-            ptr_load[ArenaMgr](address, 0)
         }
         let initial = RedisClientState {
             wire: Some(wire), pushes: None, push_bytes: 0, push_aggregates: 0, changes_session: false,
@@ -148,7 +137,7 @@ impl RedisClient {
         return RedisClient.from_wire(RedisWire.Tls(tls))
     }
 
-    pub fn is_open(self) -> bool { return unsafe { keel_chunk_validate(self.reference) } }
+    pub fn is_open(self) -> bool { return self.reference.is_valid() }
 
     fn reusable(self) -> bool {
         if !self.is_open() { return false }

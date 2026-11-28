@@ -10,7 +10,7 @@ import client
 
 import std.net.{NetErr}
 import std.bytes.{ByteBuffer}
-import std.internal.rt.{keel_str_byte_at}
+import std.text.{byte_at}
 
 pub enum PgIsolationLevel {
     Default,
@@ -115,7 +115,7 @@ fn pg_quoted_text(bytes: ByteBuffer, prefix: String, name: String) -> Result[PgO
     try pg_put(bytes, 34)
     let mut i = 0
     while i < name.len {
-        let byte = unsafe { keel_str_byte_at(name, i) } as u8
+        let byte = byte_at(name, i) as u8
         if byte == 34 { try pg_put(bytes, byte) }
         try pg_put(bytes, byte)
         i += 1

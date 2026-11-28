@@ -8,9 +8,7 @@ import auth
 import stmt
 
 import std.bytes.{ByteBuffer}
-import std.internal.rt.{ManagedRef, keel_chunk_mgr_alloc, keel_chunk_validate,
-    keel_borrow_write_begin_ref, keel_borrow_write_end}
-import std.mem.{ArenaMgr, UnsafeCell}
+import std.mem.{ArenaMgr, ArenaRef, UnsafeCell}
 import std.net.{TcpStream}
 import std.tls.{TlsClientConfig, TlsStream, TlsErr}
 
@@ -36,11 +34,8 @@ struct MysqlConn {
 // arena memory. A write borrow pins the whole chunk and serializes access to
 // the session and its packet sequence, including while a command suspends.
 struct MysqlSessionSlot {
-    reference: ManagedRef,
+    reference: ArenaRef[MysqlConn],
 }
-
-pub extern "c" fn keel_chunk_mgr_create(bytes: i64) -> usize
-pub extern "c" fn keel_chunk_mgr_dispose(handle: usize) -> void
 
 impl MysqlSessionSlot {
     fn acquire(self) -> Result[MysqlConn, MysqlError] {
@@ -53,15 +48,15 @@ impl MysqlSessionSlot {
     }
 
     fn borrow(self) -> Result[MysqlConn, MysqlError] {
-        if unsafe { keel_borrow_write_begin_ref(self.reference) } { return Ok(self.load()) }
-        if unsafe { keel_chunk_validate(self.reference) } { return Err(mysql_busy()) }
+        if self.reference.try_borrow_write() { return Ok(self.load()) }
+        if self.reference.is_valid() { return Err(mysql_busy()) }
         return Err(mysql_closed())
     }
 
-    fn release(self) -> void { unsafe { keel_borrow_write_end(self.reference.address) } }
+    fn release(self) -> void { self.reference.end_borrow_write() }
 
     // Only the unpublished owner or a caller holding the borrow may load.
-    fn load(self) -> MysqlConn { return unsafe { ptr_load[MysqlConn](self.reference.address as i64, 0) } }
+    fn load(self) -> MysqlConn { return unsafe { ptr_load[MysqlConn](self.reference.address() as i64, 0) } }
 }
 
 // Client and statement copies share a generation. Close invalidates all of
@@ -71,21 +66,12 @@ pub struct MysqlClient {
 }
 
 fn mysql_connection(tcp: TcpStream, limit: i64) -> Result[MysqlSessionSlot, MysqlError] {
-    let handle = unsafe { keel_chunk_mgr_create(4096) }
-    if handle == 0 { return Err(mysql_memory()) }
-    let reference = unsafe { keel_chunk_mgr_alloc(handle, sizeof[MysqlConn]() as usize) }
-    if reference.address == 0 {
-        unsafe { keel_chunk_mgr_dispose(handle) }
+    let arena = ArenaMgr.try_create(4096) orelse { return Err(mysql_memory()) }
+    let reference = ArenaRef[MysqlConn].try_alloc(arena) orelse {
+        arena.destroy()
         return Err(mysql_memory())
     }
-
-    // ArenaMgr is the runtime's one-word memory evidence value. The
-    // checked constructor has already allocated a chunk for both cells.
-    let address = reference.address as i64
-    let arena = unsafe {
-        ptr_store[i64](address, 0, handle as i64)
-        ptr_load[ArenaMgr](address, 0)
-    }
+    let address = reference.address() as i64
     with (mem: arena) {
         let session = MysqlSession { wire: Some(MysqlWire.Tcp(tcp)), status: 0, statements: None, stmt_clock: 0, stream: None, stream_generation: 0 }
         let conn = MysqlConn {
@@ -126,7 +112,7 @@ impl MysqlClient {
 
     pub fn is_open(self) -> bool {
         let slot = self.slot orelse { return false }
-        return unsafe { keel_chunk_validate(slot.reference) }
+        return slot.reference.is_valid()
     }
 
     pub fn transaction_status(self) -> MysqlTxStatus {

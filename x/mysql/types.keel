@@ -3,7 +3,7 @@
 package x.mysql
 
 import std.bytes.{ByteBuffer, Bytes}
-import std.internal.rt.{keel_bytes_data, keel_bytes_commit, string_base}
+import std.text.{byte_address}
 import std.net.{NetErr}
 import std.tls.{TlsErr}
 
@@ -135,16 +135,16 @@ fn mysql_text_view(bytes: ByteBuffer) -> Result[Option[String], MysqlError] {
     if unsafe { keel_bytes_valid_text(handle) } == 0 { return Ok(None) }
     let length = bytes.len()
     bytes.push_byte(0) catch |_| { return Err(mysql_memory()) }
-    unsafe { keel_bytes_commit(handle, length) }
-    let text = unsafe { strchr(keel_bytes_data(handle), first as i32) }
+    bytes.set_len(length)
+    let text = unsafe { strchr(bytes.as_mut_ptr(), first as i32) }
     return Ok(Some(text))
 }
 
 const MYSQL_STORAGE_PREFIX: i64 = 16
 
 fn mysql_storage_data(bytes: ByteBuffer) -> i64 {
-    let data = unsafe { keel_bytes_data(bytes.runtime_handle()) }
-    return string_base(unsafe { strchr(data, 0) }) + MYSQL_STORAGE_PREFIX
+    let data = bytes.as_mut_ptr()
+    return byte_address(unsafe { strchr(data, 0) }) + MYSQL_STORAGE_PREFIX
 }
 
 struct MysqlList[T] {
@@ -159,7 +159,7 @@ impl[T] MysqlList[T] {
             bytes.destroy()
             return Err(mysql_memory())
         }
-        unsafe { keel_bytes_commit(bytes.runtime_handle(), MYSQL_STORAGE_PREFIX) }
+        bytes.set_len(MYSQL_STORAGE_PREFIX)
         return Ok(MysqlList[T] { bytes: bytes })
     }
 
@@ -178,10 +178,8 @@ impl[T] MysqlList[T] {
         let stride = sizeof[T]()
         self.bytes.reserve(stride) catch |_| { return Err(mysql_memory()) }
         let index = self.len()
-        unsafe {
-            ptr_store[T](mysql_storage_data(self.bytes), index, value)
-            keel_bytes_commit(self.bytes.runtime_handle(), MYSQL_STORAGE_PREFIX + (index + 1) * stride)
-        }
+        unsafe { ptr_store[T](mysql_storage_data(self.bytes), index, value) }
+        self.bytes.set_len(MYSQL_STORAGE_PREFIX + (index + 1) * stride)
         return Ok(void)
     }
 

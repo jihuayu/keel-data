@@ -6,7 +6,7 @@ import types
 import wire
 
 import std.bytes.{ByteBuffer}
-import std.internal.rt.{keel_bytes_data, keel_bytes_commit, keel_str_address}
+import std.text.{byte_address}
 
 extern "c" fn dlopen(name: String, mode: i32) -> i64
 extern "c" fn dlsym(module: i64, name: String) -> i64
@@ -147,7 +147,7 @@ type SizePointer = *mut usize
 type WordPointer = *mut i64
 
 fn data(bytes: ByteBuffer) -> *mut u8 {
-    return unsafe { keel_bytes_data(bytes.runtime_handle()) }
+    return bytes.as_mut_ptr()
 }
 
 // Reinterpret a pointer through aligned native storage before applying a byte offset.
@@ -160,7 +160,7 @@ fn advance(base: *mut u8, offset: i64, slot: ByteBuffer) -> *mut u8 {
 }
 
 fn commit_bytes(bytes: ByteBuffer, count: i64) -> void {
-    unsafe { keel_bytes_commit(bytes.runtime_handle(), count) }
+    bytes.set_len(count)
 }
 
 pub fn kafka_compress(codec: KafkaCompression, input: ByteBuffer) -> Result[ByteBuffer, KafkaError] {
@@ -391,7 +391,7 @@ fn gzip_run(module: i64, input: ByteBuffer, out: ByteBuffer, read: bool) -> Resu
     let finish = try symbol(module, if read { "inflateEnd" } else { "deflateEnd" })
     // zlib checks the major version and the native z_stream size. A resolved
     // function pointer takes a C string address, regardless of Keel's String ABI.
-    let version = unsafe { keel_str_address("1") }
+    let version = byte_address("1")
     let status = if read {
         let init = try symbol(module, "inflateInit2_")
         foreign4[ZStreamPointer, i32, i64, i32, i32](init, slot, stream, 31, version, sizeof[ZStream]() as i32)

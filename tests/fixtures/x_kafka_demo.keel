@@ -4,9 +4,9 @@ import x.kafka
 import std.bytes.{Bytes, ByteBuffer}
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
-import std.internal.rt.{keel_argc, keel_argv}
 import std.mem.{ArenaMgr, UnsafeCell}
 import std.net.{TcpListener, TcpStream, NetErr}
+import std.os.{args}
 import std.tls.{TlsClientConfig}
 import std.sync.{Channel}
 import std.task.{TaskMgr, monotonic_now_ns}
@@ -1243,14 +1243,16 @@ fn command_port(text: String) -> i64 {
 }
 
 fn main() -> i64 {
+    let argv = args()
+    defer argv.destroy()
     let bytes = unsafe { keel_rt_audit_live_bytes() }
     let handles = unsafe { keel_rt_audit_live_handles() }
-    if unsafe { keel_argc() } > 2 {
-        let port = command_port(unsafe { keel_argv(1) })
-        let mode = unsafe { keel_argv(2) }
+    if argv.len() > 2 {
+        let port = command_port(argv.get(1) orelse "")
+        let mode = argv.get(2) orelse ""
         if mode == "tls-reroute" {
-            let ca = unsafe { keel_argv(3) }
-            let name = if unsafe { keel_argc() } > 4 { unsafe { keel_argv(4) } } else { "localhost" }
+            let ca = argv.get(3) orelse ""
+            let name = argv.get(4) orelse "localhost"
             tls_reroute_fixture(port, ca, name) catch |error| { require(false, error.message) }
         } else if mode == "truncated" {
             match run_case(port, "metadata") {
