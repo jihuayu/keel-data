@@ -35,6 +35,9 @@ fn test_redaction() -> void {
         "SELECT '?', ?, ?, ?, ?, ?, ?, ? FROM café")
     assert_eq(redact_sql("SELECT $$dollar secret$$, $pg$hidden$pg$, N'pass', X'0abc'"),
         "SELECT ?, ?, N'?', X'?'")
+    assert_eq(redact_sql("SELECT auth, identified FROM users"), "SELECT auth, identified FROM users")
+    assert_eq(redact_sql("ALTER USER alice IDENTIFIED WITH plugin AS private"), "ALTER USER alice IDENTIFIED ?")
+    assert_eq(redact_sql("SELECT $1::int, $ns::bind(private-data), :ordinary"), "SELECT ?::int, ?, ?")
     assert_eq(redact_sql("SELECT password FROM café WHERE password = clear AND token:xyz"),
         "SELECT password FROM café WHERE password = ? AND token:?")
     assert_eq(redact_sql("SELECT /* private */ 1 -- private\nFROM café"), "SELECT /* ? */ ? -- ?\nFROM café")

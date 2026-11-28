@@ -33,8 +33,9 @@ fn hook_match(sql: SqlRedactInput, start: i64, end: i64, keyword: String) -> boo
 }
 
 fn hook_sensitive(sql: SqlRedactInput, start: i64, end: i64) -> bool {
-    for name in ["PASSWORD", "PASSWD", "TOKEN", "SECRET", "API_KEY", "ACCESS_TOKEN", "REFRESH_TOKEN",
-                 "CREDENTIALS", "DSN", "REQUIREPASS", "MASTERAUTH", "SECRET_KEY", "CLIENT_SECRET"] {
+    for name in ["PASSWORD", "PASSWD", "PWD", "TOKEN", "SECRET", "API_KEY", "APIKEY", "AUTH_TOKEN",
+                 "ACCESS_TOKEN", "ACCESSTOKEN", "REFRESH_TOKEN", "REFRESHTOKEN", "CREDENTIALS", "DSN",
+                 "REQUIREPASS", "MASTERAUTH", "SECRET_KEY", "PRIVATE_KEY", "CLIENT_SECRET", "CLIENTSECRET"] {
         if hook_match(sql, start, end, name) { return true }
     }
     return false
@@ -127,10 +128,27 @@ fn hook_uri_end(sql: SqlRedactInput, mut at: i64) -> i64 {
     return at
 }
 
+fn hook_named_bind_end(sql: SqlRedactInput, mut at: i64) -> i64 {
+    // SQLite accepts Tcl-style namespace components and an optional suffix.
+    while sql.at(at) == 58 && sql.at(at + 1) == 58 && hook_word(sql.at(at + 2)) {
+        at += 2
+        while hook_word(sql.at(at)) { at += 1 }
+    }
+    if sql.at(at) == 40 {
+        at += 1
+        while at < sql.length && sql.at(at) != 41 { at += 1 }
+        if at < sql.length { at += 1 }
+    }
+    return at
+}
+
 fn hook_redact(out: ByteBuffer, sql: SqlRedactInput, numbers: bool) -> Result[void, BytesErr] {
     let mut at = 0
     let mut sensitive_key = false
     let mut sensitive_value = false
+    let mut first_token = true
+    let mut account_verb = false
+    let mut account_ddl = false
     while at < sql.length {
         let start = at
         let ch = sql.at(at)
@@ -148,6 +166,13 @@ fn hook_redact(out: ByteBuffer, sql: SqlRedactInput, numbers: bool) -> Result[vo
             at = hook_comment_end(sql, start)
             try out.append_str("/* ? */")
             continue
+        }
+        let first = first_token
+        let expect_account = account_verb
+        if ch > 32 {
+            first_token = ch == 59
+            account_verb = false
+            if first_token { account_ddl = false }
         }
         if ch == 39 || ch == 34 || ch == 96 || ch == 91 {
             let quote = if ch == 91 { 93 } else { ch }
@@ -171,8 +196,8 @@ fn hook_redact(out: ByteBuffer, sql: SqlRedactInput, numbers: bool) -> Result[vo
         if ch == 36 || ch == 63 || ch == 64 || (ch == 58 && sql.at(start - 1) != 58) {
             if ch == 63 || hook_word(next) || (ch == 36 && next == 36) {
                 while hook_word(sql.at(at)) { at += 1 }
-                if ch == 36 && !hook_digit(next) && sql.at(at) == 36 {
-                    at = hook_dollar_end(sql, start, at)
+                if ch == 36 && !hook_digit(next) {
+                    at = if sql.at(at) == 36 { hook_dollar_end(sql, start, at) } else { hook_named_bind_end(sql, at) }
                 }
                 try out.append_str("?")
                 sensitive_key = false
@@ -210,7 +235,12 @@ fn hook_redact(out: ByteBuffer, sql: SqlRedactInput, numbers: bool) -> Result[vo
                 try out.append_str("?")
                 continue
             }
-            if hook_match(sql, start, at, "AUTH") || hook_match(sql, start, at, "IDENTIFIED") {
+            account_verb = first && (hook_match(sql, start, at, "ALTER") || hook_match(sql, start, at, "CREATE"))
+            if expect_account {
+                account_ddl = hook_match(sql, start, at, "USER") || hook_match(sql, start, at, "ROLE")
+            }
+            if (first && hook_match(sql, start, at, "AUTH")) ||
+                (account_ddl && hook_match(sql, start, at, "IDENTIFIED")) {
                 try hook_copy(out, sql, start, at)
                 return out.append_str(" ?")
             }
