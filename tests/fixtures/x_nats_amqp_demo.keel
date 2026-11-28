@@ -5,6 +5,7 @@ import x.amqp
 
 import std.bytes.{Bytes, ByteBuffer}
 import std.fmt.{fmt_i64}
+import std.io.{Reactor}
 import std.net.{TcpStream, NetErr, tcp_listen_loopback}
 import std.sync.{Channel}
 import std.task.{TaskMgr, monotonic_now_ns}
@@ -360,6 +361,8 @@ fn main() -> i64 {
     amqp_pending_header(amqp_port) catch |_| { mq_require(false, "AMQP pending header fixture") }
     amqp_pending_pop(amqp_port) catch |_| { mq_require(false, "AMQP pending pop fixture") }
     amqp_pending_forget(amqp_port) catch |_| { mq_require(false, "AMQP pending forget fixture") }
+    amqp_heartbeat_timeout(amqp_port) catch |_| { mq_require(false, "AMQP heartbeat timeout fixture") }
+    amqp_heartbeat_check_timeout(amqp_port) catch |_| { mq_require(false, "AMQP heartbeat check fixture") }
     mq_require(manager.join(monotonic_now_ns() + 5000000000) && manager.completed() == 2, "join AMQP mock")
     println("x.amqp PASS")
     return 0
@@ -430,6 +433,10 @@ fn mq_amqp_expect(stream: TcpStream, channel: u64, class_id: u64, method: u64) -
 }
 
 fn amqp_mock_handshake(stream: TcpStream) -> Result[void, NetErr] {
+    return amqp_mock_handshake_with(stream, 15)
+}
+
+fn amqp_mock_handshake_with(stream: TcpStream, heartbeat: u64) -> Result[void, NetErr] {
     let protocol = try mq_exact(stream, 8)
     defer protocol.destroy()
     mq_require(mq_word(protocol, 0, 8) == 0x414d515000000901, "AMQP protocol header")
@@ -458,12 +465,12 @@ fn amqp_mock_handshake(stream: TcpStream) -> Result[void, NetErr] {
     defer tune.destroy()
     mq_number(tune, 7, 2)
     mq_number(tune, 4096, 4)
-    mq_number(tune, 15, 2)
+    mq_number(tune, heartbeat, 2)
     try mq_frame(stream, 1, 0, tune)
     let tune_ok = try mq_amqp_expect(stream, 0, 10, 31)
     defer tune_ok.destroy()
     mq_require(tune_ok.len() == 12 && mq_word(tune_ok, 4, 2) == 7 && mq_word(tune_ok, 6, 4) == 4096 &&
-        mq_word(tune_ok, 10, 2) == 15, "AMQP Tune-Ok limits")
+        mq_word(tune_ok, 10, 2) == heartbeat, "AMQP Tune-Ok limits")
     let opened = try mq_amqp_expect(stream, 0, 10, 40)
     defer opened.destroy()
     let vhost = mq_amqp_method(10, 40)
@@ -757,6 +764,13 @@ fn amqp_mock_pending_forget(stream: TcpStream) -> Result[void, NetErr] {
     return amqp_mock_close(stream)
 }
 
+fn amqp_mock_heartbeat_timeout(stream: TcpStream) -> Result[void, NetErr] {
+    let eof = stream.recv_owned_bytes(1) catch |_| { return Ok(void) }
+    defer eof.destroy()
+    mq_require(eof.is_empty(), "AMQP heartbeat timeout client closed cleanly")
+    return Ok(void)
+}
+
 fn amqp_mock_bad(stream: TcpStream, mode: i64) -> Result[void, NetErr] {
     let out = mq_bytes("")
     defer out.destroy()
@@ -795,19 +809,22 @@ fn amqp_mock(port: Channel) -> Result[void, NetErr] {
     let mut listener = try tcp_listen_loopback()
     defer listener.close()
     port.send(listener.port) catch |_| { return Err(NetErr.IoFailed) }
-    for mode in 0..11 {
+    for mode in 0..13 {
         let mut stream = try listener.accept()
         defer stream.close()
         if mode == 6 {
             try amqp_mock_reject_start_ok(stream)
             continue
         }
-        try amqp_mock_handshake(stream)
+        if mode == 11 || mode == 12 { try amqp_mock_handshake_with(stream, 1) }
+        else { try amqp_mock_handshake(stream) }
         if mode == 0 { try amqp_mock_events(stream) }
         else if mode == 7 { try amqp_mock_cancel(stream) }
         else if mode == 8 { try amqp_mock_pending_header(stream) }
         else if mode == 9 { try amqp_mock_pending_pop(stream) }
         else if mode == 10 { try amqp_mock_pending_forget(stream) }
+        else if mode == 11 { try amqp_mock_heartbeat_timeout(stream) }
+        else if mode == 12 { try amqp_mock_heartbeat_timeout(stream) }
         else { try amqp_mock_bad(stream, mode) }
     }
     return Ok(void)
@@ -997,5 +1014,48 @@ fn amqp_pending_forget(port: i64) -> Result[void, AmqpError] {
     }
     try client.channel_close(1)
     try client.close()
+    return Ok(void)
+}
+
+fn amqp_heartbeat_timeout(port: i64) -> Result[void, AmqpError] {
+    let mut config = AmqpConfig.create("alice", "pwd", "/fixture")
+    config.heartbeat_secs = 1
+    let mut client = try AmqpClient.connect("127.0.0.1", port, config)
+    defer client.destroy()
+    mq_require(client.heartbeat_secs() == 1, "AMQP heartbeat interval negotiated")
+    let started = monotonic_now_ns()
+    match client.next_delivery() {
+        Ok(delivery) => { delivery.destroy(); mq_require(false, "silent AMQP peer kept the connection alive") },
+        Err(error) => {
+            match error {
+                AmqpError.HeartbeatTimeout => {},
+                _ => { mq_require(false, "unexpected AMQP heartbeat timeout error") },
+            }
+        },
+    }
+    let elapsed = monotonic_now_ns() - started
+    mq_require(elapsed >= 1500000000 && elapsed < 8000000000, "AMQP heartbeat timeout used the liveness window")
+    mq_require(!client.is_open(), "AMQP heartbeat timeout closed connection")
+    return Ok(void)
+}
+
+fn amqp_heartbeat_check_timeout(port: i64) -> Result[void, AmqpError] {
+    let mut config = AmqpConfig.create("alice", "pwd", "/fixture")
+    config.heartbeat_secs = 1
+    let mut client = try AmqpClient.connect("127.0.0.1", port, config)
+    defer client.destroy()
+    let reactor = Reactor.create()
+    defer reactor.destroy()
+    reactor.sleep_ns(2100000000) catch |_| { mq_require(false, "AMQP heartbeat wait") }
+    match client.heartbeat() {
+        Ok(_) => { mq_require(false, "AMQP heartbeat ignored stale inbound liveness") },
+        Err(error) => {
+            match error {
+                AmqpError.HeartbeatTimeout => {},
+                _ => { mq_require(false, "unexpected AMQP heartbeat check error") },
+            }
+        },
+    }
+    mq_require(!client.is_open(), "AMQP heartbeat check closed dead connection")
     return Ok(void)
 }

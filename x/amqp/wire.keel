@@ -3,9 +3,13 @@
 package x.amqp
 
 import std.bytes.{Bytes, ByteBuffer}
-import std.net.{TcpStream}
+import std.net.{TcpStream, NetErr}
 import std.task.{monotonic_now_ns}
 import std.text.scan.{byte_len}
+
+extern "c" fn keel_default_reactor() -> i64
+extern "c" fn keel_cancel_current() -> i64
+extern "c" fn keel_reactor_wait_fd(reactor: i64, fd: i64, events: i64, cancel: i64, deadline_ns: u64) -> i32
 
 struct AmqpFrame {
     kind: i64,
@@ -29,6 +33,7 @@ struct AmqpWire {
     frame_max: i64,
     heartbeat_secs: i64,
     last_write_ns: i64,
+    last_read_ns: i64,
 }
 
 fn amqp_buffer(size: i64) -> Result[ByteBuffer, AmqpError] {
@@ -150,39 +155,64 @@ impl AmqpWire {
         return self.send(out)
     }
 
+    fn inbound_deadline_ns(self) -> i64 {
+        return self.last_read_ns + self.heartbeat_secs * 2000000000
+    }
+
+    fn check_inbound_liveness(self) -> Result[void, AmqpError] {
+        if self.heartbeat_secs == 0 || monotonic_now_ns() < self.inbound_deadline_ns() { return Ok(void) }
+        return Err(AmqpError.HeartbeatTimeout)
+    }
+
+    fn wait_readable(self) -> Result[void, AmqpError] {
+        try self.check_inbound_liveness()
+        let reactor = unsafe { keel_default_reactor() }
+        if reactor == 0 { return Err(AmqpError.Network(NetErr.IoFailed)) }
+        let ready = unsafe {
+            keel_reactor_wait_fd(reactor, self.stream.fd, 1, keel_cancel_current(), self.inbound_deadline_ns() as u64)
+        }
+        if ready == 0 { return Ok(void) }
+        if ready == 9 { return Err(AmqpError.HeartbeatTimeout) }
+        return Err(AmqpError.Network(NetErr.IoFailed))
+    }
+
     fn heartbeat(mut self) -> Result[void, AmqpError] {
         if self.heartbeat_secs == 0 { return Ok(void) }
+        try self.check_inbound_liveness()
         let data = try amqp_buffer(0)
         defer data.destroy()
         return self.send_frame(8, 0, data)
     }
 
     fn maybe_heartbeat(mut self) -> Result[void, AmqpError] {
+        if self.heartbeat_secs > 0 { try self.check_inbound_liveness() }
         if self.heartbeat_secs > 0 && monotonic_now_ns() - self.last_write_ns >= self.heartbeat_secs * 500000000 {
             return self.heartbeat()
         }
         return Ok(void)
     }
 
-    fn recv_into(self, out: ByteBuffer, size: i64) -> Result[void, AmqpError] {
+    fn recv_into(mut self, out: ByteBuffer, size: i64) -> Result[void, AmqpError] {
         while out.len() < size {
+            if self.heartbeat_secs > 0 { try self.wait_readable() }
             let remaining = size - out.len()
             let chunk = self.stream.recv_owned_bytes(if remaining > 65536 { 65536 } else { remaining })
                 catch |e| { return Err(AmqpError.Network(e)) }
             defer chunk.destroy()
             if chunk.is_empty() { return Err(AmqpError.Closed) }
+            self.last_read_ns = monotonic_now_ns()
             try amqp_append(out, chunk)
         }
         return Ok(void)
     }
 
-    fn recv(self, count: i64) -> Result[ByteBuffer, AmqpError] {
+    fn recv(mut self, count: i64) -> Result[ByteBuffer, AmqpError] {
         let out = try amqp_buffer(0)
         self.recv_into(out, count) catch |e| { out.destroy(); return Err(e) }
         return Ok(out)
     }
 
-    fn read_frame(self) -> Result[AmqpFrame, AmqpError] {
+    fn read_frame(mut self) -> Result[AmqpFrame, AmqpError] {
         let prefix = try self.recv(7)
         defer prefix.destroy()
         let kind = amqp_word(prefix, 0, 1) as i64

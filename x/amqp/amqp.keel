@@ -23,6 +23,7 @@ pub enum AmqpError {
     ChannelClosed(u16),
     ChannelPaused(u16),
     ConsumerCancelled(String),
+    HeartbeatTimeout,
     DeliveryLimit,
     OutOfMemory,
 }
@@ -103,7 +104,10 @@ impl AmqpClient {
             return Err(AmqpError.Network(e))
         }
         let mut client = AmqpClient {
-            wire: AmqpWire { stream: stream, frame_max: config.frame_max, heartbeat_secs: 0, last_write_ns: monotonic_now_ns() },
+            wire: AmqpWire {
+                stream: stream, frame_max: config.frame_max, heartbeat_secs: 0,
+                last_write_ns: monotonic_now_ns(), last_read_ns: monotonic_now_ns(),
+            },
             channel_max: 0, channels: channels, pending: pending, pending_bytes: 0,
             max_message_bytes: config.max_message_bytes, max_pending_bytes: config.max_pending_bytes,
             max_pending_events: config.max_pending_events,
