@@ -1,6 +1,6 @@
 //! Exact SQL values and unified driver scanning.
 
-import x.sql.{Decimal, DecimalErr, DecimalRounding, Date, Time, Timestamp, TemporalErr}
+import x.sql.{Decimal, DecimalErr, DecimalRounding, Date, Time, Timestamp, TemporalErr, Uuid, UuidErr}
 import std.text.{repeat}
 
 fn decimal(text: String) -> Decimal {
@@ -123,8 +123,50 @@ fn check_temporal() -> Result[void, TemporalErr] {
     return Ok(void)
 }
 
+fn check_uuid() -> Result[void, UuidErr] {
+    let random = try Uuid.v4()
+    assert(random.version() == 4 && random.variant() == 2 && random.timestamp_ms() == None)
+    assert((try Uuid.parse(random.to_string())).eq(random))
+    let bytes = try random.to_bytes()
+    defer bytes.destroy()
+    assert(bytes.len() == 16 && ((bytes.at(6) orelse 0) >> 4) == 4 && ((bytes.at(8) orelse 0) >> 6) == 2)
+    assert((try Uuid.from_bytes(bytes)).eq(random))
+
+    let known = try Uuid.parse("00112233-4455-6677-8899-AABBCCDDEEFF")
+    assert(known.to_string() == "00112233-4455-6677-8899-aabbccddeeff")
+    assert((try Uuid.parse("00112233445566778899aabbccddeeff")).eq(known))
+    let known_bytes = try known.to_bytes()
+    defer known_bytes.destroy()
+    assert(known_bytes.at(0) == Some(0 as u8) && known_bytes.at(15) == Some(255 as u8))
+    assert(Uuid.nil().is_nil() && !known.is_nil())
+
+    let first = try Uuid.v7_at(0x010203040506)
+    let next = try Uuid.v7_at(0x010203040507)
+    assert(first.timestamp_ms() == Some(0x010203040506) && next.version() == 7 && first.variant() == 2)
+    assert(first.cmp(next) < 0)
+    let ordered = try first.to_bytes()
+    defer ordered.destroy()
+    assert(ordered.at(0) == Some(1 as u8) && ordered.at(5) == Some(6 as u8))
+    let mut live = try Uuid.v7()
+    let mut i = 0
+    while i < 64 {
+        let generated = try Uuid.v7()
+        assert(live.cmp(generated) < 0)
+        live = generated
+        i += 1
+    }
+    assert(live.timestamp_ms() != None)
+    assert(match Uuid.v7_at(-1) { Err(UuidErr.InvalidTimestamp) => true, _ => false })
+    assert(match Uuid.v7_at(281474976710656) { Err(UuidErr.InvalidTimestamp) => true, _ => false })
+    assert(match Uuid.parse("00112233-4455+6677-8899-aabbccddeeff") { Err(UuidErr.InvalidFormat) => true, _ => false })
+    assert(match Uuid.parse("00112233445566778899aabbccddeefg") { Err(UuidErr.InvalidHex) => true, _ => false })
+    assert(match Uuid.parse("not a UUID") { Err(UuidErr.InvalidLength) => true, _ => false })
+    return Ok(void)
+}
+
 fn main() -> i32 {
     check_decimal() catch |_| { assert_msg(false, "decimal fixture") }
     check_temporal() catch |_| { assert_msg(false, "temporal fixture") }
+    check_uuid() catch |_| { assert_msg(false, "UUID fixture") }
     return 0
 }
