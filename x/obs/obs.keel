@@ -4,3 +4,4 @@ package x.obs
 
 import redact
 import slow_query
+import otel
