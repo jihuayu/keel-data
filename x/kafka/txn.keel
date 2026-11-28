@@ -199,7 +199,9 @@ impl KafkaTransaction {
             state.ending = Some(commit)
             self.state.set(state)
             self.exchange(producer, |peer| { end_txn(producer, peer, self.id, commit) }) catch |error| {
-                if !retry_transaction(error) { self.remember_failure(error) }
+                if !retry_transaction(error) && error.kind != KafkaErrorKind.AmbiguousDelivery {
+                    self.remember_failure(error)
+                }
                 return Err(error)
             }
             state = self.state.get()
@@ -404,7 +406,8 @@ fn add_offsets_to_txn(producer: AsyncProducer, peer: KafkaPoolPeer, id: String, 
 }
 
 fn end_txn(producer: AsyncProducer, peer: KafkaPoolPeer, id: String, commit: bool) -> Result[void, KafkaError] {
-    let version = try peer.version(producer.pool, 26, 0, 4)
+    // Version 4 can change the producer ID and epoch at transaction end.
+    let version = try peer.version(producer.pool, 26, 0, 3)
     let compact = version >= 3
     let body = try buffer(0)
     defer body.destroy()
@@ -418,13 +421,23 @@ fn txn_status(producer: AsyncProducer, peer: KafkaPoolPeer, key: i16, version: i
               compact: bool, body: ByteBuffer) -> Result[void, KafkaError] {
     let reply = try peer.request(producer.pool, key, version, compact, body)
     defer reply.destroy()
+    let code = read_txn_status(reply, compact) catch |error| {
+        if key == 26 {
+            return Err(kafka_error(KafkaErrorKind.AmbiguousDelivery, "Kafka EndTxn response could not be decoded"))
+        }
+        return Err(error)
+    }
+    return check_broker(code)
+}
+
+fn read_txn_status(reply: ByteBuffer, compact: bool) -> Result[i16, KafkaError] {
     let r = try kafka_response_body(reply, compact)
     defer r.destroy()
     try r.skip(4)
     let code = try r.i16()
     try r.tags(compact)
     try r.finish()
-    return check_broker(code)
+    return Ok(code)
 }
 
 fn txn_offset_commit(producer: AsyncProducer, peer: KafkaPoolPeer, id: String, group: KafkaTxnGroupMetadata,
