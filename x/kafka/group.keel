@@ -488,48 +488,44 @@ impl KafkaGroupSession {
     fn heartbeat_impl(self) -> Result[void, KafkaError] {
         try self.require_active()
         try self.route()
-        let version = try self.version(12, 0, 3)
+        let code = try match self.transport {
+            KafkaGroupTransport.Legacy(client) => self.heartbeat_on(
+                try client.version(12, 0, 3), |version, body| { client.exchange(12, version, false, body) }),
+            KafkaGroupTransport.Pooled(pool) => {
+                let peer = try pool.heartbeat_peer(try self.pooled_coordinator())
+                self.heartbeat_on(try peer.version(pool, 12, 0, 3), |version, body| {
+                    peer.request(pool, 12, version, false, body)
+                })
+            },
+        }
+        return self.status(code)
+    }
+
+    fn heartbeat_on(self, version: i16, send: fn(i16, ByteBuffer) -> Result[ByteBuffer, KafkaError]) -> Result[i16, KafkaError] {
         let body = try buffer(0)
         defer body.destroy()
         try self.identity(body, version >= 3)
-        let reply = try self.exchange(12, version, false, body)
+        let reply = try send(version, body)
         defer reply.destroy()
         let r = try kafka_response_body(reply, false)
         defer r.destroy()
         if version >= 1 { try r.skip(4) }
         let code = try r.i16()
         try r.finish()
-        return self.status(code)
+        return Ok(code)
     }
 
     fn offset_fetch_impl(self, topic: String, partition: i32) -> Result[KafkaOffset, KafkaError] {
         try self.route()
         let version = try self.version(9, 1, 5)
-        let body = try buffer(0)
+        let body = try group_offset_fetch_body(self.state.get().id, topic, partition)
         defer body.destroy()
-        try string(body, self.state.get().id, false)
-        try write_single_partition(body, topic, partition)
         let reply = try self.exchange(9, version, false, body)
         defer reply.destroy()
-        let r = try kafka_response_body(reply, false)
-        defer r.destroy()
-        if version >= 3 { try r.skip(4) }
-        let topics = try r.count(false, false)
-        if topics == 0 && version >= 2 {
-            try self.status(try r.i16())
-            return Err(protocol("Kafka OffsetFetch omitted the requested partition"))
-        }
-        if topics != 1 || !(try r.matches_string(topic, false)) || try r.count(false, false) != 1 ||
-           try r.i32() != partition { return Err(protocol("unexpected Kafka OffsetFetch partition")) }
-        let offset = try r.i64()
-        let epoch = if version >= 5 { try r.i32() } else { -1 as i32 }
-        try r.skip_string(false, true)
-        let partition_code = try r.i16()
-        let code = if version >= 2 { try r.i16() } else { 0 as i16 }
-        try r.finish()
-        try self.status(code)
-        try self.status(partition_code)
-        return Ok(KafkaOffset { offset: offset, timestamp: -1, leader_epoch: epoch })
+        return Ok(read_group_offset(reply, version, topic, partition) catch |error| {
+            try self.status(error.code)
+            return Err(error)
+        })
     }
 
     fn offset_commit_impl(self, topic: String, partition: i32, offset: i64) -> Result[void, KafkaError] {
@@ -581,6 +577,38 @@ impl KafkaGroupSession {
         self.state.set(state)
         return Ok(void)
     }
+}
+
+fn group_offset_fetch_body(group: String, topic: String, partition: i32) -> Result[ByteBuffer, KafkaError] {
+    let body = try buffer(0)
+    let mut transferred = false
+    defer { if !transferred { body.destroy() } }
+    try string(body, group, false)
+    try write_single_partition(body, topic, partition)
+    transferred = true
+    return Ok(body)
+}
+
+fn read_group_offset(reply: ByteBuffer, version: i16, topic: String, partition: i32) -> Result[KafkaOffset, KafkaError] {
+    let r = try kafka_response_body(reply, false)
+    defer r.destroy()
+    if version >= 3 { try r.skip(4) }
+    let topics = try r.count(false, false)
+    if topics == 0 && version >= 2 {
+        try check_broker(try r.i16())
+        return Err(protocol("Kafka OffsetFetch omitted the requested partition"))
+    }
+    if topics != 1 || !(try r.matches_string(topic, false)) || try r.count(false, false) != 1 ||
+       try r.i32() != partition { return Err(protocol("unexpected Kafka OffsetFetch partition")) }
+    let offset = try r.i64()
+    let epoch = if version >= 5 { try r.i32() } else { -1 as i32 }
+    try r.skip_string(false, true)
+    let partition_code = try r.i16()
+    let code = if version >= 2 { try r.i16() } else { 0 as i16 }
+    try r.finish()
+    try check_broker(code)
+    try check_broker(partition_code)
+    return Ok(KafkaOffset { offset: offset, timestamp: -1, leader_epoch: epoch })
 }
 
 fn plan_legacy_group(client: KafkaSession, out: ByteBuffer, members: Vec[KafkaGroupMember],

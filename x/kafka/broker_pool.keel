@@ -57,6 +57,7 @@ struct KafkaPeerEntry {
     peer: KafkaPeer,
     users: i64,
     retired: bool,
+    heartbeat: bool,
 }
 
 struct KafkaPeer {
@@ -259,9 +260,27 @@ impl KafkaBrokerPool {
     fn peer(self, broker: KafkaBroker) -> Result[KafkaPoolPeer, KafkaError] {
         self.registry.lock()
         defer self.registry.unlock()
+        return self.register_peer(broker, false)
+    }
+
+    // Heartbeats must get a write and response even while a group offset
+    // lookup occupies the ordinary connection's request window.
+    fn heartbeat_peer(self, route: KafkaPoolPeer) -> Result[KafkaPoolPeer, KafkaError] {
+        self.registry.lock()
+        defer self.registry.unlock()
         for index in 0..self.peers.items.len() {
             let entry = self.peers.items.iter_get(index)
-            if !entry.retired && matches_peer(entry.peer.broker, broker) { return Ok(KafkaPoolPeer { id: entry.id }) }
+            if entry.id == route.id && !entry.retired { return self.register_peer(entry.peer.broker, true) }
+        }
+        return Err(disconnected())
+    }
+
+    fn register_peer(self, broker: KafkaBroker, heartbeat: bool) -> Result[KafkaPoolPeer, KafkaError] {
+        for index in 0..self.peers.items.len() {
+            let entry = self.peers.items.iter_get(index)
+            if !entry.retired && entry.heartbeat == heartbeat && matches_peer(entry.peer.broker, broker) {
+                return Ok(KafkaPoolPeer { id: entry.id })
+            }
         }
         let id = self.next_peer_id.get()
         if id == 9223372036854775807 { return Err(limit()) }
@@ -272,7 +291,7 @@ impl KafkaBrokerPool {
         let peer = KafkaPeer {
             broker: address, state: state, writer: CoMutex.create(), permits: Semaphore.create(self.max_in_flight),
         }
-        self.peers.push(KafkaPeerEntry { id: id, peer: peer, users: 0, retired: false }) catch |error| {
+        self.peers.push(KafkaPeerEntry { id: id, peer: peer, users: 0, retired: false, heartbeat: heartbeat }) catch |error| {
             peer.destroy()
             return Err(error)
         }
@@ -289,7 +308,8 @@ impl KafkaBrokerPool {
             index -= 1
             let mut entry = entries.iter_get(index)
             let address = entry.peer.broker
-            if entry.retired || contains_peer(brokers, address) || contains_peer(self.seeds, address) { continue }
+            if entry.retired || contains_peer(brokers, address) ||
+               (!entry.heartbeat && contains_peer(self.seeds, address)) { continue }
             if entry.users == 0 {
                 let _removed = entries.swap_remove(index)
                 entry.peer.destroy()
