@@ -532,6 +532,35 @@ fn split_command_peer(tcp: TcpStream, algorithm: MysqlCompression) -> Result[voi
     return send_outer_packet(tcp, 2, 2, "00000002000000")
 }
 
+fn grouped_rows_peer(tcp: TcpStream, algorithm: MysqlCompression) -> Result[void, NetErr] {
+    let query = try receive_outer(tcp, 0, algorithm, false)
+    defer query.destroy()
+    check_command(query, 3)
+    try send_outer_packet(tcp, 1, 1, "01")
+    try send_outer_packet(tcp, 2, 2, "03646566000000016e000c2d0001000000fd0000000000")
+    try send_outer_packet(tcp, 3, 3, "fe00000200")
+    let row = bytes(3000)
+    defer row.destroy()
+    let grouped = bytes(6008)
+    defer grouped.destroy()
+    for i in 0..2 {
+        row.clear()
+        put(row, 252)
+        integer(row, 2997, 2)
+        for j in 0..2997 { put(row, (65 + i) as u8) }
+        inner(grouped, (4 + i) as u8, row)
+    }
+    let encoded = mysql_compress(algorithm, grouped) catch |error| {
+        defer error.destroy()
+        assert_msg(false, error.message)
+        return Err(NetErr.IoFailed)
+    }
+    defer encoded.destroy()
+    assert_msg(grouped.len() == 6008 && encoded.len() < 4096, "outer frame expands past logical message limit")
+    try send_outer(tcp, 4, encoded, grouped.len())
+    return send_outer_packet(tcp, 5, 6, "fe00000200")
+}
+
 fn invalid_frame(tcp: TcpStream, mode: i64) -> Result[void, NetErr] {
     if mode == 5 {
         // A valid zstd RLE frame expands to 2048 bytes. The wire header
@@ -548,9 +577,13 @@ fn invalid_frame(tcp: TcpStream, mode: i64) -> Result[void, NetErr] {
         return send_outer(tcp, 1, bad, RESPONSE_BYTES)
     }
     if mode == 11 {
-        let tiny = from_hex("00")
-        defer tiny.destroy()
-        return send_outer(tcp, 1, tiny, 8192)
+        // Only the inner packet is subject to the logical message limit.
+        let packet = bytes(4101)
+        defer packet.destroy()
+        integer(packet, 4097, 3)
+        put(packet, 1)
+        for i in 0..4097 { put(packet, 0) }
+        return send_outer(tcp, 1, packet, 0)
     }
     if mode == 12 { return send_outer_packet(tcp, 1, 4, "00000002000000") }
     if mode == 13 {
@@ -596,11 +629,12 @@ fn compressed_peer(tcp: TcpStream, mode: i64) -> Result[void, NetErr] {
     let ping = try receive_outer(tcp, 0, algorithm, false)
     defer ping.destroy()
     check_command(ping, 14)
-    if mode != 3 && mode != 4 && mode != 10 {
+    if mode != 3 && mode != 4 && mode != 10 && mode != 14 {
         return invalid_frame(tcp, mode)
     }
     try send_outer_packet(tcp, 1, 1, "00000002000000")
     if mode == 10 { return split_command_peer(tcp, algorithm) }
+    if mode == 14 { return grouped_rows_peer(tcp, algorithm) }
     return normal_compressed_peer(tcp, algorithm)
 }
 
@@ -616,19 +650,34 @@ fn long_command(client: MysqlClient) -> Result[void, MysqlError] {
     return Ok(void)
 }
 
+fn grouped_rows_trial(client: MysqlClient) -> Result[void, MysqlError] {
+    let stream = try client.query_stream("SELECT n FROM sample")
+    defer { stream.close() catch |error| { error.destroy() } }
+    assert_msg((try stream.col_count()) == 1, "grouped compressed row metadata")
+    for i in 0..2 {
+        let row = (try stream.next_row()) orelse { return Err(mysql_protocol("missing grouped compressed row")) }
+        defer row.destroy()
+        let data = row.get_bytes(0) orelse { return Err(mysql_protocol("missing grouped compressed cell")) }
+        assert_msg(data.len() == 2997, "grouped compressed row length")
+        for j in 0..data.len() { assert_msg(data.at(j) == Some((65 + i) as u8), "grouped compressed row bytes") }
+    }
+    assert_msg((try stream.next_row()) == None, "grouped compressed stream EOF")
+    return Ok(void)
+}
+
 fn compressed_trial(port: i64, mode: i64) -> Result[void, MysqlError] {
     let mut config = MysqlConfig.create("tck", "", PASSWORD)
     config.compression = if mode == 9 { MysqlCompression.Zlib }
         else if mode == 4 || mode == 3 || mode == 8 { MysqlCompression.Auto } else { MysqlCompression.Zstd }
     config.zstd_level = 9
-    if mode == 11 { config.max_packet_bytes = 4096 }
+    if mode == 11 || mode == 14 { config.max_packet_bytes = 4096 }
     if mode == 9 {
         expected_error(MysqlClient.connect("127.0.0.1", port, config), MysqlErrorKind.Protocol)
         return Ok(void)
     }
     let mut client = try MysqlClient.connect("127.0.0.1", port, config)
     defer { client.close() catch |error| { error.destroy() } }
-    if (mode >= 5 && mode <= 7) || mode >= 11 {
+    if (mode >= 5 && mode <= 7) || (mode >= 11 && mode <= 13) {
         if mode == 13 {
             try client.ping()
             expected_error(client.ping(), MysqlErrorKind.Protocol)
@@ -641,6 +690,7 @@ fn compressed_trial(port: i64, mode: i64) -> Result[void, MysqlError] {
     try client.ping()
     if mode == 8 { return Ok(void) }
     if mode == 10 { return long_command(client) }
+    if mode == 14 { return grouped_rows_trial(client) }
     let _raw = try client.exec(RAW_SQL)
     let rows = try client.query(LARGE_SQL)
     defer rows.destroy()
@@ -685,7 +735,7 @@ fn run_trials() -> Result[void, MysqlError] {
     defer ready.destroy()
     let before_bytes = unsafe { keel_rt_audit_live_bytes() }
     let before_handles = unsafe { keel_rt_audit_live_handles() }
-    for mode in 0..14 {
+    for mode in 0..15 {
         let port = launch(tasks, ready, mode)
         if mode < 3 { try rsa_trial(port, mode) }
         else { try compressed_trial(port, mode) }

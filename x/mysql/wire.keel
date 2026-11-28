@@ -143,13 +143,6 @@ impl MysqlReader {
         return Ok(void)
     }
 
-    fn frame_limit(self) -> i64 {
-        // The per-frame quota includes the first inner header. Each logical
-        // MySQL message is checked separately as its inner packets arrive.
-        let size = self.limit + 4
-        return if size < mysql_packet_size() { size } else { mysql_packet_size() }
-    }
-
     fn next(self) -> u8 {
         let sequence = self.sequence.get()
         self.sequence.set(sequence.wrapping_add(1))
@@ -188,7 +181,7 @@ impl MysqlReader {
 
     fn send_inner(self, wire: MysqlWire, header: ByteBuffer, body: ByteBuffer,
                   start: i64, count: i64) -> Result[void, MysqlError] {
-        let capacity = self.frame_limit() - 4
+        let capacity = mysql_packet_size() - 4
         let first = if count < capacity { count } else { capacity }
         let chunk = try mysql_bytes(first + 4)
         defer chunk.destroy()
@@ -225,16 +218,16 @@ impl MysqlReader {
         return wire.write(data, 0, data.len())
     }
 
-    fn next_frame(self, wire: MysqlWire, algorithm: MysqlCompression, sequence: u8) -> Result[ByteBuffer, MysqlError] {
+    fn next_frame(wire: MysqlWire, algorithm: MysqlCompression, sequence: u8) -> Result[ByteBuffer, MysqlError] {
         let header = try mysql_bytes(7)
         defer header.destroy()
         try wire.read(header, 7)
+        // The two 24-bit lengths bound outer frames independently of the
+        // logical message limit enforced when reading inner packets.
         let size = (try mysql_uint_at(header, 0, 3)) as i64
         let expanded = (try mysql_uint_at(header, 4, 3)) as i64
         if header.at(3) != Some(sequence) { return Err(mysql_protocol("unexpected MySQL compressed frame sequence")) }
         if size == 0 { return Err(mysql_protocol("empty MySQL compressed frame")) }
-        let limit = self.frame_limit()
-        if size > limit || expanded > limit { return Err(mysql_limit()) }
         let raw = try mysql_bytes(size)
         wire.read(raw, size) catch |error| {
             raw.destroy()
@@ -249,7 +242,7 @@ impl MysqlReader {
         let mut state = self.compressed.get() orelse { return wire.read(out, size) }
         while size > 0 {
             let frame = state.pending orelse {
-                let frame = try self.next_frame(wire, state.algorithm, state.sequence)
+                let frame = try MysqlReader.next_frame(wire, state.algorithm, state.sequence)
                 state.sequence = state.sequence.wrapping_add(1)
                 state.pending = Some(frame)
                 self.compressed.set(Some(state))
