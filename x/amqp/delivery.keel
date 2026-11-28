@@ -214,6 +214,7 @@ impl AmqpClient {
             },
             AmqpEvent.ChannelError(channel, data) => {
                 defer data.destroy()
+                try self.release_pending(data.len())
                 return Err(try amqp_broker_error(AmqpFrame { kind: 1, channel: channel, payload: data }))
             },
             AmqpEvent.ConsumerCancel(channel, data) => {

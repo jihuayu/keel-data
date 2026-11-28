@@ -91,8 +91,15 @@ impl AmqpClient {
             try self.wire.send_frame(1, frame.channel, reply)
             try self.forget_channel(frame.channel)
             if awaiting == None || awaiting == Some(frame.channel) { return Err(error) }
+            let size = frame.payload.len()
+            if size > self.max_pending_bytes - self.pending_bytes { return Err(AmqpError.DeliveryLimit) }
             let fields = try amqp_clone(frame.payload)
-            self.push_event(AmqpEvent.ChannelError(frame.channel, fields)) catch |e| { fields.destroy(); return Err(e) }
+            self.pending_bytes += size
+            self.push_event(AmqpEvent.ChannelError(frame.channel, fields)) catch |e| {
+                self.pending_bytes -= size
+                fields.destroy()
+                return Err(e)
+            }
             return Ok(void)
         }
         let index = self.channel_index(frame.channel) orelse {
