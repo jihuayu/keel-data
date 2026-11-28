@@ -90,6 +90,7 @@ struct KafkaProdMock {
     state: Mutex[KafkaProdMockState],
     complete_rejoin: Completion,
     third_produce_queued: Completion,
+    release_refresh: Completion,
 }
 
 struct KafkaProdMockState {
@@ -97,6 +98,8 @@ struct KafkaProdMockState {
     disconnects: i64,
     stalls: i64,
     metadata_requests: i64,
+    hold_refresh: bool,
+    refresh_waiting: bool,
     leader: i64,
     producer_requests: i64,
     next_sequence: i64,
@@ -205,7 +208,18 @@ fn mock_broker(out: ByteBuffer, id: i64, port: i64) -> void {
 
 fn mock_metadata(mock: KafkaProdMock, out: ByteBuffer, version: i64) -> void {
     require(version == 1, "Metadata v1")
-    let state = mock.state.update(|prev| { let mut s = prev; s.metadata_requests += 1; s })
+    let state = mock.state.update(|prev| {
+        let mut s = prev
+        s.metadata_requests += 1
+        s.refresh_waiting = s.hold_refresh
+        s.hold_refresh = false
+        s
+    })
+    if state.refresh_waiting {
+        mock.release_refresh.wait_until(monotonic_now_ns() + 1000000000) catch |_| {
+            require(false, "cached routing should finish before metadata is released")
+        }
+    }
     number(out, 2, 4)
     mock_broker(out, 1, mock.first.port)
     mock_broker(out, 2, mock.second.port)
@@ -869,7 +883,20 @@ fn exercise_pool(mock: KafkaProdMock) -> Result[void, KafkaError] {
     defer reply.destroy()
     require(word(reply, 4, 4) == 99, "broker reconnected after the drop")
     wait_for_mock(mock.state, |state| state.metadata_requests >= before + 2, "metadata refreshed periodically")
+    try exercise_cached_routing(pool, body, mock)
     try exercise_request_timeout(pool, body, mock.state)
+    return Ok(void)
+}
+
+fn exercise_cached_routing(pool: KafkaBrokerPool, body: ByteBuffer, mock: KafkaProdMock) -> Result[void, KafkaError] {
+    let _paused = mock.state.update(|prev| { let mut s = prev; s.hold_refresh = true; s })
+    wait_for_mock(mock.state, |s| s.refresh_waiting, "periodic refresh reached the stalled broker")
+    defer mock.release_refresh.complete()
+    let deadline = monotonic_now_ns() + 150000000
+    let leader = try pool.leader_id("events", 0)
+    let reply = try pool.request(leader, 61, 0, false, body)
+    defer reply.destroy()
+    require(word(reply, 4, 4) == 99 && monotonic_now_ns() < deadline, "healthy broker request completed during metadata refresh")
     return Ok(void)
 }
 
@@ -1352,6 +1379,7 @@ fn main() -> i64 {
     let servers = TaskMgr.isolated(2, 2)
     let state = Mutex[KafkaProdMockState].create(KafkaProdMockState {
         stopping: false, disconnects: 0, stalls: 0, metadata_requests: 0, leader: 2,
+        hold_refresh: false, refresh_waiting: false,
         next_sequence: 0, producer_requests: 0, batches: 0, reroutes: 0,
         txn_sequence: 0, txn_touches: 0, txn_commits: 0, txn_aborts: 0, offset_adds: 0, offset_commits: 0, enlisted: false,
         joins: 0, syncs: 0, heartbeats: 0, leaves: 0, fetching_zero: 0, fetching_one: 0, assigned: 0, revoked: 0,
@@ -1360,9 +1388,10 @@ fn main() -> i64 {
     })
     let complete_rejoin = Completion.create()
     let third_produce_queued = Completion.create()
+    let release_refresh = Completion.create()
     let mock = KafkaProdMock {
         first: first, second: second, clients: clients, state: state, complete_rejoin: complete_rejoin,
-        third_produce_queued: third_produce_queued,
+        third_produce_queued: third_produce_queued, release_refresh: release_refresh,
     }
     servers.spawn(move || { mock_accept(mock, first, 1) }) catch |_| { require(false, "start broker 1") }
     servers.spawn(move || { mock_accept(mock, second, 2) }) catch |_| { require(false, "start broker 2") }
@@ -1391,6 +1420,7 @@ fn main() -> i64 {
     state.destroy()
     complete_rejoin.destroy()
     third_produce_queued.destroy()
+    release_refresh.destroy()
     no_leaks(bytes, handles)
     println("x.kafka production PASS")
     return 0

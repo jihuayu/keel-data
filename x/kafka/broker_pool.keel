@@ -35,6 +35,7 @@ pub struct KafkaBrokerPool {
     seeds: Vec[KafkaBroker],
     registry: CoMutex,
     discovery: CoMutex,
+    refresh_gate: CoMutex,
     cluster: OwnedSlot[Option[KafkaClusterMetadata]],
     stop: Completion,
     manager: TaskMgr,
@@ -109,7 +110,8 @@ impl KafkaBrokerPool {
         }
         let pool = KafkaBrokerPool {
             peers: peers, seeds: seeds, cluster: cluster,
-            registry: CoMutex.create(), discovery: CoMutex.create(), stop: Completion.create(),
+            registry: CoMutex.create(), discovery: CoMutex.create(), refresh_gate: CoMutex.create(),
+            stop: Completion.create(),
             manager: TaskMgr.isolated(2, 0), maintenance: TaskMgr.isolated(1, 1),
             client_id: name, request_timeout_ms: config.client.request_timeout_ms,
             metadata_max_age_ms: config.metadata_max_age_ms, reconnect_backoff_ms: config.reconnect_backoff_ms,
@@ -131,6 +133,7 @@ impl KafkaBrokerPool {
         let cluster = self.cluster
         let registry = self.registry
         let discovery = self.discovery
+        let refresh_gate = self.refresh_gate
         let seeds = self.seeds
         let client_id = self.client_id
         stop.complete()
@@ -144,6 +147,7 @@ impl KafkaBrokerPool {
         cluster.destroy()
         registry.destroy()
         discovery.destroy()
+        refresh_gate.destroy()
         stop.destroy()
         destroy_brokers(seeds)
         free_text(client_id)
@@ -157,11 +161,16 @@ impl KafkaBrokerPool {
     }
 
     pub fn refresh_metadata(self) -> Result[void, KafkaError] {
-        self.discovery.lock()
-        defer self.discovery.unlock()
+        // A single refresher owns the previous snapshot throughout discovery.
+        // Readers can continue routing from it while the broker request runs.
+        self.refresh_gate.lock()
+        defer self.refresh_gate.unlock()
         let next = try self.load_cluster()
-        if let Some(previous) = self.cluster.get() { previous.data.destroy() }
+        self.discovery.lock()
+        let previous = self.cluster.get()
         self.cluster.set(Some(next))
+        self.discovery.unlock()
+        if let Some(snapshot) = previous { snapshot.data.destroy() }
         return Ok(void)
     }
 
