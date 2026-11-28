@@ -2,7 +2,7 @@
 
 package x.amqp.tls
 
-import std.text.scan.{byte_at, byte_len, contains}
+import std.text.scan.{byte_at, byte_len, byte_slice, contains}
 import std.tls.{TlsClientConfig}
 import std.url.{Url, percent_decode}
 
@@ -44,13 +44,16 @@ impl AmqpEndpoint {
             None => AmqpEndpoint.default_port(secure),
         }
         let path = parsed.path
-        if path != "" && !amqp_endpoint_starts_with_slash(path) {
+        if path != "" && byte_at(path, 0) != 47 {
             return Err(amqp_tls_invalid("AMQP URL vhost must be a path"))
         }
         let encoded_vhost = if path == "" || path == "/" {
             ""
         } else {
-            amqp_endpoint_after_slash(path)
+            byte_slice(path, 1, byte_len(path))
+        }
+        if contains(encoded_vhost, "/") {
+            return Err(amqp_tls_invalid("AMQP URL vhost must be a single path segment"))
         }
         let decoded_vhost = try amqp_endpoint_decode(encoded_vhost, "vhost")
         let vhost = if decoded_vhost == "" { "/" } else { decoded_vhost }
@@ -70,15 +73,6 @@ impl AmqpEndpoint {
         if self.port == default_port { return host }
         return host ++ ":" ++ amqp_endpoint_i64(self.port)
     }
-}
-
-fn amqp_endpoint_starts_with_slash(text: String) -> bool {
-    return text.len > 0 && amqp_endpoint_byte(text, 0) == 47
-}
-
-fn amqp_endpoint_after_slash(text: String) -> String {
-    if text.len <= 1 { return "" }
-    return amqp_endpoint_slice(text, 1, text.len)
 }
 
 // Validate IPv6 before decoding, so a registered name cannot decode into a
@@ -112,14 +106,6 @@ fn amqp_endpoint_host(host: String) -> Result[String, AmqpTlsError] {
     }
     if label_size == 0 || previous == 45 { return Err(amqp_tls_invalid("invalid AMQP DNS label")) }
     return Ok(decoded)
-}
-
-fn amqp_endpoint_byte(text: String, index: i64) -> i64 {
-    return unsafe { keel_str_byte_at(text, index) }
-}
-
-fn amqp_endpoint_slice(text: String, start: i64, end: i64) -> String {
-    return unsafe { keel_str_slice_cstr(text, start, end) }
 }
 
 fn amqp_endpoint_i64(value: i64) -> String {

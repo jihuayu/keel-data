@@ -64,6 +64,11 @@ fn main() -> i64 {
         return 4
     }
     require(encoded_root.vhost == "/" && encoded_root.port == 5672, "encoded root vhost")
+    let encoded_path = AmqpEndpoint.parse("amqps://localhost/team%2fjobs") catch |_| {
+        require(false, "parse encoded slash within one vhost segment")
+        return 4
+    }
+    require(encoded_path.vhost == "team/jobs", "encoded slash stays within the vhost")
 
     expect_invalid(AmqpEndpoint.parse(""), "empty URL")
     expect_invalid(AmqpEndpoint.parse("redis://localhost"), "unsupported scheme")
@@ -76,6 +81,9 @@ fn main() -> i64 {
     expect_invalid(AmqpEndpoint.parse("amqp://bad..example"), "empty DNS label")
     expect_invalid(AmqpEndpoint.parse("amqp://bad%2D.example"), "trailing DNS label hyphen")
     expect_invalid(AmqpEndpoint.parse("amqp://localhost/%ZZ"), "invalid percent escape")
+    expect_invalid(AmqpEndpoint.parse("amqps://localhost/team/jobs"), "multiple vhost segments")
+    expect_invalid(AmqpEndpoint.parse("amqp://localhost/jobs/"), "trailing empty vhost segment")
+    expect_invalid(AmqpEndpoint.parse("amqps://localhost//"), "two empty vhost segments")
     expect_invalid(AmqpEndpoint.parse("amqp://localhost/vhost?ttl=1"), "query rejected")
     expect_invalid(AmqpEndpoint.parse("amqp://localhost/vhost#fragment"), "fragment rejected")
 
