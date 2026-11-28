@@ -144,11 +144,13 @@ fn nats_subject(value: String, wildcards: bool) -> bool {
 
 fn nats_headers_no_responders(headers: ByteBuffer) -> bool {
     let status = "NATS/1.0 503"
-    if headers.len() < byte_len(status) { return false }
-    for i in 0..byte_len(status) {
+    let end = byte_len(status)
+    if headers.len() <= end { return false }
+    for i in 0..end {
         if headers.at(i) != Some(byte_at(status, i) as u8) { return false }
     }
-    return true
+    let separator = headers.at(end) orelse 0
+    return separator == 32 || separator == 13
 }
 
 impl NatsClient {
@@ -293,14 +295,6 @@ impl NatsClient {
             if starts_with(text, "MSG ") || starts_with(text, "MSG\t") || starts_with(text, "HMSG ") || starts_with(text, "HMSG\t") {
                 let frame = self.wire.message(line, text, self.max_message_bytes) catch |e| { line.destroy(); return Err(e) }
                 if !wait_pong && (sid == None || sid == Some(frame.sid)) {
-                    let no_responders = match frame.headers {
-                        Some(headers) => { nats_headers_no_responders(headers) },
-                        None => { false },
-                    }
-                    if no_responders {
-                        frame.destroy()
-                        return Err(NatsError.NoResponders)
-                    }
                     return Ok(Some(try frame.take_message()))
                 }
                 try self.stash(frame)
@@ -343,23 +337,6 @@ impl NatsClient {
         return Ok((try self.on_wire_result(move message)) orelse { return Err(NatsError.Protocol("missing NATS message")) })
     }
 
-    fn request_reply(mut self, result: Result[Option[NatsMessage], NatsError]) -> Result[NatsMessage, NatsError] {
-        match result {
-            Ok(Some(message)) => { return Ok(message) },
-            Ok(None) => {
-                self.close()
-                return Err(NatsError.Protocol("missing NATS reply"))
-            },
-            Err(error) => {
-                match error {
-                    NatsError.NoResponders => {},
-                    _ => { self.close() },
-                }
-                return Err(error)
-            },
-        }
-    }
-
     pub fn request(mut self, subject: String, payload: ByteBuffer) -> Result[NatsMessage, NatsError] {
         try self.check_publish(subject, None, payload)
         if byte_len(subject) > 3981 { return Err(NatsError.Invalid("NATS request subject exceeds limit")) }
@@ -374,6 +351,18 @@ impl NatsClient {
         self.wire.read_deadline_ns = monotonic_now_ns() + timeout_ms * 1000000
         let reply = self.receive(Some(sid), false)
         self.wire.read_deadline_ns = 0
-        return self.request_reply(move reply)
+        let message = (try self.on_wire_result(move reply)) orelse {
+            self.close()
+            return Err(NatsError.Protocol("missing NATS reply"))
+        }
+        if message.payload.is_empty() {
+            if let Some(headers) = message.headers {
+                if nats_headers_no_responders(headers) {
+                    message.destroy()
+                    return Err(NatsError.NoResponders)
+                }
+            }
+        }
+        return Ok(message)
     }
 }

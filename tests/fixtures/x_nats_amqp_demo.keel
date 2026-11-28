@@ -237,24 +237,42 @@ fn nats_bad_frames(port: i64) -> Result[void, NatsError] {
     return Ok(void)
 }
 
-fn nats_mock_request(stream: TcpStream, subject: String) -> Result[String, NetErr] {
+fn nats_mock_request(stream: TcpStream, subject: String, sid: i64) -> Result[String, NetErr] {
     let sub = try mq_line(stream)
     let fields = split_vec(sub, " ")
     defer fields.destroy()
-    mq_require(fields.len() == 3 && fields.iter_get(0) == "SUB" && fields.iter_get(2) == "1", "NATS request SUB")
+    mq_require(fields.len() == 3 && fields.iter_get(0) == "SUB" && fields.iter_get(2) == fmt_i64(sid), "NATS request SUB")
     let inbox = fields.iter_get(1)
     mq_require(starts_with(inbox, "_INBOX.") && byte_len(inbox) == 39, "NATS request inbox")
-    try mq_expect(stream, "UNSUB 1 1")
+    try mq_expect(stream, "UNSUB " ++ fmt_i64(sid) ++ " 1")
     try mq_expect(stream, "PUB " ++ subject ++ " " ++ inbox ++ " 3")
     try mq_expect(stream, "why")
     return Ok(inbox)
 }
 
-fn nats_mock_no_responders(stream: TcpStream) -> Result[void, NetErr] {
-    let inbox = try nats_mock_request(stream, "missing")
+fn nats_mock_503(stream: TcpStream, subject: String, sid: i64, body: String) -> Result[void, NetErr] {
     let headers = "NATS/1.0 503\r\n\r\n"
-    try mq_text(stream, "HMSG " ++ inbox ++ " 1 " ++ fmt_i64(byte_len(headers)) ++ " " ++ fmt_i64(byte_len(headers)) ++ "\r\n")
-    try mq_text(stream, headers ++ "\r\n")
+    let size = byte_len(headers)
+    return mq_text(stream, "HMSG " ++ subject ++ " " ++ fmt_i64(sid) ++ " " ++
+        fmt_i64(size) ++ " " ++ fmt_i64(size + byte_len(body)) ++ "\r\n" ++ headers ++ body ++ "\r\n")
+}
+
+fn nats_mock_no_responders(stream: TcpStream) -> Result[void, NetErr] {
+    try mq_expect(stream, "SUB manual.inbox 1")
+    for i in 0..2 {
+        try mq_expect(stream, "PUB missing manual.inbox 3")
+        try mq_expect(stream, "why")
+        try nats_mock_503(stream, "manual.inbox", 1, "")
+        if i == 1 {
+            try mq_expect(stream, "PING")
+            try mq_text(stream, "PONG\r\n")
+        }
+    }
+    let inbox = try nats_mock_request(stream, "missing", 2)
+    try nats_mock_503(stream, "manual.inbox", 1, "")
+    try nats_mock_503(stream, inbox, 2, "")
+    let status_inbox = try nats_mock_request(stream, "status", 3)
+    try nats_mock_503(stream, status_inbox, 3, "details")
     try mq_expect(stream, "PING")
     try mq_text(stream, "PONG\r\n")
     try mq_expect(stream, "PUB done 0")
@@ -266,10 +284,19 @@ fn nats_mock_no_responders(stream: TcpStream) -> Result[void, NetErr] {
 }
 
 fn nats_mock_request_timeout(stream: TcpStream) -> Result[void, NetErr] {
-    let _inbox = try nats_mock_request(stream, "slow")
+    let _inbox = try nats_mock_request(stream, "slow", 1)
     let eof = try stream.recv_owned_bytes(1)
     defer eof.destroy()
     mq_require(eof.is_empty(), "NATS timed-out request closed the connection")
+    return Ok(void)
+}
+
+fn nats_check_503(message: NatsMessage, sid: i64, body: String) -> Result[void, NatsError] {
+    let headers = message.headers orelse { return Err(NatsError.Protocol("expected 503 headers")) }
+    let header_text = headers.to_str() catch |e| { return Err(NatsError.Bytes(e)) }
+    let payload_text = message.payload.to_str() catch |e| { return Err(NatsError.Bytes(e)) }
+    mq_require(message.sid == sid && header_text == "NATS/1.0 503\r\n\r\n" && payload_text == body,
+        "NATS preserves subscription status and payload")
     return Ok(void)
 }
 
@@ -278,6 +305,14 @@ fn nats_no_responders(port: i64) -> Result[void, NatsError] {
     defer client.destroy()
     let payload = mq_bytes("why")
     defer payload.destroy()
+    let sid = try client.subscribe("manual.inbox", None)
+    for i in 0..2 {
+        try client.publish_with_reply("missing", "manual.inbox", payload)
+        if i == 1 { try client.flush() }
+        let message = try client.next_message()
+        defer message.destroy()
+        try nats_check_503(message, sid, "")
+    }
     match client.request("missing", payload) {
         Ok(message) => { message.destroy(); mq_require(false, "NATS 503 returned a reply") },
         Err(error) => {
@@ -288,6 +323,12 @@ fn nats_no_responders(port: i64) -> Result[void, NatsError] {
         },
     }
     mq_require(client.is_open(), "NATS no responders preserved the connection")
+    let queued = try client.next_message()
+    defer queued.destroy()
+    try nats_check_503(queued, sid, "")
+    let status = try client.request("status", payload)
+    defer status.destroy()
+    try nats_check_503(status, 3, "details")
     try client.flush()
     let empty = mq_bytes("")
     defer empty.destroy()
