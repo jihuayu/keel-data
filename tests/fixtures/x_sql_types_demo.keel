@@ -1,6 +1,6 @@
 //! Exact SQL values and unified driver scanning.
 
-import x.sql.{Decimal, DecimalErr, DecimalRounding}
+import x.sql.{Decimal, DecimalErr, DecimalRounding, Date, Time, Timestamp, TemporalErr}
 import std.text.{repeat}
 
 fn decimal(text: String) -> Decimal {
@@ -66,7 +66,65 @@ fn check_decimal() -> Result[void, DecimalErr] {
     return Ok(void)
 }
 
+fn check_temporal() -> Result[void, TemporalErr] {
+    assert(Date.is_leap_year(2000) && !Date.is_leap_year(1900) && Date.is_leap_year(2024))
+    let leap = try Date.parse("2024-02-29")
+    assert(leap.year() == 2024 && leap.month() == 2 && leap.day() == 29)
+    assert((try leap.add_days(1)).to_string() == "2024-03-01")
+    assert((try leap.add_days(-1)).to_string() == "2024-02-28")
+    let epoch = try Date.parse("1970-01-01")
+    assert(epoch.to_epoch_days() == 0)
+    assert((try Date.from_epoch_days(-1)).to_string() == "1969-12-31")
+    assert((try Date.from_epoch_days(leap.to_epoch_days())).eq(leap))
+    assert((try Date.parse("0000-02-29")).add_days(1) == Date.parse("0000-03-01"))
+    let bc = try Date.parse("-0001-02-28")
+    assert((try Date.from_epoch_days(bc.to_epoch_days())).eq(bc) && epoch.days_since(bc) > 0)
+    assert(match Date.parse("1900-02-29") { Err(TemporalErr.InvalidDate) => true, _ => false })
+    assert(match leap.add_days(9223372036854775807) { Err(TemporalErr.Overflow) => true, _ => false })
+
+    let last = try Time.parse("23:59:59.999999999")
+    assert(last.nanosecond() == 999999999 && last.to_string() == "23:59:59.999999999")
+    assert((try Time.from_day_nanos(last.to_day_nanos())).eq(last))
+    assert((try Time.parse("00:00:00.0010000")).to_string() == "00:00:00.001")
+    assert(last.cmp(try Time.parse("00:01:00")) > 0)
+    assert(match Time.parse("24:00:00") { Err(TemporalErr.InvalidTime) => true, _ => false })
+    assert(match Time.parse("00:00:60") { Err(TemporalErr.InvalidTime) => true, _ => false })
+    assert(match Time.parse("12:00:00.1234567890") { Err(TemporalErr.InvalidSyntax) => true, _ => false })
+
+    let east = try Timestamp.parse("2024-02-29T01:02:03.123456789+08:00")
+    let west = try Timestamp.parse("2024-02-28T11:32:03.123456789-05:30")
+    let utc = try Timestamp.parse("2024-02-28t17:02:03.123456789z")
+    assert(east.eq(west) && west.eq(utc))
+    assert(east.offset_seconds() == Some(28800 as i32) && west.offset_seconds() == Some(-19800 as i32))
+    assert(east.date().eq(leap) && east.time().hour() == 1)
+    assert(east.to_utc().to_string() == "2024-02-28T17:02:03.123456789Z")
+    assert((try utc.with_offset(-19800)).to_string() == "2024-02-28T11:32:03.123456789-05:30")
+    assert(utc.cmp(try Timestamp.parse("2024-02-28T17:02:03.123456788Z")) > 0)
+    let unknown = try Timestamp.parse("1970-01-01T00:00:00-00:00")
+    assert(unknown.offset_seconds() == None && unknown.to_string() == "1970-01-01T00:00:00-00:00")
+    assert(match Timestamp.parse("2024-01-01T00:00:00+24:00") { Err(TemporalErr.InvalidOffset) => true, _ => false })
+    assert(match Timestamp.parse("2024-01-01T00:00:00.1234567890Z") { Err(TemporalErr.InvalidSyntax) => true, _ => false })
+    assert(match Timestamp.parse("2023-02-29T00:00:00Z") { Err(TemporalErr.InvalidDate) => true, _ => false })
+
+    let before = Timestamp.from_unix_nanos(-1)
+    assert(before.to_unix_seconds() == -1 && before.nanosecond() == 999999999)
+    assert(before.to_string() == "1969-12-31T23:59:59.999999999Z")
+    assert(try before.to_unix_millis() == -1)
+    let minimum = -9223372036854775807 - 1
+    let maximum = 9223372036854775807
+    assert(try Timestamp.from_unix_nanos(minimum).to_unix_nanos() == minimum)
+    assert(try Timestamp.from_unix_micros(minimum).to_unix_micros() == minimum)
+    assert(try Timestamp.from_unix_millis(maximum).to_unix_millis() == maximum)
+    assert(match Timestamp.from_unix_seconds(maximum).to_unix_nanos() { Err(TemporalErr.Overflow) => true, _ => false })
+    let earliest = try Timestamp.from_unix_seconds(minimum).with_offset(-1439 * 60)
+    let latest = try Timestamp.from_unix_seconds(maximum).with_offset(1439 * 60)
+    assert((try Timestamp.from_date_time(earliest.date(), earliest.time(), earliest.offset_seconds())).eq(earliest))
+    assert((try Timestamp.from_date_time(latest.date(), latest.time(), latest.offset_seconds())).eq(latest))
+    return Ok(void)
+}
+
 fn main() -> i32 {
     check_decimal() catch |_| { assert_msg(false, "decimal fixture") }
+    check_temporal() catch |_| { assert_msg(false, "temporal fixture") }
     return 0
 }

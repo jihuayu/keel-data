@@ -8,6 +8,7 @@ import dsn
 import pool
 import pool_slots
 import retry
+import temporal
 
 import std.text.{byte_at}
 
