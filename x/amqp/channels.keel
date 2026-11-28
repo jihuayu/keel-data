@@ -29,11 +29,19 @@ impl AmqpClient {
         return Ok(self.channel_index(id) orelse { return Err(AmqpError.ChannelClosed(id)) })
     }
 
-    fn forget_channel(mut self, id: u16) -> void {
+    fn release_pending(mut self, count: i64) -> Result[void, AmqpError] {
+        if count < 0 || count > self.pending_bytes {
+            return Err(AmqpError.Protocol("AMQP pending byte accounting underflow"))
+        }
+        self.pending_bytes -= count
+        return Ok(void)
+    }
+
+    fn forget_channel(mut self, id: u16) -> Result[void, AmqpError] {
         if let Some(index) = self.channel_index(id) {
             if let Some(channel) = self.channels.remove(index) {
                 if let Some(incoming) = channel.incoming {
-                    self.pending_bytes -= incoming.byte_count()
+                    try self.release_pending(incoming.byte_count())
                     incoming.destroy()
                 }
             }
@@ -45,13 +53,14 @@ impl AmqpClient {
                 AmqpEvent.Delivery(channel, incoming) => {
                     if channel == id {
                         self.pending.remove(i)
-                        self.pending_bytes -= incoming.byte_count()
+                        try self.release_pending(incoming.byte_count())
                         incoming.destroy()
                     }
                 },
                 _ => {},
             }
         }
+        return Ok(void)
     }
 
     fn push_event(self, event: AmqpEvent) -> Result[void, AmqpError] {
@@ -73,7 +82,7 @@ impl AmqpClient {
             let reply = try amqp_method(20, 41)
             defer reply.destroy()
             try self.wire.send_frame(1, frame.channel, reply)
-            self.forget_channel(frame.channel)
+            try self.forget_channel(frame.channel)
             if awaiting == None || awaiting == Some(frame.channel) { return Err(error) }
             let fields = try amqp_clone(frame.payload)
             self.push_event(AmqpEvent.ChannelError(frame.channel, fields)) catch |e| { fields.destroy(); return Err(e) }
@@ -142,7 +151,7 @@ impl AmqpClient {
         let frame = try self.expect_method(channel, 20, 41)
         defer frame.destroy()
         try frame.fields().done()
-        self.forget_channel(channel)
+        try self.forget_channel(channel)
         return Ok(void)
     }
 

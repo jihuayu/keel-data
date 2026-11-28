@@ -41,7 +41,7 @@ struct AmqpIncoming {
 
 impl AmqpIncoming {
     fn byte_count(self) -> i64 {
-        return match self.content { Some(content) => { content.size }, None => { 0 } }
+        return self.method.len() + match self.content { Some(content) => { content.header.len() + content.size }, None => { 0 } }
     }
 
     fn destroy(self) -> void {
@@ -149,8 +149,11 @@ impl AmqpClient {
         if frame.is_method(60, 60) {
             if channel.incoming != None { return Err(AmqpError.Protocol("overlapping AMQP deliveries on one channel")) }
             try validate_amqp_deliver(frame)
+            let size = frame.payload.len()
+            if size > self.max_pending_bytes - self.pending_bytes { return Err(AmqpError.DeliveryLimit) }
             channel.incoming = Some(AmqpIncoming { method: try amqp_clone(frame.payload), content: None })
             self.channels.set(index, channel)
+            self.pending_bytes += size
             return Ok(void)
         }
         if frame.is_method(60, 30) { return self.consumer_cancel(frame) }
@@ -159,7 +162,10 @@ impl AmqpClient {
         if frame.kind == 2 {
             if incoming.content != None { return Err(AmqpError.Protocol("duplicate AMQP content header")) }
             let size = try read_amqp_content_header(frame.payload)
-            if size > self.max_message_bytes as u64 || size > (self.max_pending_bytes - self.pending_bytes) as u64 {
+            let header_size = frame.payload.len()
+            let remaining = self.max_pending_bytes - self.pending_bytes
+            if size > self.max_message_bytes as u64 || header_size > remaining ||
+                size > (remaining - header_size) as u64 {
                 return Err(AmqpError.DeliveryLimit)
             }
             let header = try amqp_clone(frame.payload)
@@ -167,7 +173,7 @@ impl AmqpClient {
             incoming.content = Some(AmqpContent { header: header, body: body, size: size as i64 })
             channel.incoming = Some(incoming)
             self.channels.set(index, channel)
-            self.pending_bytes += size as i64
+            self.pending_bytes += header_size + size as i64
         } else {
             let content = incoming.content orelse { return Err(AmqpError.Protocol("AMQP body arrived without content header")) }
             if frame.payload.is_empty() || frame.payload.len() > content.size - content.body.len() {
@@ -193,7 +199,7 @@ impl AmqpClient {
         let event = self.pending.remove(0) orelse { return Err(AmqpError.Protocol("missing AMQP event")) }
         match event {
             AmqpEvent.Delivery(channel, incoming) => {
-                self.pending_bytes -= incoming.byte_count()
+                try self.release_pending(incoming.byte_count())
                 return incoming.take_delivery(channel)
             },
             AmqpEvent.ChannelError(channel, data) => {
