@@ -89,6 +89,7 @@ struct KafkaProdMock {
     clients: TaskMgr,
     state: Mutex[KafkaProdMockState],
     complete_rejoin: Completion,
+    third_produce_queued: Completion,
 }
 
 struct KafkaProdMockState {
@@ -125,6 +126,8 @@ struct KafkaProdMockState {
     descriptions: i64,
     offset_queries: i64,
     partition_two_leader: i64,
+    producer_window: bool,
+    window_requests: i64,
 }
 
 fn mock_send(stream: TcpStream, correlation: i64, body: ByteBuffer, flexible: bool) -> Result[void, NetErr] {
@@ -213,8 +216,8 @@ fn mock_metadata(mock: KafkaProdMock, out: ByteBuffer, version: i64) -> void {
     number(out, 0, 1)
     number(out, 3, 4)
     mock_partition(out, 0, state.leader)
-    mock_partition(out, 1, 2)
-    mock_partition(out, 2, state.partition_two_leader)
+    mock_partition(out, 1, if state.producer_window { 1 } else { 2 })
+    mock_partition(out, 2, if state.producer_window { 1 } else { state.partition_two_leader })
 }
 
 fn mock_partition(out: ByteBuffer, partition: i64, leader: i64) -> void {
@@ -242,7 +245,7 @@ fn mock_find(mock: KafkaProdMock, out: ByteBuffer, req: ByteBuffer, start: i64, 
     number(out, if broker == 2 { mock.second.port } else { mock.first.port }, 4)
 }
 
-fn mock_init(out: ByteBuffer, req: ByteBuffer, start: i64, version: i64, broker: i64) -> void {
+fn mock_init(mock: KafkaProdMock, out: ByteBuffer, req: ByteBuffer, start: i64, version: i64, broker: i64) -> void {
     require(version == 0, "InitProducerId v0")
     let length = word(req, start, 2)
     if length != 65535 {
@@ -250,7 +253,10 @@ fn mock_init(out: ByteBuffer, req: ByteBuffer, start: i64, version: i64, broker:
     }
     number(out, 0, 4)
     number(out, 0, 2)
-    number(out, if length == 65535 { 671 } else { 672 }, 8)
+    let state = mock.state.get()
+    let producer = if length != 65535 { 672 } else if !state.producer_window { 671 }
+                   else if state.window_requests < 5 { 673 } else { 674 }
+    number(out, producer, 8)
     number(out, 3, 2)
 }
 
@@ -646,10 +652,89 @@ fn mock_admin_offsets(mock: KafkaProdMock, out: ByteBuffer, req: ByteBuffer, sta
     }
 }
 
+fn check_produce_row(req: ByteBuffer, at: i64, partition: i64, sequence: i64) -> i64 {
+    require(word(req, at, 4) == partition && word(req, at + 8 + 43, 8) == 673 &&
+            word(req, at + 8 + 51, 2) == 3 && word(req, at + 8 + 53, 4) == sequence &&
+            word(req, at + 8 + 57, 4) == 1, "per-partition window batch PID, epoch, and sequence")
+    return at + 8 + word(req, at + 4, 4)
+}
+
+fn mock_window_ack(out: ByteBuffer, partition: i64, sequence: i64, code: i64) -> void {
+    number(out, 1, 4)
+    text(out, "events")
+    number(out, 1, 4)
+    mock_window_row(out, partition, sequence, code)
+    number(out, 0, 4)
+}
+
+fn mock_window_row(out: ByteBuffer, partition: i64, sequence: i64, code: i64) -> void {
+    number(out, partition, 4)
+    number(out, code, 2)
+    number(out, if code == 0 { 300 + 10 * partition + sequence } else { -1 }, 8)
+    number(out, -1, 8)
+}
+
+fn mock_produce_window(mock: KafkaProdMock, stream: TcpStream, broker: i64, req: ByteBuffer,
+                       start: i64, correlation: i64, earlier: i64, out: ByteBuffer) -> Result[i64, NetErr] {
+    require(broker == 1 && word(req, start, 2) == 65535 && word(req, start + 2, 2) == 65535 &&
+            word(req, start + 8, 4) == 1 && word(req, start + 12, 2) == 6, "producer jobs share one broker connection")
+    let counter = mock.state.update(|prev| { let mut s = prev; s.window_requests += 1; s }).window_requests
+    let count = word(req, start + 20, 4)
+    require(count == (if counter == 4 { 2 } else { 1 }), "same-leader batches grouped in one Produce")
+    let partition = if counter <= 3 { counter - 1 } else if counter == 4 { 0 } else { 2 }
+    let end = check_produce_row(req, start + 24, partition, if counter <= 3 { 0 } else { 1 })
+    if counter == 1 { return Ok(correlation) }
+    if counter == 2 {
+        require(earlier >= 0, "two Produce requests used the same socket before either reply")
+        try_wait_for_third(mock, stream)
+        mock_window_ack(out, 1, 0, 0)
+        try mock_send(stream, correlation, out, false)
+        out.clear()
+        mock_window_ack(out, 0, 0, 0)
+        try mock_send(stream, earlier, out, false)
+        return Ok(-1)
+    }
+    if counter == 4 {
+        let _after = check_produce_row(req, end, 1, 1)
+        number(out, 1, 4)
+        text(out, "events")
+        number(out, 2, 4)
+        mock_window_row(out, 1, 1, 0)
+        mock_window_row(out, 0, 1, 0)
+        number(out, 0, 4)
+    } else {
+        mock_window_ack(out, 2, if counter == 3 { 0 } else { 1 }, if counter == 5 { 45 } else { 0 })
+    }
+    try mock_send(stream, correlation, out, false)
+    return Ok(-1)
+}
+
+fn try_wait_for_third(mock: KafkaProdMock, stream: TcpStream) -> void {
+    mock.third_produce_queued.wait_until(monotonic_now_ns() + 1000000000) catch |_| {
+        require(false, "third Produce queued before earlier replies")
+    }
+    match with_cancel_shield(30, || { stream.recv_owned_bytes(1) }) {
+        Ok(bytes) => { bytes.destroy(); require(false, "producer exceeded max_in_flight") },
+        Err(_) => {},
+    }
+}
+
+fn mock_unconfirmed_produce(mock: KafkaProdMock, broker: i64, out: ByteBuffer, req: ByteBuffer, start: i64) -> bool {
+    let state = mock.state.update(|prev| { let mut s = prev; s.window_requests += 1; s })
+    require(broker == 1 && word(req, start + 20, 4) == 1 && word(req, start + 24, 4) == 0 &&
+            word(req, start + 32 + 43, 8) == 674 && word(req, start + 32 + 53, 4) == 0,
+            "unresolved append replay preserved the batch identity")
+    if state.window_requests == 6 { return false }
+    require(state.window_requests == 7, "unconfirmed batch exhausted its retry limit")
+    mock_produce_ack(out, 6, -1)
+    return true
+}
+
 fn mock_connection(mock: KafkaProdMock, mut stream: TcpStream, broker: i64) -> Result[void, NetErr] {
     defer stream.close()
     let mut held_id = -1
     let mut held_value = 0
+    let mut held_produce = -1
     while true {
         let request = try mock_request(stream)
         defer request.destroy()
@@ -683,12 +768,20 @@ fn mock_connection(mock: KafkaProdMock, mut stream: TcpStream, broker: i64) -> R
             12 => { mock_heartbeat(mock, out, request, start, broker) },
             13 => { mock_group_leave(mock, out, request, start, broker) },
             14 => { mock_group_sync(mock, out, request, start, broker) },
-            22 => { mock_init(out, request, start, version, broker) },
+            22 => { mock_init(mock, out, request, start, version, broker) },
             24 => { mock_txn_partition(mock, out, request, start, broker) },
             25 => { mock_txn_offsets(mock, out, request, start, broker) },
             26 => { mock_end_txn(mock, out, request, start, broker) },
             28 => { mock_txn_commit_offsets(mock, out, request, start, broker) },
-            0 => { if !mock_produce(mock, broker, out, request, start, version) { return Ok(void) } },
+            0 => {
+                let state = mock.state.get()
+                if !state.producer_window {
+                    if !mock_produce(mock, broker, out, request, start, version) { return Ok(void) }
+                } else if state.window_requests < 5 {
+                    held_produce = try mock_produce_window(mock, stream, broker, request, start, correlation, held_produce, out)
+                    continue
+                } else if !mock_unconfirmed_produce(mock, broker, out, request, start) { return Ok(void) }
+            },
             1 => { mock_fetch(mock, out, request, start, version, broker) },
             60 => {
                 require(broker == 2, "multiplex request routed by broker ID")
@@ -1141,6 +1234,107 @@ fn admin_offsets(admin: KafkaAdmin) -> Result[void, KafkaError] {
     return Ok(void)
 }
 
+fn exercise_producer_window(mock: KafkaProdMock) -> Result[void, KafkaError] {
+    let _mode = mock.state.update(|prev| { let mut s = prev; s.producer_window = true; s })
+    let mut cfg = KafkaPoolConfig.create()
+    defer cfg.destroy()
+    cfg.client.request_timeout_ms = 1000
+    let pool = try KafkaBrokerPool.connect("127.0.0.1", mock.first.port, cfg)
+    defer pool.close()
+    let mut config = AsyncProducerConfig.create()
+    config.linger_ms = 2000
+    config.batch_size_bytes = 100
+    config.max_in_flight = 2
+    let producer = try AsyncProducer.start(pool, config)
+    let result = fill_producer_window(producer, mock)
+    match producer.close() {
+        Ok(_) => { require(false, "failed sequence must be reported on close") },
+        Err(error) => { require(error.code == 45, "out-of-order sequence closed the producer identity") },
+    }
+    return result
+}
+
+fn fill_producer_window(producer: AsyncProducer, mock: KafkaProdMock) -> Result[void, KafkaError] {
+    let large = owned("this message exceeds the short batching threshold")
+    defer large.destroy()
+    let short = owned("small")
+    defer short.destroy()
+    let headers = Vec[KafkaHeader].create()
+    defer headers.destroy()
+    let mut record = KafkaProduceRecord { topic: "events", partition: 0, key: None, value: Some(large), headers: headers }
+    let first = try producer.send(record)
+    defer first.destroy()
+    wait_for_mock(mock.state, |s| s.window_requests == 1, "first Produce request in flight")
+    record.partition = 1
+    let second = try producer.send(record)
+    defer second.destroy()
+    wait_for_mock(mock.state, |s| s.window_requests == 2, "second Produce request in flight")
+    record.partition = 2
+    let third = try producer.send(record)
+    defer third.destroy()
+    mock.third_produce_queued.complete()
+    try expect_window_offset(first, 0, 300)
+    try expect_window_offset(second, 1, 310)
+    try expect_window_offset(third, 2, 320)
+    record.value = Some(short)
+    record.partition = 0
+    let grouped_first = try producer.send(record)
+    defer grouped_first.destroy()
+    record.partition = 1
+    let grouped_second = try producer.send(record)
+    defer grouped_second.destroy()
+    try producer.flush()
+    try expect_window_offset(grouped_first, 0, 301)
+    try expect_window_offset(grouped_second, 1, 311)
+    record.partition = 2
+    record.value = Some(large)
+    let rejected = try producer.send(record)
+    defer rejected.destroy()
+    match rejected.await() {
+        Ok(result) => { result.destroy(); require(false, "out-of-order sequence was accepted") },
+        Err(error) => { require(error.code == 45, "out-of-order sequence surfaced in the future") },
+    }
+    match producer.send(record) {
+        Ok(future) => { future.destroy(); require(false, "failed identity admitted more records") },
+        Err(error) => { require(error.code == 45, "failed sequence prevents further admission") },
+    }
+    require(mock.state.get().window_requests == 5, "send window and grouping exercised")
+    return Ok(void)
+}
+
+fn expect_window_offset(future: ProduceFuture, partition: i32, offset: i64) -> Result[void, KafkaError] {
+    let result = try future.await()
+    defer result.destroy()
+    require(result.partition == partition && result.offset == offset, "multiplexed Produce delivered the correct offset")
+    return Ok(void)
+}
+
+fn exercise_unconfirmed_produce(mock: KafkaProdMock) -> Result[void, KafkaError] {
+    let mut cfg = KafkaPoolConfig.create()
+    defer cfg.destroy()
+    cfg.client.request_timeout_ms = 1000
+    let pool = try KafkaBrokerPool.connect("127.0.0.1", mock.first.port, cfg)
+    defer pool.close()
+    let mut config = AsyncProducerConfig.create()
+    config.retries = 1
+    config.linger_ms = 0
+    let headers = Vec[KafkaHeader].create()
+    defer headers.destroy()
+    let producer = try AsyncProducer.start(pool, config)
+    let record = KafkaProduceRecord { topic: "events", partition: 0, key: None, value: None, headers: headers }
+    let future = producer.send(record) catch |error| { producer.close() catch |_| {}; return Err(error) }
+    defer future.destroy()
+    match future.await() {
+        Ok(delivery) => { delivery.destroy(); require(false, "lost Produce acknowledgement was confirmed") },
+        Err(error) => { require(error.kind == KafkaErrorKind.AmbiguousDelivery, "later stale-leader error preserved ambiguity") },
+    }
+    match producer.close() {
+        Ok(_) => { require(false, "unconfirmed idempotent append kept the identity active") },
+        Err(error) => { require(error.kind == KafkaErrorKind.AmbiguousDelivery, "unconfirmed append invalidated the producer identity") },
+    }
+    return Ok(void)
+}
+
 fn stop_listener(listener: TcpListener) -> void {
     let mut wake = TcpStream.connect("127.0.0.1", listener.port) catch |_| {
         require(false, "wake mock accept loop")
@@ -1162,10 +1356,14 @@ fn main() -> i64 {
         txn_sequence: 0, txn_touches: 0, txn_commits: 0, txn_aborts: 0, offset_adds: 0, offset_commits: 0, enlisted: false,
         joins: 0, syncs: 0, heartbeats: 0, leaves: 0, fetching_zero: 0, fetching_one: 0, assigned: 0, revoked: 0,
         allow_rebalance: false, rebalanced: false,
-        controller: 2, creates: 0, deletes: 0, config_updates: 0, descriptions: 0, offset_queries: 0, partition_two_leader: 1,
+        controller: 2, creates: 0, deletes: 0, config_updates: 0, descriptions: 0, offset_queries: 0, partition_two_leader: 1, producer_window: false, window_requests: 0,
     })
     let complete_rejoin = Completion.create()
-    let mock = KafkaProdMock { first: first, second: second, clients: clients, state: state, complete_rejoin: complete_rejoin }
+    let third_produce_queued = Completion.create()
+    let mock = KafkaProdMock {
+        first: first, second: second, clients: clients, state: state, complete_rejoin: complete_rejoin,
+        third_produce_queued: third_produce_queued,
+    }
     servers.spawn(move || { mock_accept(mock, first, 1) }) catch |_| { require(false, "start broker 1") }
     servers.spawn(move || { mock_accept(mock, second, 2) }) catch |_| { require(false, "start broker 2") }
     exercise_pool(mock) catch |error| { require(false, error.message) }
@@ -1178,6 +1376,8 @@ fn main() -> i64 {
     exercise_consumer(mock) catch |error| { require(false, error.message) }
     require(state.get().leaves == 1, "consumer left the group")
     exercise_admin(mock) catch |error| { require(false, error.message) }
+    exercise_producer_window(mock) catch |error| { require(false, error.message) }
+    exercise_unconfirmed_produce(mock) catch |error| { require(false, error.message) }
     let _stopped = state.update(|prev| { let mut s = prev; s.stopping = true; s })
     stop_listener(first)
     stop_listener(second)
@@ -1190,6 +1390,7 @@ fn main() -> i64 {
     second.close()
     state.destroy()
     complete_rejoin.destroy()
+    third_produce_queued.destroy()
     no_leaks(bytes, handles)
     println("x.kafka production PASS")
     return 0

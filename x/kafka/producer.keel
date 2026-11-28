@@ -20,6 +20,7 @@ import std.time.{unix_now_ms}
 pub struct AsyncProducerConfig {
     pub linger_ms: i64,
     pub batch_size_bytes: i64,
+    // Bounds admitted record storage, including batches waiting on delivery.
     pub buffer_memory_bytes: i64,
     pub max_in_flight: i64,
     pub compression: KafkaCompression,
@@ -40,7 +41,8 @@ impl AsyncProducerConfig {
     }
 }
 
-// Owns the sender and all admitted records. The pool must outlive the producer.
+// Owns the sender and accepted records. A fatal sequence failure or unresolved
+// append stops this producer identity. The pool must outlive the producer.
 pub struct AsyncProducer {
     pool: KafkaBrokerPool,
     config: AsyncProducerConfig,
@@ -67,7 +69,12 @@ struct KafkaProducerState {
 struct KafkaProduceTarget {
     topic: String,
     partition: i32,
-    deadline: i64,
+}
+
+enum KafkaProducerSchedule {
+    Stop,
+    Wait(i64),
+    Send(KafkaProduceTarget),
 }
 
 struct KafkaProducerJob {
@@ -270,47 +277,43 @@ impl AsyncProducer {
     fn sender(self) -> void {
         while true {
             let wake = Completion.create()
-            let target = self.select_target(wake)
-            if let Some(item) = target {
-                if item.topic == "" {
+            match self.select_target(wake) {
+                KafkaProducerSchedule.Stop => { wake.destroy(); return },
+                KafkaProducerSchedule.Send(target) => { wake.destroy(); self.dispatch(target) },
+                KafkaProducerSchedule.Wait(deadline) => {
+                    wake.wait_until(deadline) catch |_| {}
+                    self.clear_wake()
                     wake.destroy()
-                    return
-                }
-                if item.partition >= 0 {
-                    wake.destroy()
-                    self.dispatch(item)
-                    continue
-                }
-                wake.wait_until(item.deadline) catch |_| {}
-            } else { wake.wait() catch |_| {} }
-            self.clear_wake()
-            wake.destroy()
+                },
+            }
         }
     }
 
-    fn select_target(self, wake: Completion) -> Option[KafkaProduceTarget] {
+    fn select_target(self, wake: Completion) -> KafkaProducerSchedule {
         self.gate.lock()
         defer self.gate.unlock()
         let mut state = self.state.get()
         let mut deadline = 0
-        if state.stopping && self.queue.items.is_empty() && state.jobs == 0 {
-            return Some(KafkaProduceTarget { topic: "", partition: -1, deadline: 0 })
+        if let Some(error) = state.fatal {
+            while let Some(batch) = self.queue.items.pop() { self.complete_batch(batch, -1, Some(error)) }
+            self.check_drained()
+            state = self.state.get()
         }
+        if state.stopping && self.queue.items.is_empty() && state.jobs == 0 { return KafkaProducerSchedule.Stop }
         if state.jobs < self.config.max_in_flight {
             let now = monotonic_now_ns()
             for index in 0..self.queue.items.len() {
                 let batch = self.queue.items.iter_get(index)
                 if self.partition_busy(batch) { continue }
-                if state.fatal != None || batch.ready(now, state.drain != None) {
-                    return Some(KafkaProduceTarget { topic: batch.topic, partition: batch.partition, deadline: 0 })
+                if batch.ready(now, state.drain != None) {
+                    return KafkaProducerSchedule.Send(KafkaProduceTarget { topic: batch.topic, partition: batch.partition })
                 }
                 if deadline == 0 || batch.deadline < deadline { deadline = batch.deadline }
             }
         }
         state.wake = Some(wake)
         self.state.set(state)
-        if deadline != 0 { return Some(KafkaProduceTarget { topic: "wait", partition: -1, deadline: deadline }) }
-        return None
+        return KafkaProducerSchedule.Wait(deadline)
     }
 
     fn clear_wake(self) -> void {
@@ -443,6 +446,7 @@ impl AsyncProducer {
 
     fn replay_batch(self, batch: KafkaPreparedProduce, first: KafkaError) -> Result[KafkaProduceAck, KafkaError] {
         let mut error = first
+        let mut uncertain = uncertain_produce(first)
         let single = try OwnedVec[KafkaPreparedProduce].create(1)
         defer single.items.destroy()
         let mut replay = batch
@@ -459,12 +463,18 @@ impl AsyncProducer {
                 continue
             }
             let _stored = single.items.set(0, replay)
-            send_producer_request(self, single.items, broker) catch |send| { error = send; continue }
+            send_producer_request(self, single.items, broker) catch |send| {
+                error = send
+                uncertain = uncertain || uncertain_produce(send)
+                continue
+            }
             let ack = single.items.iter_get(0).ack orelse { return Err(protocol("missing Kafka Produce reply")) }
             if ack.code == 0 || (self.config.idempotent && ack.code == 46) { return Ok(ack) }
             error = broker_error(ack.code)
+            uncertain = uncertain || uncertain_produce(error)
         }
-        if retry_transport(error) {
+        // A later routing rejection cannot resolve an earlier lost reply.
+        if uncertain && !producer_sequence_failure(error.code) {
             return Err(kafka_error(KafkaErrorKind.AmbiguousDelivery, "Kafka Produce delivery could not be confirmed"))
         }
         return Err(error)
@@ -599,10 +609,17 @@ fn retry_produce(error: KafkaError, idempotent: bool) -> bool {
            error.code == 20 || error.code == 56))
 }
 
+fn uncertain_produce(error: KafkaError) -> bool {
+    return retry_transport(error) || error.code == 7 || error.code == 20 || error.code == 56
+}
+
+fn producer_sequence_failure(code: i16) -> bool {
+    return code == 45 || code == 47 || code == 59 || code == 90
+}
+
 fn fatal_produce(error: KafkaError) -> bool {
     return error.kind == KafkaErrorKind.AmbiguousDelivery || error.kind == KafkaErrorKind.Protocol ||
-           error.code == 7 || error.code == 20 || error.code == 45 || error.code == 47 ||
-           error.code == 56 || error.code == 59 || error.code == 90
+           producer_sequence_failure(error.code)
 }
 
 fn send_producer_request(producer: AsyncProducer, batches: Vec[KafkaPreparedProduce],
