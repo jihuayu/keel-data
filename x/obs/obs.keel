@@ -5,3 +5,13 @@ package x.obs
 import redact
 import slow_query
 import otel
+import metrics
+
+import x.sql.{SqlHookChain, SqlObserver}
+
+// Share one trace context and one redacted execution event across all
+// collectors. Attach the result to PoolConfig or a client with_observer.
+pub fn compose_observer(logger: SlowQueryLogger, tracer: OtelTracer, metrics: PoolMetrics) -> SqlObserver {
+    let execution = SqlHookChain.create(logger, tracer)
+    return SqlObserver.create(SqlHookChain.create(execution, metrics)).with_trace_factory(new_sql_trace)
+}

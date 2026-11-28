@@ -43,6 +43,7 @@ run_fixture x_sqlite_demo
 run_fixture x_sqlite_prod_demo
 run_fixture x_sql_pool_demo
 run_fixture x_sql_hook_demo
+run_fixture x_obs_demo
 
 run_fixture x_driver_pools_demo
 run_fixture std_data_demo
@@ -66,4 +67,4 @@ assert_no_matches() {
 printf '\n'
 assert_no_matches 'std.internal'
 assert_no_matches 'keel/runtime/'
-printf '\nPASS native build, 12 fixtures, and 2 source scans\n'
+printf '\nPASS native build, 13 fixtures, and 2 source scans\n'
