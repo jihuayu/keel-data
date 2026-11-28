@@ -1,0 +1,207 @@
+//! Redis production features against scripted RESP peers.
+
+import x.redis
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.net.{TcpListener, TcpStream}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+
+extern "c" fn keel_default_reactor() -> i64
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+extern "c" fn keel_rt_audit_live_handles() -> i64
+extern "c" fn fcntl(fd: i32, op: i32) -> i32
+
+fn fail_fixture[T](label: String) -> T {
+    assert_msg(false, label)
+    return fail_fixture[T](label)
+}
+
+fn checked[T, E](result: Result[T, E], label: String) -> T {
+    return result catch |_| { fail_fixture[T](label) }
+}
+
+fn read_wire(peer: TcpStream, want: String) -> void {
+    let bytes = checked(Bytes.owned_with_capacity(want.len), "allocate wire buffer")
+    defer bytes.destroy()
+    while bytes.len() < want.len {
+        let part = checked(peer.recv_owned_bytes(want.len - bytes.len()), "receive request bytes")
+        defer part.destroy()
+        assert_msg(!part.is_empty(), "complete RESP request")
+        checked(bytes.append_bytes(part), "append request bytes")
+    }
+    assert_eq(checked(bytes.to_str(), "decode RESP request"), want)
+}
+
+fn send_wire(peer: TcpStream, response: String) -> void {
+    let bytes = checked(Bytes.owned_from_str(response), "encode RESP reply")
+    defer bytes.destroy()
+    let mut offset = 0
+    while offset < bytes.len() {
+        let tail = checked(bytes.slice_owned(offset, bytes.len()), "copy reply tail")
+        defer tail.destroy()
+        let sent = checked(peer.send_bytes(tail), "send reply bytes")
+        assert_msg(sent > 0, "make progress writing reply")
+        offset += sent
+    }
+}
+
+fn exchange(peer: TcpStream, request: String, response: String) -> void {
+    read_wire(peer, request)
+    send_wire(peer, response)
+}
+
+fn expect_eof(peer: TcpStream) -> void {
+    let bytes = checked(peer.recv_owned_bytes(1), "read connection EOF")
+    defer bytes.destroy()
+    assert_eq(bytes.len(), 0)
+}
+
+fn loopback(port: i64) -> RedisEndpoint { return RedisEndpoint.create("127.0.0.1", port) }
+fn listen() -> TcpListener { return checked(TcpListener.bind("127.0.0.1", 0), "listen on loopback") }
+fn bulk(text: String) -> String { return "$" ++ fmt_i64(text.len) ++ "\r\n" ++ text ++ "\r\n" }
+fn get_request(key: String) -> String { return "*2\r\n$3\r\nGET\r\n" ++ bulk(key) }
+fn slots_request() -> String { return "*2\r\n$7\r\nCLUSTER\r\n$5\r\nSLOTS\r\n" }
+
+fn slots_reply(port: i64, host: String) -> String {
+    // Include a replica and an optional node ID. Only the primary is routed.
+    return "*1\r\n*4\r\n:0\r\n:16383\r\n*3\r\n" ++ host ++ ":" ++ fmt_i64(port) ++
+        "\r\n$2\r\nid\r\n*2\r\n$9\r\n127.0.0.1\r\n:1\r\n"
+}
+
+fn cluster_seed(listener: TcpListener, primary: i64) -> void {
+    {
+        let mut peer = checked(listener.accept(), "accept Cluster discovery")
+        defer peer.close()
+        exchange(peer, slots_request(), slots_reply(listener.port, bulk("127.0.0.1")))
+        expect_eof(peer)
+    }
+    {
+        let mut peer = checked(listener.accept(), "accept stale Cluster route")
+        defer peer.close()
+        exchange(peer, get_request("foo"), "-MOVED 12182 :" ++ fmt_i64(primary) ++ "\r\n")
+        expect_eof(peer)
+    }
+    {
+        let mut peer = checked(listener.accept(), "accept explicit Cluster refresh")
+        defer peer.close()
+        exchange(peer, slots_request(), "*2\r\n*3\r\n:0\r\n:5\r\n*2\r\n" ++ bulk("127.0.0.1") ++
+            ":1\r\n*3\r\n:5\r\n:6\r\n*2\r\n" ++ bulk("127.0.0.1") ++ ":1\r\n")
+        expect_eof(peer)
+    }
+}
+
+fn cluster_primary(listener: TcpListener, importing: i64) -> void {
+    let mut peer = checked(listener.accept(), "accept Cluster primary")
+    defer peer.close()
+    let endpoint = "*2\r\n$-1\r\n:" ++ fmt_i64(listener.port) ++ "\r\n"
+    let topology = "*2\r\n*3\r\n:0\r\n:8191\r\n" ++ endpoint ++ "*3\r\n:8192\r\n:16383\r\n" ++ endpoint
+    exchange(peer, slots_request(), topology)
+    exchange(peer, get_request("foo"), "+moved\r\n")
+    exchange(peer, get_request("bar"), "+refreshed\r\n")
+    let ask = "-ASK 12182 127.0.0.1:" ++ fmt_i64(importing) ++ "\r\n"
+    exchange(peer, get_request("foo"), ask)
+    exchange(peer, get_request("foo"), "+original\r\n")
+    exchange(peer, slots_request(), topology)
+    exchange(peer, get_request("{foo}limit"), ask)
+    expect_eof(peer)
+}
+
+fn cluster_importing(listener: TcpListener, primary: i64) -> void {
+    for session in 0..2 {
+        let mut peer = checked(listener.accept(), "accept Cluster ASK target")
+        defer peer.close()
+        exchange(peer, "*1\r\n$6\r\nASKING\r\n", "+OK\r\n")
+        if session == 0 {
+            exchange(peer, get_request("foo"), "+importing\r\n")
+        } else {
+            exchange(peer, get_request("{foo}limit"), "-ASK 12182 127.0.0.1:" ++ fmt_i64(primary) ++ "\r\n")
+        }
+        expect_eof(peer)
+    }
+}
+
+fn cluster_get(cluster: RedisClusterClient, key: String, expected: String) -> void {
+    let args = Vec[RedisArg].with_capacity(2)
+    defer args.destroy()
+    args.push(RedisArg.Text("GET"))
+    args.push(RedisArg.Text(key))
+    let reply = checked(cluster.command(key, args), "route Cluster GET")
+    defer reply.destroy()
+    assert_eq(reply.data(), RedisValue.Simple(expected))
+}
+
+fn exercise_cluster(tasks: TaskMgr) -> void {
+    assert_eq(key_slot(""), 0)
+    assert_eq(key_slot("123456789"), 12739)
+    assert_eq(key_slot("foo"), 12182)
+    assert_eq(key_slot("a{}{foo}"), 700)
+    assert_eq(key_slot("a{{foo}}"), 13308)
+    assert_eq(key_slot("a{foo"), 113)
+    assert_eq(key_slot("foo}{bar}"), 5061)
+    assert_eq(key_slot("前{猫}後"), 16341)
+    assert_eq(key_slot("猫"), 16341)
+
+    let mut seed = listen()
+    defer seed.close()
+    let mut primary = listen()
+    defer primary.close()
+    let mut importing = listen()
+    defer importing.close()
+    let scope = TaskScope.create(tasks, monotonic_now_ns() + 5000000000)
+    defer scope.destroy()
+    let primary_port = primary.port
+    let importing_port = importing.port
+    checked(scope.spawn(move || cluster_seed(seed, primary_port)), "spawn Cluster seed")
+    checked(scope.spawn(move || cluster_primary(primary, importing_port)), "spawn Cluster primary")
+    checked(scope.spawn(move || cluster_importing(importing, primary_port)), "spawn Cluster importing node")
+
+    let seeds = Vec[RedisEndpoint].with_capacity(1)
+    defer seeds.destroy()
+    seeds.push(loopback(seed.port))
+    let mut config = RedisClusterConfig.create(seeds)
+    config.max_redirects = 1
+    let cluster = checked(RedisClusterClient.connect(config), "discover Cluster topology")
+    defer cluster.destroy()
+    cluster_get(cluster, "foo", "moved")
+    cluster_get(cluster, "bar", "refreshed")
+    cluster_get(cluster, "foo", "importing")
+    cluster_get(cluster, "foo", "original")
+    checked(cluster.refresh_topology(), "refresh Cluster from a discovered node after an invalid seed reply")
+    let args = Vec[RedisArg].with_capacity(2)
+    defer args.destroy()
+    args.push(RedisArg.Text("GET"))
+    args.push(RedisArg.Text("{foo}limit"))
+    assert_msg(match cluster.command("{foo}limit", args) {
+        Err(RedisErr.Server(message)) => message == "ASK 12182 127.0.0.1:" ++ fmt_i64(primary_port),
+        _ => false,
+    }, "Cluster redirect budget returns the last redirect")
+    cluster.close()
+    assert_msg(cluster.refresh_topology() == Err(RedisErr.Closed), "closed Cluster client")
+    assert_eq(scope.join(), 0)
+}
+
+fn fd_count() -> i64 {
+    let mut open = 0
+    for fd in 0..1024 { if unsafe { fcntl(fd as i32, 1) } >= 0 { open += 1 } }
+    return open
+}
+
+fn exercise() -> void {
+    let tasks = TaskMgr.isolated(8, 64)
+    defer tasks.destroy()
+    exercise_cluster(tasks)
+}
+
+fn main() -> i64 {
+    let _reactor = unsafe { keel_default_reactor() }
+    let bytes = unsafe { keel_rt_audit_live_bytes() }
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    let fds = fd_count()
+    exercise()
+    assert_eq(unsafe { keel_rt_audit_live_bytes() }, bytes)
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+    assert_eq(fd_count(), fds)
+    println("x.redis production PASS")
+    return 0
+}

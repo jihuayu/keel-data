@@ -5,6 +5,8 @@ package x.redis
 import resp
 import client
 import pool
+import endpoint
+import cluster
 
 import std.bytes.{ByteBuffer}
 import std.collections.{Vec}
