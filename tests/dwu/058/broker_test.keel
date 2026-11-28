@@ -158,6 +158,13 @@ fn broker(mut listener: TcpListener, cert: String, key: String,
     mode: i64,
 ) -> Result[void, NetErr] {
     let mut tcp = try listener.accept()
+    if mode == 7 {
+        defer tcp.close()
+        let eof = try tcp.recv_owned_bytes(1)
+        defer eof.destroy()
+        require(eof.is_empty(), "stalled greeting client closed without sending data")
+        return Ok(void)
+    }
     if mode == 5 {
         try tcp_send(tcp, "INFO {\"server_id\":\"fixture\",\"max_payload\":1024," ++
             "\"tls_required\":false,\"tls_available\":false,\"headers\":true}\r\n",
@@ -386,6 +393,36 @@ fn client_initiated_close() -> Result[void, NatsTlsError] {
     return Ok(void)
 }
 
+fn stalled_greeting() -> Result[void, NatsTlsError] {
+    let mut listener = tcp_listen_loopback() catch |error| {
+        return Err(NatsTlsError.Network(error))
+    }
+    defer listener.close()
+    let manager = TaskMgr.isolated(1, 2)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 2000000000)
+    defer scope.destroy()
+    try spawn_broker(scope, listener, "", "", 7)
+
+    let deadline = monotonic_now_ns() + 200000000
+    let tls = NatsTlsConfig.create(CERT_DIR ++ "ca.pem").with_deadline_ns(deadline as u64)
+    match NatsTlsClient.connect_url(tls_url(listener.port), NatsConfig.create(), Some(tls)) {
+        Ok(client) => {
+            let mut unexpected = client
+            unexpected.destroy()
+            require(false, "stalled greeting connected")
+        },
+        Err(error) => {
+            match error {
+                NatsTlsError.Tls(TlsErr.TimedOut) => {},
+                _ => { require(false, "stalled greeting returned the wrong error") },
+            }
+        },
+    }
+    assert_eq(scope.join(), 0)
+    return Ok(void)
+}
+
 fn main() -> i64 {
     if !backend_available() {
         require(false, "TLS backend is unavailable")
@@ -428,6 +465,10 @@ fn main() -> i64 {
     client_initiated_close() catch |error| {
         require(false, "split INFO CRLF and client-initiated TLS close: " ++ error_label(error))
         return 8
+    }
+    stalled_greeting() catch |error| {
+        require(false, "stalled greeting: " ++ error_label(error))
+        return 9
     }
     println("NATS TLS broker PASS")
     return 0

@@ -30,7 +30,7 @@ impl NatsTlsConfig {
         }
     }
 
-    // Absolute monotonic handshake deadline in nanoseconds, or zero.
+    // Absolute monotonic deadline for the plaintext INFO and TLS handshake, in nanoseconds or zero.
     pub fn with_deadline_ns(self, deadline_ns: u64) -> NatsTlsConfig {
         return NatsTlsConfig {
             ca_file: self.ca_file, server_name: self.server_name, deadline_ns: deadline_ns,
