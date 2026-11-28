@@ -161,6 +161,7 @@ impl AmqpClient {
         try amqp_write(reply, 0, 1)
         try amqp_text(reply, config.password)
         try amqp_shortstr(reply, "en_US")
+        if reply.len() > 4096 - 8 { return Err(AmqpError.FrameTooLarge) }
         return self.wire.send_frame(1, 0, reply)
     }
 

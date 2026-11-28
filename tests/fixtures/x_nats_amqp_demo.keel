@@ -8,7 +8,7 @@ import std.fmt.{fmt_i64}
 import std.net.{TcpStream, NetErr, tcp_listen_loopback}
 import std.sync.{Channel}
 import std.task.{TaskMgr, monotonic_now_ns}
-import std.text.{split_vec}
+import std.text.{split_vec, repeat}
 import std.text.scan.{byte_len, starts_with, contains}
 
 fn mq_require(ok: bool, label: String) -> void {
@@ -355,6 +355,7 @@ fn main() -> i64 {
         mq_require(false, "AMQP live fixture")
     }
     amqp_bad_frames(amqp_port) catch |_| { mq_require(false, "AMQP negative fixtures") }
+    amqp_oversized_start_ok(amqp_port) catch |_| { mq_require(false, "AMQP oversized Start-Ok fixture") }
     mq_require(manager.join(monotonic_now_ns() + 5000000000) && manager.completed() == 2, "join AMQP mock")
     println("x.amqp PASS")
     return 0
@@ -470,6 +471,23 @@ fn amqp_mock_handshake(stream: TcpStream) -> Result[void, NetErr] {
     defer open_ok.destroy()
     mq_number(open_ok, 0, 1)
     return mq_frame(stream, 1, 0, open_ok)
+}
+
+fn amqp_mock_reject_start_ok(stream: TcpStream) -> Result[void, NetErr] {
+    let protocol = try mq_exact(stream, 8)
+    defer protocol.destroy()
+    mq_require(mq_word(protocol, 0, 8) == 0x414d515000000901, "AMQP protocol header")
+    let start = mq_amqp_method(10, 10)
+    defer start.destroy()
+    mq_number(start, 9, 2)
+    mq_number(start, 0, 4)
+    mq_amqp_string(start, "PLAIN", 4)
+    mq_amqp_string(start, "en_US", 4)
+    try mq_frame(stream, 1, 0, start)
+    let eof = try stream.recv_owned_bytes(1)
+    defer eof.destroy()
+    mq_require(eof.is_empty(), "AMQP oversized Start-Ok rejected before send")
+    return Ok(void)
 }
 
 fn amqp_mock_close(stream: TcpStream) -> Result[void, NetErr] {
@@ -713,9 +731,13 @@ fn amqp_mock(port: Channel) -> Result[void, NetErr] {
     let mut listener = try tcp_listen_loopback()
     defer listener.close()
     port.send(listener.port) catch |_| { return Err(NetErr.IoFailed) }
-    for mode in 0..6 {
+    for mode in 0..7 {
         let mut stream = try listener.accept()
         defer stream.close()
+        if mode == 6 {
+            try amqp_mock_reject_start_ok(stream)
+            continue
+        }
         try amqp_mock_handshake(stream)
         if mode == 0 { try amqp_mock_events(stream) }
         else { try amqp_mock_bad(stream, mode) }
@@ -810,6 +832,24 @@ fn amqp_bad_frames(port: i64) -> Result[void, AmqpError] {
             },
         }
         mq_require(!client.is_open(), "AMQP wire failure closed the connection")
+    }
+    return Ok(void)
+}
+
+fn amqp_oversized_start_ok(port: i64) -> Result[void, AmqpError] {
+    let mut config = AmqpConfig.create(repeat("u", 4080), repeat("p", 16), "/fixture")
+    config.frame_max = 131072
+    match AmqpClient.connect("127.0.0.1", port, config) {
+        Ok(mut client) => {
+            client.destroy()
+            mq_require(false, "oversized AMQP Start-Ok accepted")
+        },
+        Err(error) => {
+            match error {
+                AmqpError.FrameTooLarge => {},
+                _ => { mq_require(false, "unexpected oversized Start-Ok error") },
+            }
+        },
     }
     return Ok(void)
 }
