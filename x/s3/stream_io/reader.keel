@@ -139,31 +139,30 @@ impl Reader {
     // The caller owns each returned chunk and must destroy it.
     pub fn read_chunk(mut self) -> Result[Option[StreamChunk], StreamError] {
         try self.check_open()
-        if self.offset >= self.object_size {
-            self.release_current()
-            self.eof = true
-            return Ok(None)
-        }
         if self.current != None {
             let buffered = match self.current { Some(data) => data, None => try stream_bytes(0) }
-            let start = self.offset - buffered.len()
             let position = self.current_pos
-            self.current = None
-            self.current_pos = 0
+            let start = self.offset - buffered.len() + position
             let chunk = if position == 0 {
                 buffered
             } else {
-                let tail = buffered.slice_owned(position, buffered.len()) catch |e| {
-                    buffered.destroy()
+                buffered.slice_owned(position, buffered.len()) catch |e| {
                     return Err(StreamError.Bytes(e))
                 }
+            }
+            self.current = None
+            self.current_pos = 0
+            if position != 0 {
                 buffered.destroy()
                 self.released_buffers += 1
-                tail
             }
             let index = self.chunks_read
             self.chunks_read += 1
             return Ok(Some(StreamChunk { data: chunk, offset: start, index: index }))
+        }
+        if self.offset >= self.object_size {
+            self.eof = true
+            return Ok(None)
         }
         let chunk = try self.fetch_chunk()
         let index = self.chunks_read

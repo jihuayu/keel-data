@@ -142,11 +142,14 @@ fn serve(mode: i64, port: Channel) -> Result[void, NetErr] {
         } else if mode == 1 {
             require(start == 0 && end == 3, "cancel range")
             try respond(stream, "206 Partial Content", "ETag: \"reader\"\r\n", "abcd")
-        } else {
+        } else if mode == 2 {
             require(start == 0 && end == 3, "truncated range")
             try send_text(stream, "HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n" ++
                 "ETag: \"reader\"\r\nConnection: close\r\n\r\nab",
             )
+        } else {
+            require(start == 0 && end == 3, "small object range")
+            try respond(stream, "206 Partial Content", "ETag: \"reader\"\r\n", "abcd")
         }
     }
     return Ok(void)
@@ -201,11 +204,15 @@ fn test_success(port: i64) -> Result[void, StreamError] {
 
     let out = Bytes.owned_with_capacity(0) catch |e| { return Err(StreamError.Bytes(e)) }
     defer out.destroy()
-    require((try reader.read_into(out, 4)) == 3, "first partial read")
+    require((try reader.read_into(out, 1)) == 1, "first partial read")
+    let tail = (try reader.read_chunk()) orelse { return Err(StreamError.Invalid("missing range tail")) }
+    defer tail.destroy()
+    require(tail.len() == 2 && tail.offset == 7, "nonfinal tail offset")
+    require((tail.data.to_str() catch |e| { return Err(StreamError.Bytes(e)) }) == "hi", "nonfinal tail bytes")
     require((try reader.read_into(out, 4)) == 1, "second partial read")
     require((try reader.read_into(out, 4)) == 0, "reader EOF read")
     require(
-        (out.to_str() catch |e| { return Err(StreamError.Bytes(e)) }) == "ghij",
+        (out.to_str() catch |e| { return Err(StreamError.Bytes(e)) }) == "gj",
         "partial read bytes",
     )
     require((try reader.read_chunk()) == None, "reader EOF chunk")
@@ -216,7 +223,7 @@ fn test_success(port: i64) -> Result[void, StreamError] {
 
     let stats = reader.stats()
     require(
-        stats.bytes_read == 10 && stats.chunks_read == 2 && stats.buffered == 0,
+        stats.bytes_read == 10 && stats.chunks_read == 3 && stats.buffered == 0,
         "reader counters",
     )
     require(stats.transfers_started == 4 && stats.transfers_closed == 4 && stats.active_transfers == 0,
@@ -279,7 +286,25 @@ fn test_truncated(port: i64) -> Result[void, StreamError] {
     return Ok(void)
 }
 
-fn run_case(manager: TaskMgr, mode: i64, port: Channel) -> Result[void, StreamError] {
+fn test_final_tail(port: i64) -> Result[void, StreamError] {
+    let mut reader = try reader_client(port, ReaderConfig.create(), None)
+    defer reader.destroy()
+    let out = Bytes.owned_with_capacity(0) catch |e| { return Err(StreamError.Bytes(e)) }
+    defer out.destroy()
+    require((try reader.read_into(out, 2)) == 2, "small object first read")
+    require(reader.position() == 2 && !reader.is_eof(), "small object buffered position")
+    let tail = (try reader.read_chunk()) orelse { return Err(StreamError.Invalid("missing final range tail")) }
+    defer tail.destroy()
+    require(tail.len() == 2 && tail.offset == 2, "final tail offset")
+    require((tail.data.to_str() catch |e| { return Err(StreamError.Bytes(e)) }) == "cd", "final tail bytes")
+    require(reader.position() == 4 && reader.is_eof(), "small object final position")
+    require((try reader.read_chunk()) == None && reader.stats().transfers_started == 1, "small object EOF")
+    return Ok(void)
+}
+
+fn run_case(manager: TaskMgr, mode: i64) -> Result[void, StreamError] {
+    let port = Channel.create(1)
+    defer port.destroy()
     manager.spawn(mode, port.task_arg()) catch |_| {
         return Err(StreamError.Invalid("spawn reader mock"))
     }
@@ -288,8 +313,10 @@ fn run_case(manager: TaskMgr, mode: i64, port: Channel) -> Result[void, StreamEr
         try test_success(ready)
     } else if mode == 1 {
         try test_cancel(ready)
-    } else {
+    } else if mode == 2 {
         try test_truncated(ready)
+    } else {
+        try test_final_tail(ready)
     }
     if !manager.join(monotonic_now_ns() + 5000000000) {
         return Err(StreamError.Invalid("join reader mock"))
@@ -300,15 +327,9 @@ fn run_case(manager: TaskMgr, mode: i64, port: Channel) -> Result[void, StreamEr
 fn main() -> i64 {
     let manager = TaskMgr.isolated(1, 2)
     defer manager.destroy()
-    let first = Channel.create(1)
-    defer first.destroy()
-    let second = Channel.create(1)
-    defer second.destroy()
-    let third = Channel.create(1)
-    defer third.destroy()
-    run_case(manager, 0, first) catch |_| { return 1 }
-    run_case(manager, 1, second) catch |_| { return 2 }
-    run_case(manager, 2, third) catch |_| { return 3 }
+    for mode in 0..4 {
+        run_case(manager, mode) catch |_| { return mode + 1 }
+    }
     println("DWU 057 streaming reader PASS")
     return 0
 }
