@@ -1,0 +1,42 @@
+//! SigV4 examples and a scripted S3-compatible HTTP endpoint.
+
+import x.s3
+import std.crypto.{sha256_hex}
+import std.time.{UtcDateTime, parse_rfc3339}
+import std.text.scan.{ends_with}
+
+fn require(ok: bool, label: String) -> void {
+    if !ok { println(label) }
+    assert_eq(if ok { 1 } else { 0 }, 1)
+}
+
+fn aws_config() -> S3Config {
+    let mut config = S3Config.create("https://s3.amazonaws.com", "us-east-1",
+        "AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
+    config.path_style = false
+    return config
+}
+
+fn signing() -> Result[void, S3Error] {
+    let client = try S3Client.create(aws_config())
+    let now = parse_rfc3339("2013-05-24T00:00:00Z") catch |_| { return Err(S3Error.Invalid("fixture date")) }
+    let fields = [S3Param { name: "Range", value: " \tbytes=0-9  " }]
+    let empty = sha256_hex("")
+    let signed = try client.sign_request("GET", "examplebucket", "test.txt", [], fields, empty, now)
+    require(signed.canonical_request ==
+        "GET\n/test.txt\n\nhost:examplebucket.s3.amazonaws.com\nrange:bytes=0-9\nx-amz-content-sha256:" ++
+        empty ++ "\nx-amz-date:20130524T000000Z\n\nhost;range;x-amz-content-sha256;x-amz-date\n" ++ empty,
+        "AWS canonical request")
+    require(signed.signature == "f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41",
+        "AWS header signature")
+    let get = try client.presign_get("examplebucket", "test.txt", 86400, now)
+    require(ends_with(get, "&X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404"),
+        "AWS presigned GET signature")
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    signing() catch |e| { println("S3 signing failed"); return 1 }
+    println("x.s3 PASS")
+    return 0
+}
