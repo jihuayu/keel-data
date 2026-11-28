@@ -1,38 +1,37 @@
 # keel-data
 
-Database and messaging packages for Keel.
+Standalone database, cache, and messaging packages for the [Keel](https://github.com/jihuayu/keel) programming language.
 
-| Package | Provides |
-| --- | --- |
-| `x.sql` | SQL parameter rewriting, URI parsing, retry policies, and generic connection pools |
-| `x.sqlite` | SQLite queries, prepared statements, transactions, backups, incremental BLOBs, and reader/writer pools |
-| `x.pg` | PostgreSQL client and pool with TLS, prepared statements, COPY, and notifications |
-| `x.mysql` | MySQL client and pool with TLS, prepared statements, and streaming results |
-| `x.redis` | Redis client and pool with RESP, TLS, and pipelining |
-| `x.kafka` | Kafka producer and consumer groups with broker discovery and record-batch compression |
+All packages depend strictly on public `std.*` APIs (zero `std.internal` imports and zero Keel source-tree dependency).
+
+## Packages
+
+| Package | Description |
+| :--- | :--- |
+| `x.sql` | Parameterized SQL rewriting, URI/DSN parsing, retry/backoff policies, and generic connection pooling (`SqlConnPool`) |
+| `x.sqlite` | SQLite client with prepared statements, transactions, online backups, incremental BLOB I/O, and reader/writer pools |
+| `x.pg` | PostgreSQL wire-protocol client and pool with TLS, prepared statements, pipelined batches, `COPY`, and `LISTEN`/`NOTIFY` |
+| `x.mysql` | MySQL wire-protocol client and pool with TLS, prepared statements, and streaming result sets |
+| `x.redis` | Redis RESP2/RESP3 client and pool with TLS, pipelining, and Pub/Sub |
+| `x.kafka` | Kafka producer and consumer-group client with broker discovery and record-batch compression |
 
 ## Requirements
 
-Use a Keel toolchain with the public arena, bytes, text, and synchronization
-APIs. It needs to include the standard library and native runtime. On macOS
-or Linux, install a C compiler and a shared SQLite 3 library. The SQLite
-package compiles its C bridge through `x/sqlite/build.keel` and loads SQLite
-at runtime. Kafka's gzip, LZ4, and Zstandard codecs use shared libraries
-when available.
+- An installed `keelc` toolchain (`>= 0.2.0`) providing the standard library and native runtime (`libkeel_rt`).
+- On macOS or Linux, a C compiler (`cc`/`clang`/`gcc`) and a system SQLite 3 shared library (`libsqlite3`). `x/sqlite` compiles its self-contained C bridge via `x/sqlite/build.keel` and loads `libsqlite3` dynamically at runtime.
+- Optional shared libraries for Kafka record-batch codecs (`zlib`, `lz4`, `zstd`) are probed dynamically when available.
 
-## Tests
+## Building & Running Tests
 
-Run the suite from the repository root.
+Run the full standalone verification suite from the repository root:
 
 ```sh
 KEELC=/path/to/keelc ./scripts/test.sh
 ```
 
-Omit `KEELC` to use `keelc` from `PATH`. The Bash runner builds the SQLite
-native archive and runs all 11 fixtures, including the SQL pools and the
-loopback mock-server tests for PostgreSQL, MySQL, Redis, and Kafka.
+Omit `KEELC` to use `keelc` from `PATH`. The runner builds the `x/sqlite` native C archive via `build.keel`, runs all 11 package and mock-server test suites (including `SqlConnPool`, driver pools, SQLite, PostgreSQL, MySQL, Redis, and Kafka), and asserts zero `std.internal` or `keel/runtime/` header references.
 
-Use these commands to build the SQLite library or run its demo individually.
+To build or run `x/sqlite` individually:
 
 ```sh
 keelc build x/sqlite -o libsqlite.a
