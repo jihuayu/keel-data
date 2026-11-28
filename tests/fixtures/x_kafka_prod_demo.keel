@@ -12,8 +12,7 @@ extern "c" fn keel_rt_audit_live_bytes() -> i64
 extern "c" fn keel_rt_audit_live_handles() -> i64
 
 fn require(ok: bool, label: String) -> void {
-    if !ok { println(label) }
-    assert_eq(if ok { 1 } else { 0 }, 1)
+    assert_msg(ok, label)
 }
 
 fn no_leaks(bytes: i64, handles: i64) -> void {
@@ -95,6 +94,11 @@ struct KafkaProdMockState {
     stopping: bool,
     disconnects: i64,
     metadata_requests: i64,
+    leader: i64,
+    producer_requests: i64,
+    next_sequence: i64,
+    batches: i64,
+    reroutes: i64,
 }
 
 fn mock_send(stream: TcpStream, correlation: i64, body: ByteBuffer, flexible: bool) -> Result[void, NetErr] {
@@ -126,15 +130,21 @@ fn mock_request(stream: TcpStream) -> Result[ByteBuffer, NetErr] {
 fn mock_versions(out: ByteBuffer, version: i64) -> void {
     require(version == 3, "flexible ApiVersions")
     number(out, 0, 2)
-    number(out, 5, 1)
-    for i in 0..4 {
-        let key = if i == 0 { 3 } else if i == 1 { 18 } else { 58 + i }
-        number(out, key, 2)
-        number(out, 0, 2)
-        number(out, if key == 3 { 1 } else if key == 18 { 3 } else { 0 }, 2)
-        number(out, 0, 1)
-    }
+    number(out, 7, 1)
+    mock_api(out, 0, 3)
+    mock_api(out, 3, 1)
+    mock_api(out, 18, 3)
+    mock_api(out, 22, 0)
+    mock_api(out, 60, 0)
+    mock_api(out, 61, 0)
     number(out, 0, 4)
+    number(out, 0, 1)
+}
+
+fn mock_api(out: ByteBuffer, key: i64, max: i64) -> void {
+    number(out, key, 2)
+    number(out, 0, 2)
+    number(out, max, 2)
     number(out, 0, 1)
 }
 
@@ -147,7 +157,7 @@ fn mock_broker(out: ByteBuffer, id: i64, port: i64) -> void {
 
 fn mock_metadata(mock: KafkaProdMock, out: ByteBuffer, version: i64) -> void {
     require(version == 1, "Metadata v1")
-    let _state = mock.state.update(|prev| { let mut s = prev; s.metadata_requests += 1; s })
+    let state = mock.state.update(|prev| { let mut s = prev; s.metadata_requests += 1; s })
     number(out, 2, 4)
     mock_broker(out, 1, mock.first.port)
     mock_broker(out, 2, mock.second.port)
@@ -159,11 +169,54 @@ fn mock_metadata(mock: KafkaProdMock, out: ByteBuffer, version: i64) -> void {
     number(out, 1, 4)
     number(out, 0, 2)
     number(out, 0, 4)
-    number(out, 2, 4)
+    number(out, state.leader, 4)
     number(out, 1, 4)
     number(out, 2, 4)
     number(out, 1, 4)
     number(out, 2, 4)
+}
+
+fn mock_init(out: ByteBuffer, req: ByteBuffer, start: i64, version: i64) -> void {
+    require(version == 0 && word(req, start, 2) == 65535, "InitProducerId with null transactional ID")
+    number(out, 0, 4)
+    number(out, 0, 2)
+    number(out, 671, 8)
+    number(out, 3, 2)
+}
+
+fn mock_produce(mock: KafkaProdMock, broker: i64, out: ByteBuffer, req: ByteBuffer, start: i64, version: i64) -> bool {
+    require(version == 3 && word(req, start, 2) == 65535 && word(req, start + 2, 2) == 65535, "idempotent Produce acks")
+    require(word(req, start + 8, 4) == 1 && word(req, start + 12, 2) == 6, "one Produce topic")
+    require(word(req, start + 20, 4) == 1 && word(req, start + 24, 4) == 0, "one Produce partition")
+    require(word(req, start + 32 + 43, 8) == 671 && word(req, start + 32 + 51, 2) == 3, "RecordBatch PID and epoch")
+    let sequence = word(req, start + 32 + 53, 4)
+    let count = word(req, start + 32 + 57, 4)
+    let prior = mock.state.get()
+    let code = if broker != 1 { 6 } else if sequence < prior.next_sequence { 46 } else { 0 }
+    let _next = mock.state.update(|prev| {
+        let mut s = prev
+        s.producer_requests += 1
+        if code == 6 {
+            require(sequence == 0 && count == 2 && broker == 2, "first micro-batch reached original leader")
+            s.leader = 1
+            s.reroutes += 1
+        } else if code == 0 {
+            require(sequence == s.next_sequence, "monotonic per-partition Produce sequence")
+            s.next_sequence += count
+            s.batches += 1
+        }
+        s
+    })
+    if code == 0 && sequence == 2 { return false }
+    number(out, 1, 4)
+    text(out, "events")
+    number(out, 1, 4)
+    number(out, 0, 4)
+    number(out, code, 2)
+    number(out, if code == 0 { 100 + sequence } else { -1 }, 8)
+    number(out, -1, 8)
+    number(out, 0, 4)
+    return true
 }
 
 fn mock_connection(mock: KafkaProdMock, mut stream: TcpStream, broker: i64) -> Result[void, NetErr] {
@@ -182,6 +235,8 @@ fn mock_connection(mock: KafkaProdMock, mut stream: TcpStream, broker: i64) -> R
         match key {
             18 => { mock_versions(out, version) },
             3 => { mock_metadata(mock, out, version) },
+            22 => { mock_init(out, request, start, version) },
+            0 => { if !mock_produce(mock, broker, out, request, start, version) { return Ok(void) } },
             60 => {
                 require(broker == 2, "multiplex request routed by broker ID")
                 let value = word(request, start, 4)
@@ -264,6 +319,66 @@ fn exercise_pool(mock: KafkaProdMock) -> Result[void, KafkaError] {
     return Ok(void)
 }
 
+fn expect_delivery(future: ProduceFuture, offset: i64) -> Result[void, KafkaError] {
+    let result = try future.await()
+    defer result.destroy()
+    require(result.topic == "events" && result.partition == 0 && result.offset == offset, "per-record Produce offset")
+    return Ok(void)
+}
+
+fn exercise_producer(mock: KafkaProdMock) -> Result[void, KafkaError] {
+    let mut cfg = KafkaPoolConfig.create()
+    defer cfg.destroy()
+    cfg.client.request_timeout_ms = 1000
+    let pool = try KafkaBrokerPool.connect("127.0.0.1", mock.first.port, cfg)
+    defer pool.close()
+    let mut config = AsyncProducerConfig.create()
+    config.linger_ms = 150
+    config.batch_size_bytes = 87
+    config.buffer_memory_bytes = 700
+    config.max_in_flight = 2
+    let producer = try AsyncProducer.start(pool, config)
+    let result = produce_records(producer, mock)
+    producer.close() catch |error| { require(false, error.message) }
+    return result
+}
+
+fn produce_records(producer: AsyncProducer, mock: KafkaProdMock) -> Result[void, KafkaError] {
+    let value = owned("foobar")
+    defer value.destroy()
+    let headers = Vec[KafkaHeader].create()
+    defer headers.destroy()
+    let record = KafkaProduceRecord { topic: "events", partition: 0, key: None, value: Some(value), headers: headers }
+    let first = try producer.send(record)
+    defer first.destroy()
+    let large = Bytes.owned_with_capacity(512) catch |_| { return Err(KafkaError { kind: KafkaErrorKind.OutOfMemory, code: 0, message: "test allocation" }) }
+    defer large.destroy()
+    for index in 0..512 { large.push_byte(1) catch |_| { require(false, "build oversized input") } }
+    let mut oversize = record
+    oversize.value = Some(large)
+    match producer.send(oversize) {
+        Ok(future) => { future.destroy(); require(false, "buffer backpressure") },
+        Err(error) => { require(error.kind == KafkaErrorKind.Busy, "buffer full returns Busy") },
+    }
+    let second = try producer.send(record)
+    defer second.destroy()
+    try expect_delivery(first, 100)
+    try expect_delivery(second, 101)
+    require(mock.state.get().reroutes == 1 && mock.state.get().batches == 1, "size-triggered micro-batch rerouted once")
+    let start = monotonic_now_ns()
+    let lingered = try producer.send(record)
+    defer lingered.destroy()
+    try expect_delivery(lingered, -1)
+    require(monotonic_now_ns() - start >= 100000000, "linger elapsed before the next batch")
+    let flushed = try producer.send(record)
+    defer flushed.destroy()
+    try producer.flush()
+    try expect_delivery(flushed, 103)
+    let abandoned = try producer.send(record)
+    abandoned.destroy()
+    return Ok(void)
+}
+
 fn stop_listener(listener: TcpListener) -> void {
     let mut wake = TcpStream.connect("127.0.0.1", listener.port) catch |_| {
         require(false, "wake mock accept loop")
@@ -280,12 +395,15 @@ fn main() -> i64 {
     let clients = TaskMgr.isolated(2, 0)
     let servers = TaskMgr.isolated(2, 2)
     let state = Mutex[KafkaProdMockState].create(KafkaProdMockState {
-        stopping: false, disconnects: 0, metadata_requests: 0,
+        stopping: false, disconnects: 0, metadata_requests: 0, leader: 2,
+        next_sequence: 0, producer_requests: 0, batches: 0, reroutes: 0,
     })
     let mock = KafkaProdMock { first: first, second: second, clients: clients, state: state }
     servers.spawn(move || { mock_accept(mock, first, 1) }) catch |_| { require(false, "start broker 1") }
     servers.spawn(move || { mock_accept(mock, second, 2) }) catch |_| { require(false, "start broker 2") }
     exercise_pool(mock) catch |error| { println(error.message); require(false, "broker pool scenario") }
+    exercise_producer(mock) catch |error| { println(error.message); require(false, "async producer scenario") }
+    require(state.get().next_sequence == 5 && state.get().producer_requests == 6, "close drained all records with bounded retries")
     let _stopped = state.update(|prev| { let mut s = prev; s.stopping = true; s })
     stop_listener(first)
     stop_listener(second)

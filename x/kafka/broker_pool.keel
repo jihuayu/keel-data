@@ -506,3 +506,45 @@ impl KafkaMultiplex {
         return false
     }
 }
+
+fn pool_discover[C, T](pool: KafkaBrokerPool, input: C,
+                       send: fn(KafkaPoolPeer, KafkaBrokerPool, C) -> Result[T, KafkaError]) -> Result[T, KafkaError] {
+    let metadata = try pool.metadata()
+    defer metadata.destroy()
+    let mut failure = disconnected()
+    for index in 0..metadata.brokers.len() {
+        let peer = try pool.peer(metadata.brokers.iter_get(index))
+        let response = send(peer, pool, input) catch |error| {
+            if !retry_transport(error) && error.code != 35 { return Err(error) }
+            failure = error
+            continue
+        }
+        return Ok(response)
+    }
+    return Err(failure)
+}
+
+impl KafkaPoolPeer {
+    fn send_unacknowledged(self, pool: KafkaBrokerPool, key: i16, version: i16,
+                           body: ByteBuffer) -> Result[void, KafkaError] {
+        self.permits.acquire()
+        defer self.permits.release()
+        self.writer.lock()
+        defer self.writer.unlock()
+        let connection = try self.connect(pool)
+        let _supported = try select_api_version(connection.versions, key, version, version)
+        let previous = connection.next_id.get()
+        let correlation = if previous == 2147483647 { 1 as i32 } else { previous + 1 }
+        let frame = try kafka_request_frame(pool.client_id, key, version, false, correlation, body)
+        defer frame.destroy()
+        connection.next_id.set(correlation)
+        let wire = connection.wire
+        let timeout = pool.request_timeout_ms
+        with_cancel_shield(timeout, || { wire.write_all(frame) }) catch |error| {
+            connection.fail(error)
+            connection.scope.cancel()
+            return Err(error)
+        }
+        return Ok(void)
+    }
+}

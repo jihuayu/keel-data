@@ -9,6 +9,8 @@ import record_batch
 import client
 import group
 import broker_pool
+import accumulator
+import producer
 
 import std.bytes.{ByteBuffer}
 import std.collections.{Vec}
