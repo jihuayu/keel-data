@@ -1,0 +1,72 @@
+//! Exact SQL values and unified driver scanning.
+
+import x.sql.{Decimal, DecimalErr, DecimalRounding}
+import std.text.{repeat}
+
+fn decimal(text: String) -> Decimal {
+    return Decimal.parse(text) catch |_| { assert_msg(false, "invalid test decimal"); return Decimal.from_i64(0) }
+}
+
+fn check_decimal() -> Result[void, DecimalErr] {
+    let half = DecimalRounding.HalfEven
+    let sum = try decimal("0.1").add(decimal("0.2"))
+    assert(sum.eq(decimal("0.3")))
+    assert(decimal("+42").eq(decimal("42.00")))
+    assert(decimal("1e-6").to_string() == "0.000001")
+    assert(decimal("0.001e+6").to_string() == "1000")
+    assert(decimal("-.0001").to_string() == "-0.0001")
+    assert(decimal("1.").to_string() == "1")
+    assert(decimal("-0.00").is_zero() && !decimal("-0.00").is_negative())
+    assert(decimal("-0.01").cmp(decimal("-0.009")) < 0)
+    assert(decimal("0.000000").cmp(decimal("0.000001")) < 0)
+    assert(decimal("-7").abs().eq(decimal("7")))
+    assert(decimal("7").neg().eq(decimal("-7")))
+    let cancellation = try decimal("1.02").sub(decimal("1.02000"))
+    assert(cancellation.to_string() == "0.00000")
+
+    let lhs = decimal("12345678901234567890123456789012345678")
+    let product = try lhs.mul(decimal("99999999999999999999"))
+    assert(product.to_string() == "1234567890123456788999999999999999999909876543210987654322")
+    let quotient = try product.div_scale(lhs, 2, half)
+    assert(quotient.to_string() == "99999999999999999999.00")
+    let recurring = try decimal("2").div_scale(decimal("3"), 38, half)
+    assert(recurring.to_string() == "0.66666666666666666666666666666666666667")
+    assert((try decimal("5").div_scale(decimal("2"), 0, half)).to_string() == "2")
+    assert((try decimal("7").div_scale(decimal("2"), 0, half)).to_string() == "4")
+    assert((try decimal("-2.5").rescale(0, DecimalRounding.HalfUp)).to_string() == "-3")
+    assert((try decimal("-2.59").rescale(0, DecimalRounding.Truncate)).to_string() == "-2")
+    assert((try decimal("-0.0001").rescale(0, DecimalRounding.Floor)).to_string() == "-1")
+    assert((try decimal("0.0001").rescale(0, DecimalRounding.Ceil)).to_string() == "1")
+    assert((try decimal("-7").div_scale(decimal("3"), 0, DecimalRounding.Ceil)).to_string() == "-2")
+    assert((try decimal("-7").div_scale(decimal("3"), 0, DecimalRounding.Floor)).to_string() == "-3")
+    assert((try decimal("1.25001").rescale(1, half)).to_string() == "1.3")
+
+    let minimum = -9223372036854775807 - 1
+    let min_decimal = Decimal.from_i64(minimum)
+    assert((try min_decimal.to_i64()) == minimum)
+    assert((try decimal("9223372036854775807.00").to_i64()) == 9223372036854775807)
+    assert(match decimal("9223372036854775808").to_i64() { Err(DecimalErr.Overflow) => true, _ => false })
+    assert(match decimal("0.1").to_i64() { Err(DecimalErr.Inexact) => true, _ => false })
+    assert(match Decimal.parse("1e-129") { Err(DecimalErr.InvalidScale) => true, _ => false })
+    assert(match Decimal.parse("1.2.3") { Err(DecimalErr.InvalidSyntax) => true, _ => false })
+    assert(match Decimal.parse("1e+") { Err(DecimalErr.InvalidSyntax) => true, _ => false })
+    assert(match decimal("1").div_scale(decimal("0"), 1, half) { Err(DecimalErr.DivisionByZero) => true, _ => false })
+    assert(match decimal(repeat("9", 128)).add(decimal("1")) { Err(DecimalErr.Overflow) => true, _ => false })
+    assert(match decimal(repeat("9", 128)).mul(decimal("2")) { Err(DecimalErr.Overflow) => true, _ => false })
+    assert(match decimal(repeat("9", 128)).div_scale(decimal("1"), 1, half) { Err(DecimalErr.Overflow) => true, _ => false })
+
+    let original = decimal("-12345678901234567890.000")
+    let bytes = try original.to_bytes()
+    defer bytes.destroy()
+    assert(bytes.len() == 14)
+    let decoded = try Decimal.from_bytes(bytes)
+    assert(decoded.eq(original) && decoded.scale() == original.scale())
+    bytes.set(2, 255) catch |_| { assert_msg(false, "set decimal byte") }
+    assert(match Decimal.from_bytes(bytes) { Err(DecimalErr.InvalidEncoding) => true, _ => false })
+    return Ok(void)
+}
+
+fn main() -> i32 {
+    check_decimal() catch |_| { assert_msg(false, "decimal fixture") }
+    return 0
+}
