@@ -1,0 +1,8 @@
+.keel-cache/
+.keel-out/
+.keel-run-*/
+.keel-test.*/
+.keel-sqlite-*/
+.keel-driver-pools-*/
+*.o
+*.a
