@@ -92,7 +92,10 @@ impl StreamHttpReader {
         try self.check_cancel()
         self.clear()
         let chunk = try self.socket.recv(65536)
-        try self.check_cancel()
+        if stream_cancel_requested(self.cancel) {
+            chunk.destroy()
+            return Err(StreamError.Canceled)
+        }
         self.chunk = Some(chunk)
         self.offset = 0
         return Ok(chunk)

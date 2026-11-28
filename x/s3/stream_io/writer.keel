@@ -202,6 +202,15 @@ impl Writer {
     fn upload_part(mut self) -> Result[bool, StreamError] {
         let length = self.buffered()
         if length == 0 { return Ok(false) }
+        if self.canceled || stream_cancel_requested(self.cancel) {
+            self.canceled = true
+            self.state = StreamState.Canceled
+            match self.cleanup(CleanupReason.Canceled) {
+                Ok(_) => {},
+                Err(_) => {},
+            }
+            return Err(StreamError.Canceled)
+        }
         if self.parts_len >= self.config.max_parts {
             let error = StreamError.Invalid("multipart part limit reached")
             match self.cleanup(CleanupReason.Failed) {
@@ -267,6 +276,15 @@ impl Writer {
             }
             self.state = StreamState.Failed
             return Err(error)
+        }
+        if self.canceled || stream_cancel_requested(self.cancel) {
+            self.canceled = true
+            self.state = StreamState.Canceled
+            match self.cleanup(CleanupReason.Canceled) {
+                Ok(_) => {},
+                Err(_) => {},
+            }
+            return Err(StreamError.Canceled)
         }
         let upload_id = match self.upload_id {
             Some(id) => id,
