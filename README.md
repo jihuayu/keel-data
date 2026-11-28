@@ -29,7 +29,7 @@ Run the full standalone verification suite from the repository root:
 KEELC=/path/to/keelc ./scripts/test.sh
 ```
 
-Omit `KEELC` to use `keelc` from `PATH`. The runner builds the `x/sqlite` native C archive via `build.keel`, runs all 11 package and mock-server test suites (including `SqlConnPool`, driver pools, SQLite, PostgreSQL, MySQL, Redis, and Kafka), and asserts zero `std.internal` or `keel/runtime/` header references.
+Omit `KEELC` to use `keelc` from `PATH`. The runner builds the `x/sql` and `x/sqlite` native archives, runs 12 fixtures covering SQL types and scanning, connection pools, SQLite, PostgreSQL, MySQL, Redis, and Kafka, and asserts zero `std.internal` or `keel/runtime/` header references.
 
 To build or run `x/sqlite` individually:
 
