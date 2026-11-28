@@ -2,6 +2,7 @@
 
 package x.amqp.tls
 
+import std.text.scan.{byte_at, byte_len, contains}
 import std.tls.{TlsClientConfig}
 import std.url.{Url, percent_decode}
 
@@ -30,7 +31,7 @@ impl AmqpEndpoint {
         } else {
             return Err(amqp_tls_invalid("AMQP URL scheme must be amqp or amqps"))
         }
-        if parsed.host == "" { return Err(amqp_tls_invalid("AMQP URL requires a host")) }
+        let host = try amqp_endpoint_host(parsed.host)
         if parsed.raw_query != "" { return Err(amqp_tls_invalid("AMQP URL query parameters are not supported")) }
         if parsed.fragment != None { return Err(amqp_tls_invalid("AMQP URL does not accept a fragment")) }
         let username = try amqp_endpoint_decode(parsed.username, "username")
@@ -54,7 +55,7 @@ impl AmqpEndpoint {
         let decoded_vhost = try amqp_endpoint_decode(encoded_vhost, "vhost")
         let vhost = if decoded_vhost == "" { "/" } else { decoded_vhost }
         return Ok(AmqpEndpoint {
-            secure: secure, host: parsed.host, port: port,
+            secure: secure, host: host, port: port,
             username: username, password: password, vhost: vhost,
         })
     }
@@ -64,7 +65,7 @@ impl AmqpEndpoint {
     }
 
     pub fn authority(self) -> String {
-        let host = if amqp_endpoint_has_colon(self.host) { "[" ++ self.host ++ "]" } else { self.host }
+        let host = if contains(self.host, ":") { "[" ++ self.host ++ "]" } else { self.host }
         let default_port = AmqpEndpoint.default_port(self.secure)
         if self.port == default_port { return host }
         return host ++ ":" ++ amqp_endpoint_i64(self.port)
@@ -80,11 +81,37 @@ fn amqp_endpoint_after_slash(text: String) -> String {
     return amqp_endpoint_slice(text, 1, text.len)
 }
 
-fn amqp_endpoint_has_colon(text: String) -> bool {
-    for i in 0..text.len {
-        if amqp_endpoint_byte(text, i) == 58 { return true }
+// Validate IPv6 before decoding, so a registered name cannot decode into a
+// bracketed literal or an authority delimiter. IPv4 uses the same ASCII
+// character rules as a DNS name and std.tls recognizes it as an IP identity.
+fn amqp_endpoint_host(host: String) -> Result[String, AmqpTlsError] {
+    if contains(host, ":") {
+        let literal = Url.parse("amqps://[" ++ host ++ "]") catch |error| { return Err(AmqpTlsError.Url(error)) }
+        if literal.host == host && byte_at(host, 0) != 118 && byte_at(host, 0) != 86 { return Ok(host) }
+        return Err(amqp_tls_invalid("invalid AMQP IPv6 host"))
     }
-    return false
+    let decoded = try amqp_endpoint_decode(host, "host")
+    let size = byte_len(decoded)
+    let end = if byte_at(decoded, size - 1) == 46 { size - 1 } else { size }
+    if end < 1 || end > 253 { return Err(amqp_tls_invalid("invalid AMQP DNS hostname")) }
+    let mut label_size = 0
+    let mut previous = 0
+    for i in 0..end {
+        let ch = byte_at(decoded, i)
+        if ch == 46 {
+            if label_size == 0 || previous == 45 { return Err(amqp_tls_invalid("invalid AMQP DNS label")) }
+            label_size = 0
+        } else {
+            let alnum = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57)
+            if (!alnum && (ch != 45 || label_size == 0)) || label_size == 63 {
+                return Err(amqp_tls_invalid("invalid AMQP DNS label"))
+            }
+            label_size += 1
+        }
+        previous = ch
+    }
+    if label_size == 0 || previous == 45 { return Err(amqp_tls_invalid("invalid AMQP DNS label")) }
+    return Ok(decoded)
 }
 
 fn amqp_endpoint_byte(text: String, index: i64) -> i64 {
@@ -136,8 +163,7 @@ impl AmqpTlsConfig {
     }
 
     fn resolve(self, endpoint: AmqpEndpoint) -> Result[TlsClientConfig, AmqpTlsError] {
-        let hostname = if self.server_name == "" { endpoint.host } else { self.server_name }
-        if hostname == "" { return Err(amqp_tls_invalid("AMQP TLS server name is empty")) }
+        let hostname = try amqp_endpoint_host(if self.server_name == "" { endpoint.host } else { self.server_name })
         return Ok(TlsClientConfig {
             hostname: hostname, ca_file: self.ca_file, deadline_ns: self.deadline_ns,
         })

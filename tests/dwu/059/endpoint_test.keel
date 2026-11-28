@@ -9,7 +9,6 @@ import x.amqp.tls.{
     amqp_select_tls,
 }
 
-import std.tls.{TlsErr}
 import std.url.{UrlErr}
 
 fn require(condition: bool, label: String) -> void {
@@ -33,13 +32,13 @@ fn expect_invalid(result: Result[AmqpEndpoint, AmqpTlsError], label: String) -> 
 fn main() -> i64 {
     require(AMQP_DEFAULT_PORT == 5672 && AMQPS_DEFAULT_PORT == 5671, "AMQP default ports")
 
-    let secure = AmqpEndpoint.parse("amqps://alice:p%40ss@broker.example/%2Fprod") catch |_| {
+    let secure = AmqpEndpoint.parse("amqps://alice:p%40ss@%62roker%2Eexample/%2Fprod") catch |_| {
         require(false, "parse amqps URL")
         return 1
     }
     require(secure.secure && secure.host == "broker.example" && secure.port == 5671 &&
         secure.username == "alice" && secure.password == "p@ss" && secure.vhost == "/prod",
-        "amqps scheme and decoded credentials",
+        "amqps scheme and decoded host and credentials",
     )
     require(secure.authority() == "broker.example", "default secure authority")
 
@@ -70,6 +69,12 @@ fn main() -> i64 {
     expect_invalid(AmqpEndpoint.parse("redis://localhost"), "unsupported scheme")
     expect_invalid(AmqpEndpoint.parse("amqp:///vhost"), "missing host")
     expect_invalid(AmqpEndpoint.parse("amqp://localhost:0"), "zero port")
+    expect_invalid(AmqpEndpoint.parse("amqp://host%2Fname"), "encoded host delimiter")
+    expect_invalid(AmqpEndpoint.parse("amqp://%3A%3A1"), "encoded IPv6 separator")
+    expect_invalid(AmqpEndpoint.parse("amqp://host%00name"), "encoded host NUL")
+    expect_invalid(AmqpEndpoint.parse("amqp://host%252Ename"), "double-encoded hostname")
+    expect_invalid(AmqpEndpoint.parse("amqp://bad..example"), "empty DNS label")
+    expect_invalid(AmqpEndpoint.parse("amqp://bad%2D.example"), "trailing DNS label hyphen")
     expect_invalid(AmqpEndpoint.parse("amqp://localhost/%ZZ"), "invalid percent escape")
     expect_invalid(AmqpEndpoint.parse("amqp://localhost/vhost?ttl=1"), "query rejected")
     expect_invalid(AmqpEndpoint.parse("amqp://localhost/vhost#fragment"), "fragment rejected")
@@ -98,7 +103,7 @@ fn main() -> i64 {
         "TLS host follows URL hostname",
     )
     let overridden = amqp_select_tls(secure,
-        Some(AmqpTlsConfig.create(ca).with_server_name("amqp.internal").with_deadline_ns(77)),
+        Some(AmqpTlsConfig.create(ca).with_server_name("%61mqp.internal").with_deadline_ns(77)),
     ) catch |_| {
         require(false, "select overridden TLS")
         return 7
