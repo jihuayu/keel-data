@@ -306,6 +306,11 @@ impl KafkaPoolPeer {
     // reader only takes the connection lock to deliver a completed frame.
     fn request(self, pool: KafkaBrokerPool, key: i16, version: i16, flexible: bool,
                body: ByteBuffer) -> Result[ByteBuffer, KafkaError] {
+        return self.request_with_timeout(pool, key, version, flexible, body, pool.request_timeout_ms)
+    }
+
+    fn request_with_timeout(self, pool: KafkaBrokerPool, key: i16, version: i16, flexible: bool,
+                            body: ByteBuffer, timeout_ms: i64) -> Result[ByteBuffer, KafkaError] {
         self.permits.acquire()
         defer self.permits.release()
         let completion = Completion.try_create() orelse { return Err(memory()) }
@@ -313,7 +318,7 @@ impl KafkaPoolPeer {
         let result = try OwnedSlot[KafkaReplyOutcome].create(KafkaReplyOutcome { value: Err(disconnected()) })
         defer result.destroy()
         let generation = try self.submit(pool, key, version, flexible, body, completion, result)
-        let deadline = monotonic_now_ns() + pool.request_timeout_ms * 1000000
+        let deadline = monotonic_now_ns() + timeout_ms * 1000000
         completion.wait_until(deadline) catch |_| {
             self.writer.lock()
             defer self.writer.unlock()
@@ -386,6 +391,12 @@ impl KafkaPoolPeer {
         }
         return Ok(connection)
     }
+}
+
+fn broker_poll_timeout(pool: KafkaBrokerPool, broker_wait_ms: i64) -> i64 {
+    // Allow time for broker processing and transport after the requested wait.
+    let timeout_ms = broker_wait_ms + 1000
+    return if timeout_ms > pool.request_timeout_ms { timeout_ms } else { pool.request_timeout_ms }
 }
 
 struct KafkaOpenedBroker {

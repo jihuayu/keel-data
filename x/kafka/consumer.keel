@@ -112,7 +112,7 @@ impl AsyncConsumer {
         if group_id == "" || byte_len(group_id) > 32767 || topics.is_empty() || config.heartbeat_interval_ms < 1 ||
            config.session_timeout_ms <= config.heartbeat_interval_ms || config.session_timeout_ms > 2147483647 ||
            config.fetch_max_bytes <= 0 || config.fetch_max_bytes > kafka_max_frame() ||
-           config.fetch_max_wait_ms < 0 || config.fetch_max_wait_ms >= pool.request_timeout_ms ||
+           config.fetch_max_wait_ms < 0 || config.fetch_max_wait_ms > 2147483647 ||
            config.max_prefetch_batches < 1 || config.max_prefetch_batches > 65536 ||
            config.max_in_flight < 1 || config.max_in_flight > 1024 {
             return Err(protocol("invalid Kafka async consumer configuration"))

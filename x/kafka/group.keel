@@ -258,9 +258,20 @@ impl KafkaGroupSession {
     }
 
     fn exchange(self, key: i16, version: i16, flexible: bool, body: ByteBuffer) -> Result[ByteBuffer, KafkaError] {
+        return self.exchange_with_wait(key, version, flexible, body, None)
+    }
+
+    fn exchange_with_wait(self, key: i16, version: i16, flexible: bool, body: ByteBuffer,
+                          broker_wait_ms: Option[i64]) -> Result[ByteBuffer, KafkaError] {
         return match self.transport {
             KafkaGroupTransport.Legacy(client) => client.exchange(key, version, flexible, body),
-            KafkaGroupTransport.Pooled(pool) => (try pool.peer(try self.coordinator())).request(pool, key, version, flexible, body),
+            KafkaGroupTransport.Pooled(pool) => {
+                let timeout = match broker_wait_ms {
+                    Some(wait) => broker_poll_timeout(pool, wait),
+                    None => pool.request_timeout_ms,
+                }
+                (try pool.peer(try self.coordinator())).request_with_timeout(pool, key, version, flexible, body, timeout)
+            },
         }
     }
 
@@ -359,7 +370,7 @@ impl KafkaGroupSession {
         try integer(body, 1, 4)
         try string(body, "cooperative-sticky", false)
         try bytes_field(body, subscription, false)
-        let reply = try self.exchange(11, version, false, body)
+        let reply = try self.exchange_with_wait(11, version, false, body, Some(timeout_ms))
         defer reply.destroy()
         let r = try kafka_response_body(reply, false)
         defer r.destroy()

@@ -441,6 +441,8 @@ fn mock_fetch_batch(out: ByteBuffer, offset: i64, attributes: i64, value: String
 }
 
 fn mock_fetch(mock: KafkaProdMock, out: ByteBuffer, req: ByteBuffer, start: i64, version: i64, broker: i64) -> void {
+    let wait = word(req, start + 4, 4)
+    if wait == 350 { test_pause(wait) }
     let partition = word(req, start + 33, 4)
     require(version == 4 && (partition == 0 && broker == 1 || partition == 1 && broker == 2), "Fetch reached the partition leader")
     let isolation = word(req, start + 16, 1)
@@ -1096,10 +1098,10 @@ fn transaction_records(producer: AsyncProducer) -> Result[void, KafkaError] {
 fn exercise_isolation(mock: KafkaProdMock) -> Result[void, KafkaError] {
     let mut cfg = KafkaPoolConfig.create()
     defer cfg.destroy()
-    cfg.client.request_timeout_ms = 1000
+    cfg.client.request_timeout_ms = 200
     let pool = try KafkaBrokerPool.connect("127.0.0.1", mock.first.port, cfg)
     defer pool.close()
-    let committed = try pool.fetch("events", 0, 0, 8192, 0, KafkaIsolationLevel.ReadCommitted)
+    let committed = try pool.fetch("events", 0, 0, 8192, 350, KafkaIsolationLevel.ReadCommitted)
     defer committed.destroy()
     require(committed.records.len() == 1 && committed.records.iter_get(0).offset == 2 &&
             committed.next_offset == 3, "read-committed skips aborted data, control batches, and unstable offsets")

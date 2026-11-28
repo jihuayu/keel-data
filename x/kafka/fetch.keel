@@ -42,7 +42,7 @@ impl KafkaBrokerPool {
         let version = try peer.version(self, 1, 4, 11)
         let body = try partition_fetch_body(request, version)
         defer body.destroy()
-        let reply = try peer.request(self, 1, version, false, body)
+        let reply = try peer.request_with_timeout(self, 1, version, false, body, broker_poll_timeout(self, request.wait))
         defer reply.destroy()
         return read_partition_fetch(reply, request, version)
     }
