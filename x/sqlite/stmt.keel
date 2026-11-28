@@ -3,6 +3,7 @@
 package x.sqlite
 
 import ffi
+import x.sql.{sql_finish_exec}
 
 import std.bytes.{Bytes, ByteBuffer}
 import std.collections.{Vec}
@@ -85,6 +86,16 @@ impl SqliteStmt {
     // the statement or failing to read a row rolls back its write.
     // Call reset before executing the statement again.
     pub fn step(self) -> Result[bool, SqliteError] {
+        if let Some(observer) = self.db.observer {
+            let sql = unsafe { keel_sqlite_statement_sql(self.handle) }
+            let count = unsafe { keel_sqlite_bind_parameter_count(self.handle) } as i64
+            let start = observer.start("sqlite", "step", sql, if count < 0 { 0 } else { count }, self.db.observed_wait_ns)
+            return sql_finish_exec[bool, SqliteError](observer, start, self.step_raw(), |_| None, sqlite_hook_error)
+        }
+        return self.step_raw()
+    }
+
+    fn step_raw(self) -> Result[bool, SqliteError] {
         let stmt = try self.require_open()
         let cursor = SqliteCursor { db: self.db, stmt: stmt }
         let status = unsafe { keel_sqlite_step_rows(stmt) }

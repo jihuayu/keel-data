@@ -7,6 +7,7 @@ import wire
 import auth
 import stmt
 
+import x.sql.{SqlHook, SqlObserver, SqlHookError, sql_finish_exec}
 import std.bytes.{ByteBuffer}
 import std.mem.{ArenaMgr, ArenaRef, UnsafeCell}
 import std.net.{TcpStream}
@@ -62,6 +63,8 @@ impl MysqlSessionSlot {
 // Client and statement copies share a generation. Close invalidates all of
 // them. An overlapping operation returns Busy.
 pub struct MysqlClient {
+    observer: Option[SqlObserver],
+    observed_wait_ns: Option[i64],
     slot: Option[MysqlSessionSlot],
 }
 
@@ -85,6 +88,22 @@ fn mysql_connection(tcp: TcpStream, limit: i64) -> Result[MysqlSessionSlot, Mysq
 }
 
 impl MysqlClient {
+    pub fn with_hook(self, hook: dyn SqlHook) -> MysqlClient {
+        return self.with_observer(SqlObserver.create(hook))
+    }
+
+    pub fn with_observer(self, observer: SqlObserver) -> MysqlClient {
+        let mut client = self
+        client.observer = Some(observer)
+        return client
+    }
+
+    fn observed_lease(self, observer: SqlObserver, wait_ns: i64) -> MysqlClient {
+        let mut client = self.with_observer(observer)
+        client.observed_wait_ns = Some(wait_ns)
+        return client
+    }
+
     pub fn connect(host: String, port: i64, config: MysqlConfig) -> Result[MysqlClient, MysqlError] {
         return MysqlClient.open(host, port, config, None)
     }
@@ -107,7 +126,7 @@ impl MysqlClient {
             conn.disconnect(false)
             return Err(error)
         }
-        return Ok(MysqlClient { slot: Some(slot) })
+        return Ok(MysqlClient { slot: Some(slot), observer: None, observed_wait_ns: None })
     }
 
     pub fn is_open(self) -> bool {
@@ -139,6 +158,15 @@ impl MysqlClient {
     }
 
     pub fn query(self, sql: String) -> Result[MysqlRows, MysqlError] {
+        if let Some(observer) = self.observer {
+            let start = observer.start("mysql", "query", sql, 0, self.observed_wait_ns)
+            return sql_finish_exec[MysqlRows, MysqlError](observer, start, self.query_raw(sql),
+                |rows| mysql_hook_affected(rows.affected_rows()), mysql_hook_error)
+        }
+        return self.query_raw(sql)
+    }
+
+    fn query_raw(self, sql: String) -> Result[MysqlRows, MysqlError] {
         let slot = self.slot orelse { return Err(mysql_closed()) }
         let conn = try slot.acquire()
         defer slot.release()
@@ -151,7 +179,16 @@ impl MysqlClient {
     }
 
     pub fn exec(self, sql: String) -> Result[MysqlExecResult, MysqlError] {
-        let rows = try self.query(sql)
+        if let Some(observer) = self.observer {
+            let start = observer.start("mysql", "exec", sql, 0, self.observed_wait_ns)
+            return sql_finish_exec[MysqlExecResult, MysqlError](observer, start, self.exec_raw(sql),
+                |result| mysql_hook_affected(result.affected_rows), mysql_hook_error)
+        }
+        return self.exec_raw(sql)
+    }
+
+    fn exec_raw(self, sql: String) -> Result[MysqlExecResult, MysqlError] {
+        let rows = try self.query_raw(sql)
         defer rows.destroy()
         return Ok(rows.result)
     }
@@ -196,6 +233,27 @@ impl MysqlClient {
         }
         return Ok(stmt)
     }
+}
+
+fn mysql_hook_affected(rows: u64) -> Option[i64] {
+    if rows > 9223372036854775807 { return None }
+    return Some(rows as i64)
+}
+
+fn mysql_hook_error(error: MysqlError) -> SqlHookError {
+    let kind = match error.kind {
+        MysqlErrorKind.Network(_) => "Network",
+        MysqlErrorKind.Tls(_) => "Tls",
+        MysqlErrorKind.TlsRefused => "TlsRefused",
+        MysqlErrorKind.Authentication => "Authentication",
+        MysqlErrorKind.Protocol => "Protocol",
+        MysqlErrorKind.Server => "Server",
+        MysqlErrorKind.FrameTooLarge => "FrameTooLarge",
+        MysqlErrorKind.OutOfMemory => "OutOfMemory",
+        MysqlErrorKind.Closed => "Closed",
+        MysqlErrorKind.Busy => "Busy",
+    }
+    return SqlHookError { kind: kind, message: "MySQL operation failed" }
 }
 
 impl MysqlConn {

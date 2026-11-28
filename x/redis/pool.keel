@@ -2,7 +2,7 @@
 
 package x.redis
 
-import x.sql.{ConnManager, PoolConfig, PoolErr, PoolStats, Pooled, RecycleAction, SqlConnPool}
+import x.sql.{ConnManager, PoolConfig, PoolErr, PoolStats, Pooled, RecycleAction, SqlConnPool, SqlObserver}
 import std.tls.{TlsClientConfig}
 
 // Cross-package trait specialization requires public manager methods.
@@ -33,6 +33,7 @@ impl ConnManager for RedisPoolManager {
 pub type RedisLease = Pooled[RedisClient, RedisError]
 
 pub struct RedisPool {
+    observer: Option[SqlObserver],
     pool: SqlConnPool[RedisClient, RedisError],
 }
 
@@ -49,9 +50,10 @@ impl RedisPool {
 
     fn open_with_tls(host: String, port: i64, pool_config: PoolConfig,
                      tls: Option[TlsClientConfig]) -> Result[RedisPool, PoolErr[RedisError]] {
+        let options = pool_config.for_driver("redis", "redis")
         let manager = RedisPoolManager { host: host, port: port, tls: tls }
-        let pool = try SqlConnPool[RedisClient, RedisError].open[RedisPoolManager](manager, pool_config)
-        return Ok(RedisPool { pool: pool })
+        let pool = try SqlConnPool[RedisClient, RedisError].open[RedisPoolManager](manager, options)
+        return Ok(RedisPool { pool: pool, observer: options.observer })
     }
 
     pub fn acquire(self) -> Result[RedisLease, PoolErr[RedisError]] { return self.pool.acquire() }
@@ -59,6 +61,10 @@ impl RedisPool {
     // Use the client only within the callback. Raw commands that change
     // connection state retire the connection when the lease is released.
     pub fn with_conn[R](self, lease: RedisLease, use_conn: fn(RedisClient) -> R) -> Result[R, PoolErr[RedisError]] {
+        if let Some(observer) = self.observer {
+            let wait = lease.pool_wait_ns()
+            return self.pool.with_conn[R](lease, |client: RedisClient| use_conn(client.observed_lease(observer, wait)))
+        }
         return self.pool.with_conn[R](lease, use_conn)
     }
 

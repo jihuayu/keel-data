@@ -29,6 +29,7 @@ extern "c" fn keel_sqlite_prepare(db: i64, sql: String) -> i64
 extern "c" fn keel_sqlite_prepare_next(db: i64, sql: String, offset: i64) -> i64
 extern "c" fn keel_sqlite_next_offset(stmt: i64) -> i64
 extern "c" fn keel_sqlite_stmt_is_open(stmt: i64) -> i32
+extern "c" fn keel_sqlite_statement_sql(stmt: i64) -> String
 extern "c" fn keel_sqlite_bind_parameter_count(stmt: i64) -> i32
 extern "c" fn keel_sqlite_bind_parameter_index(stmt: i64, name: String) -> i32
 extern "c" fn keel_sqlite_bind_null(stmt: i64, index: i64) -> i32

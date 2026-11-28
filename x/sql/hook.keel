@@ -190,3 +190,13 @@ impl SqlObserver {
         }
     }
 }
+
+// Finish exactly once while preserving the driver's result and ownership.
+pub fn sql_finish_exec[T, E](observer: SqlObserver, start: SqlExecStart, result: Result[T, E],
+                             affected: fn(T) -> Option[i64], describe: fn(E) -> SqlHookError) -> Result[T, E] {
+    match result {
+        Ok(value) => observer.finish(start, affected(value), None),
+        Err(error) => observer.finish(start, None, Some(describe(error))),
+    }
+    return result
+}

@@ -4,6 +4,7 @@ package x.sqlite
 
 import ffi
 
+import x.sql.{SqlHook, SqlObserver, SqlHookError, sql_finish_exec}
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.encoding.{ByteString}
@@ -11,10 +12,28 @@ import std.encoding.{ByteString}
 // One owner serializes exchanges and closes the connection. Closing it
 // invalidates every copy of the handle and all its statements and BLOBs.
 pub struct SqliteDb {
+    observer: Option[SqlObserver],
+    observed_wait_ns: Option[i64],
     handle: i64,
 }
 
 impl SqliteDb {
+    pub fn with_hook(self, hook: dyn SqlHook) -> SqliteDb {
+        return self.with_observer(SqlObserver.create(hook))
+    }
+
+    pub fn with_observer(self, observer: SqlObserver) -> SqliteDb {
+        let mut client = self
+        client.observer = Some(observer)
+        return client
+    }
+
+    fn observed_lease(self, observer: SqlObserver, wait_ns: i64) -> SqliteDb {
+        let mut client = self.with_observer(observer)
+        client.observed_wait_ns = Some(wait_ns)
+        return client
+    }
+
     pub fn open(path: String) -> Result[SqliteDb, SqliteError] {
         return SqliteDb.open_with_config(SqliteConfig.create(path))
     }
@@ -31,7 +50,7 @@ impl SqliteDb {
         let flags: i32 = if config.read_only { 65 } else if config.create { 70 } else { 66 }
         let handle = unsafe { keel_sqlite_open(config.path, flags) }
         if handle == 0 { return Err(sqlite_diagnostic(0, true)) }
-        let db = SqliteDb { handle: handle }
+        let db = SqliteDb { handle: handle, observer: None, observed_wait_ns: None }
         db.configure(config) catch |error| {
             db.close() catch |_| {}
             return Err(error)
@@ -111,31 +130,43 @@ impl SqliteDb {
     // Run each statement in order and return the last statement's result.
     // Wrap scripts in an explicit transaction to group their writes.
     pub fn exec(self, sql: String) -> Result[SqliteExecResult, SqliteError] {
-        let rows = try self.script(sql, false)
+        let rows = try self.run_sql("exec", sql, None, false)
         return Ok(rows.result)
     }
 
     pub fn query(self, sql: String) -> Result[SqliteRows, SqliteError] {
-        return self.script(sql, true)
+        return self.run_sql("query", sql, None, true)
     }
 
     pub fn exec_params(self, sql: String, params: Vec[SqliteValue]) -> Result[SqliteExecResult, SqliteError] {
-        let rows = try self.parameterized(sql, params, false)
+        let rows = try self.run_sql("exec", sql, Some(params), false)
         return Ok(rows.result)
     }
 
     pub fn query_params(self, sql: String, params: Vec[SqliteValue]) -> Result[SqliteRows, SqliteError] {
-        return self.parameterized(sql, params, true)
+        return self.run_sql("query", sql, Some(params), true)
     }
 
     // Execute a complete PRAGMA statement and return its result.
     pub fn pragma(self, sql: String) -> Result[SqliteRows, SqliteError] { return self.query(sql) }
 
-    fn parameterized(self, sql: String, params: Vec[SqliteValue], want_rows: bool) -> Result[SqliteRows, SqliteError] {
+    fn run_sql(self, operation: String, sql: String, params: Option[Vec[SqliteValue]],
+               want_rows: bool) -> Result[SqliteRows, SqliteError] {
+        if let Some(observer) = self.observer {
+            let count = match params { Some(values) => values.len(), None => 0 }
+            let start = observer.start("sqlite", operation, sql, count, self.observed_wait_ns)
+            return sql_finish_exec[SqliteRows, SqliteError](observer, start, self.run_sql_raw(sql, params, want_rows),
+                |rows| Some(rows.affected_rows()), sqlite_hook_error)
+        }
+        return self.run_sql_raw(sql, params, want_rows)
+    }
+
+    fn run_sql_raw(self, sql: String, params: Option[Vec[SqliteValue]], want_rows: bool) -> Result[SqliteRows, SqliteError] {
+        let values = params orelse { return self.script(sql, want_rows) }
         let handle = try self.prepare_handle(sql)
         let cursor = SqliteCursor { db: self, stmt: handle }
         defer { cursor.close() catch |_| {} }
-        try cursor.bind_all(params)
+        try cursor.bind_all(values)
         return cursor.run(want_rows)
     }
 
@@ -205,4 +236,22 @@ impl SqliteDb {
         sql.push_byte(0) catch |_| { return Err(self.memory()) }
         return self.command(unsafe { keel_sqlite_text_view(sql.runtime_handle()) })
     }
+}
+
+fn sqlite_hook_error(error: SqliteError) -> SqlHookError {
+    let kind = match error.kind {
+        SqliteErrorKind.BackendUnavailable => "BackendUnavailable",
+        SqliteErrorKind.OpenFailed => "OpenFailed",
+        SqliteErrorKind.Constraint => "Constraint",
+        SqliteErrorKind.Busy => "Busy",
+        SqliteErrorKind.Locked => "Locked",
+        SqliteErrorKind.Syntax => "Syntax",
+        SqliteErrorKind.Mismatch => "Mismatch",
+        SqliteErrorKind.Misuse => "Misuse",
+        SqliteErrorKind.Corrupt => "Corrupt",
+        SqliteErrorKind.OutOfMemory => "OutOfMemory",
+        SqliteErrorKind.Closed => "Closed",
+        SqliteErrorKind.Io => "Io",
+    }
+    return SqlHookError { kind: kind, message: "SQLite operation failed" }
 }
