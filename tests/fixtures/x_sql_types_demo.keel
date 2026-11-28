@@ -2,6 +2,11 @@
 
 import x.sql.{Decimal, DecimalErr, DecimalRounding, Date, Time, Timestamp, TemporalErr, Uuid, UuidErr, SqlScanner, SqlRow, SqlRowView, SqlValue, ScanErr, Null}
 import x.sqlite.{SqliteDb}
+import x.pg.{PgClient, PgConfig, PgParam, PgRows}
+import std.bytes.{ByteBuffer, Bytes}
+import std.collections.{Vec}
+import std.net.{NetErr, TcpListener, TcpStream}
+import std.task.{TaskMgr, monotonic_now_ns}
 import std.text.{repeat}
 
 fn decimal(text: String) -> Decimal {
@@ -256,11 +261,255 @@ fn check_sqlite() -> Result[void, ScanErr] {
     return Ok(void)
 }
 
+fn wire_bytes() -> ByteBuffer {
+    return Bytes.owned_with_capacity(64) catch |_| { assert_msg(false, "allocate wire buffer"); return wire_bytes() }
+}
+
+fn wire_byte(out: ByteBuffer, value: u8) -> void {
+    out.push_byte(value) catch |_| { assert_msg(false, "write wire byte") }
+}
+
+fn wire_append(out: ByteBuffer, bytes: ByteBuffer) -> void {
+    out.append_bytes(bytes) catch |_| { assert_msg(false, "append wire bytes") }
+}
+
+fn wire_text(out: ByteBuffer, text: String) -> void {
+    out.append_str(text) catch |_| { assert_msg(false, "append wire text") }
+}
+
+fn wire_word(out: ByteBuffer, value: u64, mut width: i64, little: bool) -> void {
+    let mut i = 0
+    while width > 0 {
+        width -= 1
+        let shift = if little { i * 8 } else { width * 8 }
+        wire_byte(out, (value >> shift as u64) as u8)
+        i += 1
+    }
+}
+
+fn wire_read_word(bytes: ByteBuffer, width: i64, little: bool) -> i64 {
+    let mut value = 0
+    let mut i = 0
+    while i < width {
+        let index = if little { width - i - 1 } else { i }
+        value = value * 256 + (bytes.at(index) orelse 0) as i64
+        i += 1
+    }
+    return value
+}
+
+fn wire_send(peer: TcpStream, out: ByteBuffer) -> Result[void, NetErr] {
+    let mut pos = 0
+    while pos < out.len() {
+        let part = out.slice_owned(pos, out.len()) catch |_| { return Err(NetErr.OutOfMemory) }
+        defer part.destroy()
+        let count = try peer.send_bytes(part)
+        if count <= 0 { return Err(NetErr.IoFailed) }
+        pos += count
+    }
+    return Ok(void)
+}
+
+fn wire_read(peer: TcpStream, size: i64) -> Result[ByteBuffer, NetErr] {
+    if size < 0 || size > 4096 { return Err(NetErr.IoFailed) }
+    let bytes = wire_bytes()
+    wire_read_into(peer, bytes, size) catch |error| {
+        bytes.destroy()
+        return Err(error)
+    }
+    return Ok(bytes)
+}
+
+fn wire_read_into(peer: TcpStream, out: ByteBuffer, size: i64) -> Result[void, NetErr] {
+    while out.len() < size {
+        let part = try peer.recv_bytes(size - out.len())
+        defer part.destroy()
+        if part.is_empty() { return Err(NetErr.IoFailed) }
+        wire_append(out, part)
+    }
+    return Ok(void)
+}
+
+fn pg_frame(out: ByteBuffer, tag: u8, body: ByteBuffer) -> void {
+    wire_byte(out, tag)
+    wire_word(out, (body.len() + 4) as u64, 4, false)
+    wire_append(out, body)
+}
+
+fn pg_front(peer: TcpStream, tag: u8) -> Result[ByteBuffer, NetErr] {
+    let actual = try wire_read(peer, 1)
+    defer actual.destroy()
+    if actual.at(0) != Some(tag) { return Err(NetErr.IoFailed) }
+    let length = try wire_read(peer, 4)
+    defer length.destroy()
+    return wire_read(peer, wire_read_word(length, 4, false) - 4)
+}
+
+fn pg_expect(peer: TcpStream, tag: u8) -> Result[void, NetErr] {
+    let bytes = try pg_front(peer, tag)
+    bytes.destroy()
+    return Ok(void)
+}
+
+fn pg_mock_reply(peer: TcpStream, binary: bool) -> Result[void, NetErr] {
+    let out = wire_bytes()
+    let body = wire_bytes()
+    let field = wire_bytes()
+    defer out.destroy()
+    defer body.destroy()
+    defer field.destroy()
+    if binary {
+        pg_frame(out, 49, body)
+        pg_frame(out, 50, body)
+    }
+    let names = ["amount", "day", "clock", "instant", "civil", "id", "missing", "flag", "count", "ratio", "blob", "invalid"]
+    let types = [1700, 1082, 1083, 1184, 1114, 2950, 1700, 16, 20, 701, 17, 1700]
+    let texts = ["-12345678901234567890.123456", "2000-02-29", "12:34:56.123456",
+        "1999-12-31 18:29:59.999999-05:30", "2000-01-01 00:00:00.000001",
+        "00112233-4455-6677-8899-aabbccddeeff", "", "t", "-9223372036854775808", "2.5", "\\x00ff", "NaN"]
+    wire_word(body, 12, 2, false)
+    for i in 0..12 {
+        wire_text(body, names[i]); wire_byte(body, 0)
+        wire_word(body, 0, 4, false); wire_word(body, 0, 2, false)
+        wire_word(body, types[i] as u64, 4, false)
+        wire_word(body, 0xffff, 2, false); wire_word(body, 0xffffffff, 4, false)
+        wire_word(body, if binary { 1 } else { 0 }, 2, false)
+    }
+    pg_frame(out, 84, body)
+    body.clear()
+    wire_word(body, 12, 2, false)
+    for i in 0..12 {
+        if i == 6 {
+            wire_word(body, 0xffffffff, 4, false)
+            continue
+        }
+        field.clear()
+        if binary { pg_mock_binary_field(field, i) } else { wire_text(field, texts[i]) }
+        wire_word(body, field.len() as u64, 4, false)
+        wire_append(body, field)
+    }
+    pg_frame(out, 68, body)
+    body.clear()
+    wire_text(body, "SELECT 1"); wire_byte(body, 0)
+    pg_frame(out, 67, body)
+    body.clear()
+    wire_byte(body, 73)
+    pg_frame(out, 90, body)
+    return wire_send(peer, out)
+}
+
+fn pg_mock_binary_field(out: ByteBuffer, index: i64) -> void {
+    match index {
+        0 => {
+            let numeric = [7, 4, 0x4000, 6, 1234, 5678, 9012, 3456, 7890, 1234, 5600]
+            for i in 0..11 { wire_word(out, numeric[i] as u64, 2, false) }
+        },
+        1 => { wire_word(out, 59, 4, false) },
+        2 => { wire_word(out, 45296123456, 8, false) },
+        3 => { wire_word(out, 0xffffffffffffffff, 8, false) },
+        4 => { wire_word(out, 1, 8, false) },
+        5 => {
+            wire_word(out, 0x0011223344556677, 8, false)
+            wire_word(out, 0x8899aabbccddeeff, 8, false)
+        },
+        7 => { wire_byte(out, 1) },
+        8 => { wire_word(out, 0x8000000000000000, 8, false) },
+        9 => { wire_word(out, 0x4004000000000000, 8, false) },
+        10 => { wire_word(out, 0x00ff, 2, false) },
+        11 => {
+            wire_word(out, 1, 2, false); wire_word(out, 0, 2, false)
+            wire_word(out, 0, 2, false); wire_word(out, 0, 2, false)
+            wire_word(out, 10000, 2, false)
+        },
+        _ => { assert(false) },
+    }
+}
+
+fn pg_mock(peer: TcpStream) -> Result[void, NetErr] {
+    let length = try wire_read(peer, 4)
+    defer length.destroy()
+    let startup = try wire_read(peer, wire_read_word(length, 4, false) - 4)
+    defer startup.destroy()
+    assert(wire_read_word(startup, 4, false) == 196608)
+    let out = wire_bytes()
+    let body = wire_bytes()
+    defer out.destroy()
+    defer body.destroy()
+    wire_word(body, 0, 4, false)
+    pg_frame(out, 82, body)
+    body.clear()
+    wire_byte(body, 73)
+    pg_frame(out, 90, body)
+    try wire_send(peer, out)
+    try pg_expect(peer, 81)
+    try pg_mock_reply(peer, false)
+    try pg_expect(peer, 80)
+    let bind = try pg_front(peer, 66)
+    defer bind.destroy()
+    assert(bind.len() == 10 && bind.at(7) == Some(1 as u8) && bind.at(9) == Some(1 as u8))
+    try pg_expect(peer, 68)
+    try pg_expect(peer, 69)
+    try pg_expect(peer, 83)
+    try pg_mock_reply(peer, true)
+    return pg_expect(peer, 88)
+}
+
+fn check_pg_rows(rows: PgRows, binary: bool) -> Result[void, ScanErr] {
+    assert(rows.row_count() == 1)
+    let row = rows.sql_row(0) orelse { return Err(ScanErr.IndexOutOfBounds) }
+    assert(row.column_count() == 12 && row.column_index("amount") == Some(0))
+    assert((try row.get_decimal(0)).eq(decimal("-12345678901234567890.123456")))
+    assert((try row.get_date(1)).to_string() == "2000-02-29")
+    assert((try row.get_time(2)).to_string() == "12:34:56.123456")
+    let instant = try row.get_timestamp(3)
+    assert(instant.to_utc().to_string() == "1999-12-31T23:59:59.999999Z")
+    assert(instant.offset_seconds() == Some((if binary { 0 } else { -19800 }) as i32))
+    assert((try row.get_timestamp(4)).to_string() == "2000-01-01T00:00:00.000001Z")
+    assert((try row.get_uuid(5)).to_string() == "00112233-4455-6677-8899-aabbccddeeff")
+    assert((try row.scan[Null[Decimal]](6)).is_null())
+    assert(try row.get_bool(7))
+    assert(try row.get_i64(8) == -9223372036854775807 - 1)
+    assert(try row.get_f64(9) == 2.5)
+    let bytes = try row.get_bytes(10)
+    assert(bytes.len() == 2 && bytes.at(0) == Some(0 as u8) && bytes.at(1) == Some(255 as u8))
+    if binary { assert(match row.value_at(11) { Err(ScanErr.InvalidValue) => true, _ => false }) }
+    else { assert(match row.value_at(11) { Err(ScanErr.Decimal(DecimalErr.InvalidSyntax)) => true, _ => false }) }
+    assert(match row.get_i64(0) { Err(ScanErr.TypeMismatch) => true, _ => false })
+    assert(match row.value_at(12) { Err(ScanErr.IndexOutOfBounds) => true, _ => false })
+    return Ok(void)
+}
+
+fn check_pg() -> Result[void, ScanErr] {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| { return Err(ScanErr.DriverError) }
+    defer listener.close()
+    let mgr = TaskMgr.isolated(1, 1)
+    defer mgr.destroy()
+    mgr.spawn(move || {
+        let mut peer = listener.accept() catch |_| { assert_msg(false, "accept PG"); return }
+        defer peer.close()
+        pg_mock(peer) catch |_| { assert_msg(false, "PG wire fixture") }
+    }) catch |_| { return Err(ScanErr.DriverError) }
+    let client = PgClient.connect("127.0.0.1", listener.port, PgConfig.create("test", "test", ""))
+        catch |_| { return Err(ScanErr.DriverError) }
+    let text = client.query("SELECT text_values") catch |_| { return Err(ScanErr.DriverError) }
+    defer text.destroy()
+    try check_pg_rows(text, false)
+    let params = Vec[PgParam].with_capacity(0)
+    defer params.destroy()
+    let binary = client.query_binary("SELECT binary_values", params) catch |_| { return Err(ScanErr.DriverError) }
+    defer binary.destroy()
+    try check_pg_rows(binary, true)
+    client.close() catch |_| { return Err(ScanErr.DriverError) }
+    assert(mgr.join(monotonic_now_ns() + 5000000000))
+    return Ok(void)
+}
+
 fn main() -> i32 {
     check_decimal() catch |_| { assert_msg(false, "decimal fixture") }
     check_temporal() catch |_| { assert_msg(false, "temporal fixture") }
     check_uuid() catch |_| { assert_msg(false, "UUID fixture") }
     check_scanner() catch |_| { assert_msg(false, "scanner fixture") }
     check_sqlite() catch |_| { assert_msg(false, "SQLite scanner fixture") }
+    check_pg() catch |_| { assert_msg(false, "PostgreSQL scanner fixture") }
     return 0
 }
