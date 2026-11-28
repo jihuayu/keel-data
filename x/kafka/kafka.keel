@@ -13,6 +13,7 @@ import accumulator
 import producer
 import txn
 import fetch
+import consumer
 
 import std.bytes.{ByteBuffer}
 import std.collections.{Vec}
@@ -372,29 +373,11 @@ impl KafkaSession {
     fn list_offsets_impl(self, topic: String, partition: i32, timestamp: i64) -> Result[KafkaOffset, KafkaError] {
         try self.route(try self.leader(topic, partition))
         let version = try self.version(2, 1, 5)
-        let body = try buffer(48)
+        let body = try list_partition_offset_body(topic, partition, timestamp, version, KafkaIsolationLevel.ReadUncommitted)
         defer body.destroy()
-        try integer(body, -1, 4)
-        if version >= 2 { try put(body, 0) }
-        try integer(body, 1, 4)
-        try string(body, topic, false)
-        try integer(body, 1, 4)
-        try integer(body, partition as i64, 4)
-        if version >= 4 { try integer(body, -1, 4) }
-        try integer(body, timestamp, 8)
         let reply = try self.exchange(2, version, false, body)
         defer reply.destroy()
-        let r = try kafka_response_body(reply, false)
-        defer r.destroy()
-        if version >= 2 { try r.skip(4) }
-        try single_partition(r, topic, partition)
-        let error = try r.i16()
-        let time = try r.i64()
-        let offset = try r.i64()
-        let epoch = if version >= 4 { try r.i32() } else { -1 as i32 }
-        try r.finish()
-        try check_broker(error)
-        return Ok(KafkaOffset { offset: offset, timestamp: time, leader_epoch: epoch })
+        return read_partition_offset(reply, topic, partition, version)
     }
 }
 

@@ -4,7 +4,7 @@ import x.kafka
 import std.bytes.{Bytes, ByteBuffer}
 import std.collections.{Vec}
 import std.net.{TcpListener, TcpStream, NetErr}
-import std.sync.{Mutex}
+import std.sync.{Completion, Mutex}
 import std.task.{TaskMgr, monotonic_now_ns}
 import std.text.scan.{byte_len}
 
@@ -88,6 +88,7 @@ struct KafkaProdMock {
     second: TcpListener,
     clients: TaskMgr,
     state: Mutex[KafkaProdMockState],
+    complete_rejoin: Completion,
 }
 
 struct KafkaProdMockState {
@@ -106,6 +107,16 @@ struct KafkaProdMockState {
     offset_adds: i64,
     offset_commits: i64,
     enlisted: bool,
+    joins: i64,
+    syncs: i64,
+    heartbeats: i64,
+    leaves: i64,
+    fetching_zero: i64,
+    fetching_one: i64,
+    assigned: i64,
+    revoked: i64,
+    allow_rebalance: bool,
+    rebalanced: bool,
 }
 
 fn mock_send(stream: TcpStream, correlation: i64, body: ByteBuffer, flexible: bool) -> Result[void, NetErr] {
@@ -137,11 +148,17 @@ fn mock_request(stream: TcpStream) -> Result[ByteBuffer, NetErr] {
 fn mock_versions(out: ByteBuffer, version: i64) -> void {
     require(version == 3, "flexible ApiVersions")
     number(out, 0, 2)
-    number(out, 13, 1)
+    number(out, 19, 1)
     mock_api(out, 0, 3)
     mock_api(out, 1, 4)
     mock_api(out, 3, 1)
+    mock_api(out, 8, 1)
+    mock_api(out, 9, 1)
     mock_api(out, 10, 1)
+    mock_api(out, 11, 0)
+    mock_api(out, 12, 0)
+    mock_api(out, 13, 0)
+    mock_api(out, 14, 0)
     mock_api(out, 18, 3)
     mock_api(out, 22, 0)
     mock_api(out, 24, 0)
@@ -179,14 +196,19 @@ fn mock_metadata(mock: KafkaProdMock, out: ByteBuffer, version: i64) -> void {
     number(out, 0, 2)
     text(out, "events")
     number(out, 0, 1)
-    number(out, 1, 4)
+    number(out, 2, 4)
+    mock_partition(out, 0, state.leader)
+    mock_partition(out, 1, 2)
+}
+
+fn mock_partition(out: ByteBuffer, partition: i64, leader: i64) -> void {
     number(out, 0, 2)
-    number(out, 0, 4)
-    number(out, state.leader, 4)
+    number(out, partition, 4)
+    number(out, leader, 4)
     number(out, 1, 4)
-    number(out, 2, 4)
+    number(out, leader, 4)
     number(out, 1, 4)
-    number(out, 2, 4)
+    number(out, leader, 4)
 }
 
 fn mock_find(mock: KafkaProdMock, out: ByteBuffer, req: ByteBuffer, start: i64, version: i64) -> void {
@@ -198,9 +220,10 @@ fn mock_find(mock: KafkaProdMock, out: ByteBuffer, req: ByteBuffer, start: i64, 
     number(out, 0, 4)
     number(out, 0, 2)
     number(out, -1, 2)
-    number(out, if kind == 1 { 2 } else { 1 }, 4)
+    let broker = if kind == 1 || word(req, start + 2, 1) == 112 { 2 } else { 1 }
+    number(out, broker, 4)
     text(out, "127.0.0.1")
-    number(out, if kind == 1 { mock.second.port } else { mock.first.port }, 4)
+    number(out, if broker == 2 { mock.second.port } else { mock.first.port }, 4)
 }
 
 fn mock_init(out: ByteBuffer, req: ByteBuffer, start: i64, version: i64, broker: i64) -> void {
@@ -379,31 +402,114 @@ fn mock_fetch_batch(out: ByteBuffer, offset: i64, attributes: i64, value: String
     out.append_bytes(encoded) catch |_| { require(false, "append mock RecordBatch") }
 }
 
-fn mock_fetch(out: ByteBuffer, req: ByteBuffer, start: i64, version: i64, broker: i64) -> void {
-    require(version == 4 && broker == 1 && word(req, start + 33, 4) == 0, "Fetch reached the partition leader")
+fn mock_fetch(mock: KafkaProdMock, out: ByteBuffer, req: ByteBuffer, start: i64, version: i64, broker: i64) -> void {
+    let partition = word(req, start + 33, 4)
+    require(version == 4 && (partition == 0 && broker == 1 || partition == 1 && broker == 2), "Fetch reached the partition leader")
     let isolation = word(req, start + 16, 1)
     require(isolation == 0 || isolation == 1, "Fetch isolation level")
     let offset = word(req, start + 37, 8)
+    let state = mock.state.update(|prev| {
+        let mut s = prev
+        if partition == 0 { s.fetching_zero += 1 } else { s.fetching_one += 1 }
+        s
+    })
     number(out, 0, 4)
     number(out, 1, 4)
     text(out, "events")
     number(out, 1, 4)
-    number(out, 0, 4)
+    number(out, partition, 4)
     number(out, 0, 2)
     number(out, 4, 8)
-    number(out, 3, 8)
-    if isolation == 1 && offset <= 1 {
+    number(out, if state.joins >= 3 || partition == 1 { 4 } else { 3 }, 8)
+    if isolation == 1 && offset <= 1 && partition == 0 {
         number(out, 1, 4)
         number(out, 999, 8)
         number(out, 0, 8)
     } else { number(out, -1, 4) }
     let batches = owned("")
     defer batches.destroy()
-    if offset <= 0 { mock_fetch_batch(batches, 0, 16, "aborted") }
-    if offset <= 1 { mock_fetch_batch(batches, 1, 48, "") }
-    if offset <= 2 { mock_fetch_batch(batches, 2, 16, "committed") }
-    if offset <= 3 { mock_fetch_batch(batches, 3, 16, "open transaction") }
+    if partition == 1 {
+        if offset == 0 { mock_fetch_batch(batches, 0, 0, "revoked partition data") }
+    } else {
+        if offset <= 0 { mock_fetch_batch(batches, 0, 16, "aborted") }
+        if offset <= 1 { mock_fetch_batch(batches, 1, 48, "") }
+        if offset <= 2 { mock_fetch_batch(batches, 2, 16, "committed") }
+        if offset <= 3 { mock_fetch_batch(batches, 3, 16, "retained") }
+    }
     field(out, batches)
+}
+
+fn mock_group_join(mock: KafkaProdMock, out: ByteBuffer, req: ByteBuffer, start: i64, broker: i64) -> void {
+    require(broker == 2 && word(req, start, 2) == 8, "JoinGroup routed to its coordinator")
+    let member_len = word(req, start + 14, 2)
+    require(member_len == 0 || member_len == 6, "JoinGroup member ID")
+    let protocol_at = start + 30 + member_len
+    require(word(req, protocol_at, 2) == 18 && word(req, protocol_at + 2, 1) == 99, "cooperative-sticky negotiation")
+    let subscription = protocol_at + 24
+    let ownership = subscription + 18
+    require(word(req, subscription, 2) == 2 && word(req, subscription + 2, 4) == 1, "owned-partitions subscription version")
+    let state = mock.state.update(|prev| { let mut s = prev; s.joins += 1; s })
+    if state.joins == 1 { require(word(req, ownership, 4) == 0, "initial group join owns no partitions") }
+    else {
+        require(word(req, ownership, 4) == 1 && word(req, ownership + 12, 4) == (if state.joins == 2 { 2 } else { 1 }) &&
+                word(req, ownership + 16, 4) == 0, "cooperative rejoin advertises retained partitions")
+    }
+    if state.joins == 3 {
+        mock.complete_rejoin.wait_until(monotonic_now_ns() + 3000000000) catch |_| { require(false, "retained partition progressed during rejoin") }
+    }
+    number(out, 0, 2)
+    number(out, state.joins, 4)
+    text(out, "cooperative-sticky")
+    text(out, "leader")
+    text(out, "member")
+    number(out, 0, 4)
+}
+
+fn mock_group_sync(mock: KafkaProdMock, out: ByteBuffer, req: ByteBuffer, start: i64, broker: i64) -> void {
+    let state = mock.state.update(|prev| { let mut s = prev; s.syncs += 1; s })
+    require(broker == 2 && word(req, start + 10, 4) == state.joins &&
+            word(req, start + 22, 4) == 0, "SyncGroup follower for current generation")
+    let assignment = owned("")
+    defer assignment.destroy()
+    number(assignment, 0, 2)
+    number(assignment, 1, 4)
+    text(assignment, "events")
+    number(assignment, if state.joins == 1 { 2 } else { 1 }, 4)
+    number(assignment, 0, 4)
+    if state.joins == 1 { number(assignment, 1, 4) }
+    number(assignment, -1, 4)
+    number(out, 0, 2)
+    field(out, assignment)
+}
+
+fn mock_heartbeat(mock: KafkaProdMock, out: ByteBuffer, req: ByteBuffer, start: i64, broker: i64) -> void {
+    require(broker == 2 && word(req, start + 14, 2) == 6, "Heartbeat carries member ID")
+    let state = mock.state.update(|prev| {
+        let mut s = prev
+        s.heartbeats += 1
+        if s.allow_rebalance { s.rebalanced = true }
+        s
+    })
+    require(word(req, start + 10, 4) == state.joins, "heartbeat uses current generation")
+    number(out, if state.rebalanced && state.joins == 1 { 27 } else { 0 }, 2)
+}
+
+fn mock_offset_fetch(out: ByteBuffer, req: ByteBuffer, start: i64, broker: i64) -> void {
+    require(broker == 2 && word(req, start, 2) == 8 && word(req, start + 10, 4) == 1, "OffsetFetch on group coordinator")
+    let partition = word(req, start + 26, 4)
+    number(out, 1, 4)
+    text(out, "events")
+    number(out, 1, 4)
+    number(out, partition, 4)
+    number(out, 0, 8)
+    number(out, -1, 2)
+    number(out, 0, 2)
+}
+
+fn mock_group_leave(mock: KafkaProdMock, out: ByteBuffer, req: ByteBuffer, start: i64, broker: i64) -> void {
+    require(broker == 2 && word(req, start + 10, 2) == 6, "LeaveGroup on close")
+    let _left = mock.state.update(|prev| { let mut s = prev; s.leaves += 1; s })
+    number(out, 0, 2)
 }
 
 fn mock_connection(mock: KafkaProdMock, mut stream: TcpStream, broker: i64) -> Result[void, NetErr] {
@@ -423,14 +529,27 @@ fn mock_connection(mock: KafkaProdMock, mut stream: TcpStream, broker: i64) -> R
         match key {
             18 => { mock_versions(out, version) },
             3 => { mock_metadata(mock, out, version) },
+            8 => {
+                require(broker == 2 && word(request, start + 10, 4) == 3, "OffsetCommit uses rejoined generation")
+                number(out, 1, 4)
+                text(out, "events")
+                number(out, 1, 4)
+                number(out, 0, 4)
+                number(out, 0, 2)
+            },
+            9 => { mock_offset_fetch(out, request, start, broker) },
             10 => { mock_find(mock, out, request, start, version) },
+            11 => { mock_group_join(mock, out, request, start, broker) },
+            12 => { mock_heartbeat(mock, out, request, start, broker) },
+            13 => { mock_group_leave(mock, out, request, start, broker) },
+            14 => { mock_group_sync(mock, out, request, start, broker) },
             22 => { mock_init(out, request, start, version, broker) },
             24 => { mock_txn_partition(mock, out, request, start, broker) },
             25 => { mock_txn_offsets(mock, out, request, start, broker) },
             26 => { mock_end_txn(mock, out, request, start, broker) },
             28 => { mock_txn_commit_offsets(mock, out, request, start, broker) },
             0 => { if !mock_produce(mock, broker, out, request, start, version) { return Ok(void) } },
-            1 => { mock_fetch(out, request, start, version, broker) },
+            1 => { mock_fetch(mock, out, request, start, version, broker) },
             60 => {
                 require(broker == 2, "multiplex request routed by broker ID")
                 let value = word(request, start, 4)
@@ -638,6 +757,84 @@ fn exercise_isolation(mock: KafkaProdMock) -> Result[void, KafkaError] {
     return Ok(void)
 }
 
+fn test_pause(ms: i64) -> void {
+    let timer = Completion.create()
+    defer timer.destroy()
+    timer.wait_until(monotonic_now_ns() + ms * 1000000) catch |_| {}
+}
+
+fn wait_for_mock(state: Mutex[KafkaProdMockState], ready: fn(KafkaProdMockState) -> bool, label: String) -> void {
+    let deadline = monotonic_now_ns() + 2000000000
+    while !ready(state.get()) && monotonic_now_ns() < deadline { test_pause(1) }
+    require(ready(state.get()), label)
+}
+
+fn exercise_consumer(mock: KafkaProdMock) -> Result[void, KafkaError] {
+    let mut cfg = KafkaPoolConfig.create()
+    defer cfg.destroy()
+    cfg.client.request_timeout_ms = 1000
+    let pool = try KafkaBrokerPool.connect("127.0.0.1", mock.first.port, cfg)
+    defer pool.close()
+    let topics = Vec[String].create()
+    defer topics.destroy()
+    topics.push("events")
+    let mut config = AsyncConsumerConfig.create()
+    config.heartbeat_interval_ms = 15
+    config.session_timeout_ms = 500
+    config.fetch_max_wait_ms = 5
+    config.max_prefetch_batches = 2
+    config.max_in_flight = 2
+    config.isolation_level = KafkaIsolationLevel.ReadCommitted
+    let state = mock.state
+    let before = state.get().fetching_zero
+    config.on_partitions_assigned = Some(move |added| {
+        require(added.len() == 2 && added.iter_get(0).partition == 0 && added.iter_get(1).partition == 1, "initial assignment callback")
+        let _assigned = state.update(|prev| { let mut s = prev; s.assigned += added.len(); s })
+    })
+    config.on_partitions_revoked = Some(move |revoked| {
+        require(revoked.len() == 1 && revoked.iter_get(0).partition == 1, "cooperative revocation callback")
+        let _revoked = state.update(|prev| { let mut s = prev; s.revoked += revoked.len(); s })
+    })
+    let consumer = try AsyncConsumer.start(pool, "prefetch", topics, config)
+    let scenario = consume_and_rejoin(consumer, mock, before)
+    mock.complete_rejoin.complete()
+    consumer.close() catch |error| { require(false, error.message) }
+    return scenario
+}
+
+fn consume_and_rejoin(consumer: AsyncConsumer, mock: KafkaProdMock, before: i64) -> Result[void, KafkaError] {
+    wait_for_mock(mock.state, |s| s.fetching_zero > before && s.fetching_one > 0 && s.heartbeats > 0, "background fetch and heartbeat preceded poll")
+    test_pause(30)
+    let buffered = mock.state.get()
+    require(buffered.fetching_zero == before + 1 && buffered.fetching_one == 1, "full prefetch queue stopped fetch admission")
+    let _rebalance = mock.state.update(|prev| { let mut s = prev; s.allow_rebalance = true; s })
+    wait_for_mock(mock.state, |s| s.joins == 3, "immediate cooperative rejoin after partial revoke")
+    require(mock.state.get().revoked == 1 && mock.state.get().assigned == 2, "callbacks reported assignment deltas")
+    let first = try fetch_poll(consumer)
+    defer first.destroy()
+    require(first.records.len() == 1 && first.records.iter_get(0).partition == 0 &&
+            first.records.iter_get(0).offset == 2 && first.next_offset == 3, "revocation preserved the buffered committed batch")
+    let second = try fetch_poll(consumer)
+    defer second.destroy()
+    require(second.records.len() == 1 && second.records.iter_get(0).partition == 0 &&
+            second.records.iter_get(0).offset == 3, "retained partition prefetched while JoinGroup was paused")
+    mock.complete_rejoin.complete()
+    wait_for_mock(mock.state, |s| s.syncs == 3, "completed cooperative rejoin")
+    let group = try consumer.group_metadata()
+    defer group.destroy()
+    require(group.value.generation_id == 3 && group.value.member_id == "member", "current transaction group metadata")
+    return consumer.commit("events", 0, second.next_offset)
+}
+
+fn fetch_poll(consumer: AsyncConsumer) -> Result[KafkaFetchResult, KafkaError] {
+    let deadline = monotonic_now_ns() + 1000000000
+    while monotonic_now_ns() < deadline {
+        if let Some(result) = try consumer.poll() { return Ok(result) }
+        test_pause(1)
+    }
+    return Err(KafkaError { kind: KafkaErrorKind.Timeout, code: 0, message: "expected prefetched Kafka records" })
+}
+
 fn stop_listener(listener: TcpListener) -> void {
     let mut wake = TcpStream.connect("127.0.0.1", listener.port) catch |_| {
         require(false, "wake mock accept loop")
@@ -657,8 +854,11 @@ fn main() -> i64 {
         stopping: false, disconnects: 0, metadata_requests: 0, leader: 2,
         next_sequence: 0, producer_requests: 0, batches: 0, reroutes: 0,
         txn_sequence: 0, txn_touches: 0, txn_commits: 0, txn_aborts: 0, offset_adds: 0, offset_commits: 0, enlisted: false,
+        joins: 0, syncs: 0, heartbeats: 0, leaves: 0, fetching_zero: 0, fetching_one: 0, assigned: 0, revoked: 0,
+        allow_rebalance: false, rebalanced: false,
     })
-    let mock = KafkaProdMock { first: first, second: second, clients: clients, state: state }
+    let complete_rejoin = Completion.create()
+    let mock = KafkaProdMock { first: first, second: second, clients: clients, state: state, complete_rejoin: complete_rejoin }
     servers.spawn(move || { mock_accept(mock, first, 1) }) catch |_| { require(false, "start broker 1") }
     servers.spawn(move || { mock_accept(mock, second, 2) }) catch |_| { require(false, "start broker 2") }
     exercise_pool(mock) catch |error| { println(error.message); require(false, "broker pool scenario") }
@@ -667,6 +867,8 @@ fn main() -> i64 {
     exercise_transactions(mock) catch |error| { require(false, error.message) }
     require(state.get().txn_commits == 1 && state.get().txn_aborts == 1 && state.get().txn_touches == 2, "EOS commit and abort completed")
     exercise_isolation(mock) catch |error| { require(false, error.message) }
+    exercise_consumer(mock) catch |error| { require(false, error.message) }
+    require(state.get().leaves == 1, "consumer left the group")
     let _stopped = state.update(|prev| { let mut s = prev; s.stopping = true; s })
     stop_listener(first)
     stop_listener(second)
@@ -678,6 +880,7 @@ fn main() -> i64 {
     first.close()
     second.close()
     state.destroy()
+    complete_rejoin.destroy()
     no_leaks(bytes, handles)
     println("x.kafka production PASS")
     return 0

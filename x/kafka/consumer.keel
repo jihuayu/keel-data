@@ -1,0 +1,618 @@
+//! Cooperative group membership and bounded asynchronous partition prefetch.
+
+package x.kafka
+
+import types
+import wire
+import broker_pool
+import group
+import fetch
+import txn
+
+import std.collections.{Vec}
+import std.sync.{CoMutex, Completion}
+import std.task.{TaskMgr, monotonic_now_ns}
+import std.text.scan.{byte_len}
+
+pub enum KafkaOffsetReset { Earliest, Latest, Error }
+
+pub struct KafkaConsumerPartition {
+    pub topic: String,
+    pub partition: i32,
+}
+
+pub struct AsyncConsumerConfig {
+    pub heartbeat_interval_ms: i64,
+    pub session_timeout_ms: i64,
+    pub fetch_max_wait_ms: i64,
+    pub fetch_max_bytes: i64,
+    pub max_prefetch_batches: i64,
+    pub max_in_flight: i64,
+    pub isolation_level: KafkaIsolationLevel,
+    pub offset_reset: KafkaOffsetReset,
+    // Callbacks run on the group worker. The partition list is borrowed for
+    // the duration of the callback. Callbacks may commit, and must return
+    // before the consumer can finish rejoining or closing.
+    pub on_partitions_revoked: Option[fn(Vec[KafkaConsumerPartition]) -> void],
+    pub on_partitions_assigned: Option[fn(Vec[KafkaConsumerPartition]) -> void],
+}
+
+impl AsyncConsumerConfig {
+    pub fn create() -> AsyncConsumerConfig {
+        return AsyncConsumerConfig {
+            heartbeat_interval_ms: 3000, session_timeout_ms: 10000,
+            fetch_max_wait_ms: 100, fetch_max_bytes: 1048576, max_prefetch_batches: 8, max_in_flight: 4,
+            isolation_level: KafkaIsolationLevel.ReadUncommitted, offset_reset: KafkaOffsetReset.Earliest,
+            on_partitions_revoked: None, on_partitions_assigned: None,
+        }
+    }
+}
+
+pub struct KafkaOwnedGroupMetadata {
+    pub value: KafkaTxnGroupMetadata,
+}
+
+impl KafkaOwnedGroupMetadata {
+    pub fn destroy(self) -> void {
+        free_text(self.value.group_id)
+        free_text(self.value.member_id)
+    }
+}
+
+// Close the consumer before closing its broker pool.
+pub struct AsyncConsumer {
+    pool: KafkaBrokerPool,
+    group: OwnedSlot[KafkaGroupSession],
+    topics: Vec[String],
+    config: AsyncConsumerConfig,
+    positions: OwnedVec[KafkaConsumerPosition],
+    ready: OwnedVec[KafkaPrefetchedBatch],
+    state: OwnedSlot[KafkaConsumerState],
+    gate: CoMutex,
+    group_gate: CoMutex,
+    stop: Completion,
+    workers: TaskMgr,
+}
+
+struct KafkaConsumerState {
+    stopping: bool,
+    wake: Option[Completion],
+    group_error: Option[KafkaError],
+    fetch_error: Option[KafkaError],
+    in_flight: i64,
+    scan_from: i64,
+    next_token: i64,
+}
+
+struct KafkaConsumerPosition {
+    target: KafkaConsumerPartition,
+    token: i64,
+    offset: i64,
+    eligible_at: i64,
+    enabled: bool,
+    busy: bool,
+    queued: bool,
+}
+
+struct KafkaPrefetchedBatch {
+    token: i64,
+    result: KafkaFetchResult,
+}
+
+struct KafkaPrefetchSelection {
+    position: Option[KafkaConsumerPosition],
+    deadline: i64,
+    stopping: bool,
+}
+
+impl AsyncConsumer {
+    // Copies the subscription. The callbacks must remain valid through close.
+    pub fn start(pool: KafkaBrokerPool, group_id: String, topics: Vec[String],
+                 config: AsyncConsumerConfig) -> Result[AsyncConsumer, KafkaError] {
+        if group_id == "" || byte_len(group_id) > 32767 || topics.is_empty() || config.heartbeat_interval_ms < 1 ||
+           config.session_timeout_ms <= config.heartbeat_interval_ms || config.session_timeout_ms > 2147483647 ||
+           config.fetch_max_bytes <= 0 || config.fetch_max_bytes > kafka_max_frame() ||
+           config.fetch_max_wait_ms < 0 || config.fetch_max_wait_ms >= pool.request_timeout_ms ||
+           config.max_prefetch_batches < 1 || config.max_prefetch_batches > 65536 ||
+           config.max_in_flight < 1 || config.max_in_flight > 1024 {
+            return Err(protocol("invalid Kafka async consumer configuration"))
+        }
+        let names = try copy_subscription_topics(topics)
+        let mut transferred = false
+        defer { if !transferred { destroy_topic_names(names) } }
+        let session = try create_pooled_group(pool, group_id)
+        defer { if !transferred { destroy_group_slot(session.state) } }
+        let group = try OwnedSlot[KafkaGroupSession].create(session)
+        defer { if !transferred { group.destroy() } }
+        let positions = try OwnedVec[KafkaConsumerPosition].create(0)
+        defer { if !transferred { positions.items.destroy() } }
+        let ready = try OwnedVec[KafkaPrefetchedBatch].create(config.max_prefetch_batches)
+        defer { if !transferred { ready.items.destroy() } }
+        let state = try OwnedSlot[KafkaConsumerState].create(KafkaConsumerState {
+            stopping: false, wake: None, group_error: None, fetch_error: None, in_flight: 0, scan_from: 0, next_token: 1,
+        })
+        let consumer = AsyncConsumer {
+            pool: pool, group: group, topics: names, config: config, positions: positions, ready: ready, state: state,
+            gate: CoMutex.create(), group_gate: CoMutex.create(), stop: Completion.create(), workers: TaskMgr.isolated(3, 0),
+        }
+        transferred = true
+        consumer.workers.spawn(move || { consumer.prefetch_loop() }) catch |_| {
+            consumer.destroy()
+            return Err(memory())
+        }
+        consumer.workers.spawn(move || { consumer.group_loop() }) catch |_| {
+            consumer.stop_workers()
+            consumer.destroy()
+            return Err(memory())
+        }
+        return Ok(consumer)
+    }
+
+    // Transfers ownership of a prefetched result. An empty queue returns None.
+    pub fn poll(self) -> Result[Option[KafkaFetchResult], KafkaError] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        if let Some(batch) = self.ready.items.remove(0) {
+            if let Some(index) = self.position_index(batch.token) {
+                let mut position = self.positions.items.iter_get(index)
+                position.queued = false
+                let _stored = self.positions.items.set(index, position)
+            }
+            self.wake_prefetch()
+            return Ok(Some(batch.result))
+        }
+        let mut state = self.state.get()
+        if let Some(error) = state.group_error { return Err(error) }
+        if let Some(error) = state.fetch_error {
+            state.fetch_error = None
+            self.state.set(state)
+            return Err(error)
+        }
+        return Ok(None)
+    }
+
+    pub fn commit(self, topic: String, partition: i32, next_offset: i64) -> Result[void, KafkaError] {
+        self.group_gate.lock()
+        defer self.group_gate.unlock()
+        return self.group.get().offset_commit_impl(topic, partition, next_offset)
+    }
+
+    // Capture the generation and member ID for a transactional offset commit.
+    pub fn group_metadata(self) -> Result[KafkaOwnedGroupMetadata, KafkaError] {
+        self.group_gate.lock()
+        defer self.group_gate.unlock()
+        try self.group.get().require_active()
+        let state = self.group.get().state.get()
+        let group = try own_text(state.id)
+        let member = own_text(state.member) catch |error| { free_text(group); return Err(error) }
+        return Ok(KafkaOwnedGroupMetadata { value: KafkaTxnGroupMetadata {
+            group_id: group, member_id: member, generation_id: state.generation, instance_id: None,
+        } })
+    }
+
+    // Exclude new calls before closing. The group worker leaves after any
+    // active rebalance callback and the prefetch workers have returned.
+    pub fn close(self) -> Result[void, KafkaError] {
+        self.stop_workers()
+        let mut failure: Option[KafkaError] = None
+        self.group.get().leave_impl() catch |error| { if error.code != 25 { failure = Some(error) } }
+        self.destroy()
+        if let Some(error) = failure { return Err(error) }
+        return Ok(void)
+    }
+
+    fn stop_workers(self) -> void {
+        self.gate.lock()
+        let mut state = self.state.get()
+        state.stopping = true
+        self.state.set(state)
+        self.wake_prefetch()
+        self.gate.unlock()
+        self.stop.complete()
+        let _joined = self.workers.join(0)
+    }
+
+    fn destroy(self) -> void {
+        let ready = self.ready.items
+        let positions = self.positions.items
+        let state = self.state
+        let workers = self.workers
+        let gate = self.gate
+        let group_gate = self.group_gate
+        let stop = self.stop
+        let group = self.group
+        destroy_topic_names(self.topics)
+        destroy_group_slot(group.get().state)
+        group.destroy()
+        workers.destroy()
+        while let Some(batch) = ready.pop() { batch.result.destroy() }
+        ready.destroy()
+        positions.destroy()
+        state.destroy()
+        stop.destroy()
+        gate.destroy()
+        group_gate.destroy()
+    }
+
+    fn group_loop(self) -> void {
+        let mut rejoin = true
+        while !self.stopping() {
+            if rejoin {
+                rejoin = self.rebalance() catch |error| {
+                    self.recover_group(error)
+                    if self.wait_group(if self.pool.reconnect_backoff_ms > 10 { self.pool.reconnect_backoff_ms } else { 10 }) { return }
+                    continue
+                }
+                self.set_group_error(None)
+                if rejoin { continue }
+            }
+            if self.wait_group(self.config.heartbeat_interval_ms) { return }
+            self.heartbeat() catch |error| {
+                self.recover_group(error)
+                rejoin = true
+            }
+        }
+    }
+
+    fn heartbeat(self) -> Result[void, KafkaError] {
+        self.group_gate.lock()
+        defer self.group_gate.unlock()
+        return self.group.get().heartbeat_impl()
+    }
+
+    fn wait_group(self, delay_ms: i64) -> bool {
+        return match self.stop.wait_until(monotonic_now_ns() + delay_ms * 1000000) { Ok(_) => true, Err(_) => false }
+    }
+
+    fn recover_group(self, error: KafkaError) -> void {
+        if retry_transport(error) {
+            self.group_gate.lock()
+            let mut state = self.group.get().state.get()
+            if let Some(address) = state.coordinator { address.destroy() }
+            state.coordinator = None
+            state.active = false
+            self.group.get().state.set(state)
+            self.group_gate.unlock()
+        }
+        if !retry_transport(error) && error.kind != KafkaErrorKind.RebalanceRequired &&
+           error.code != 14 && error.code != 15 && error.code != 16 && error.code != 79 && !retry_leader(error.code) {
+            self.set_group_error(Some(error))
+        }
+    }
+
+    fn set_group_error(self, error: Option[KafkaError]) -> void {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let mut state = self.state.get()
+        state.group_error = error
+        self.state.set(state)
+    }
+
+    fn rebalance(self) -> Result[bool, KafkaError] {
+        let owned = try self.owned_partitions()
+        defer destroy_borrowed_assignments(owned)
+        let assigned = try self.join_and_sync(owned)
+        defer destroy_kafka_assignments(assigned)
+        let revoked = try self.revoke_partitions(assigned)
+        defer revoked.destroy()
+        if !revoked.is_empty() {
+            if let Some(on_revoked) = self.config.on_partitions_revoked { on_revoked(revoked) }
+        }
+        try self.install_partitions(assigned)
+        return Ok(!revoked.is_empty())
+    }
+
+    fn join_and_sync(self, owned: Vec[KafkaTopicAssignment]) -> Result[Vec[KafkaTopicAssignment], KafkaError] {
+        self.group_gate.lock()
+        defer self.group_gate.unlock()
+        let join = try self.group.get().join_impl(self.topics, owned, self.config.session_timeout_ms)
+        defer join.destroy()
+        return self.group.get().sync_impl(join)
+    }
+
+    fn owned_partitions(self) -> Result[Vec[KafkaTopicAssignment], KafkaError] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let owned = try OwnedVec[KafkaTopicAssignment].create(self.topics.len())
+        for index in 0..self.topics.len() {
+            let topic = self.topics.iter_get(index)
+            let partitions = OwnedVec[i32].create(self.positions.items.len()) catch |error| {
+                destroy_borrowed_assignments(owned.items)
+                return Err(error)
+            }
+            for position in 0..self.positions.items.len() {
+                let row = self.positions.items.iter_get(position)
+                if row.target.topic == topic { partitions.items.push(row.target.partition) }
+            }
+            if partitions.items.is_empty() { partitions.items.destroy() }
+            else { owned.items.push(KafkaTopicAssignment { topic: topic, partitions: partitions.items }) }
+        }
+        return Ok(owned.items)
+    }
+
+    fn revoke_partitions(self, assigned: Vec[KafkaTopicAssignment]) -> Result[Vec[KafkaConsumerPartition], KafkaError] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let revoked = try OwnedVec[KafkaConsumerPartition].create(self.positions.items.len())
+        let mut index = self.positions.items.len()
+        while index > 0 {
+            index -= 1
+            let position = self.positions.items.iter_get(index)
+            if !in_consumer_assignment(assigned, position.target) {
+                let _removed = self.positions.items.remove(index)
+                revoked.items.push(position.target)
+                self.discard_prefetch(position.token)
+            }
+        }
+        self.wake_prefetch()
+        return Ok(revoked.items)
+    }
+
+    fn discard_prefetch(self, token: i64) -> void {
+        for index in 0..self.ready.items.len() {
+            if self.ready.items.iter_get(index).token == token {
+                if let Some(batch) = self.ready.items.remove(index) { batch.result.destroy() }
+                return
+            }
+        }
+    }
+
+    fn install_partitions(self, assigned: Vec[KafkaTopicAssignment]) -> Result[void, KafkaError] {
+        let added = try OwnedVec[KafkaConsumerPartition].create(0)
+        defer added.items.destroy()
+        // Notify about successful additions even if a later offset lookup fails.
+        defer self.enable_partitions(added.items)
+        for index in 0..assigned.len() {
+            let row = assigned.iter_get(index)
+            let name = try self.subscription_name(row.topic)
+            for partition_index in 0..row.partitions.len() {
+                let target = KafkaConsumerPartition { topic: name, partition: row.partitions.iter_get(partition_index) }
+                if self.owns(target) { continue }
+                if !added.items.try_reserve(added.items.len() + 1) { return Err(memory()) }
+                let offset = try self.start_offset(target)
+                try self.add_position(target, offset)
+                added.items.push(target)
+            }
+        }
+        return Ok(void)
+    }
+
+    fn enable_partitions(self, added: Vec[KafkaConsumerPartition]) -> void {
+        if added.is_empty() { return }
+        if let Some(on_assigned) = self.config.on_partitions_assigned { on_assigned(added) }
+        self.gate.lock()
+        defer self.gate.unlock()
+        for index in 0..self.positions.items.len() {
+            let mut position = self.positions.items.iter_get(index)
+            if !position.enabled {
+                position.enabled = true
+                let _stored = self.positions.items.set(index, position)
+            }
+        }
+        self.wake_prefetch()
+    }
+
+    fn subscription_name(self, topic: String) -> Result[String, KafkaError] {
+        for index in 0..self.topics.len() {
+            let name = self.topics.iter_get(index)
+            if name == topic { return Ok(name) }
+        }
+        return Err(protocol("Kafka group assigned an unsubscribed topic"))
+    }
+
+    fn owns(self, target: KafkaConsumerPartition) -> bool {
+        self.gate.lock()
+        defer self.gate.unlock()
+        for index in 0..self.positions.items.len() {
+            let position = self.positions.items.iter_get(index)
+            if position.target.topic == target.topic && position.target.partition == target.partition { return true }
+        }
+        return false
+    }
+
+    fn start_offset(self, target: KafkaConsumerPartition) -> Result[i64, KafkaError] {
+        let committed = try self.committed_offset(target)
+        if committed >= 0 { return Ok(committed) }
+        return self.reset_offset(target)
+    }
+
+    fn committed_offset(self, target: KafkaConsumerPartition) -> Result[i64, KafkaError] {
+        self.group_gate.lock()
+        defer self.group_gate.unlock()
+        return Ok((try self.group.get().offset_fetch_impl(target.topic, target.partition)).offset)
+    }
+
+    fn reset_offset(self, target: KafkaConsumerPartition) -> Result[i64, KafkaError] {
+        let timestamp = match self.config.offset_reset {
+            KafkaOffsetReset.Earliest => -2,
+            KafkaOffsetReset.Latest => -1,
+            KafkaOffsetReset.Error => { return Err(broker_error(1)) },
+        }
+        let result = try self.pool.list_offset(target.topic, target.partition, timestamp, self.config.isolation_level)
+        if result.offset < 0 { return Err(protocol("Kafka offset reset returned an invalid offset")) }
+        return Ok(result.offset)
+    }
+
+    fn add_position(self, target: KafkaConsumerPartition, offset: i64) -> Result[void, KafkaError] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let mut state = self.state.get()
+        if state.next_token == 9223372036854775807 { return Err(limit()) }
+        try self.positions.push(KafkaConsumerPosition {
+            target: target, token: state.next_token, offset: offset, eligible_at: 0, enabled: false, busy: false, queued: false,
+        })
+        state.next_token += 1
+        self.state.set(state)
+        self.wake_prefetch()
+        return Ok(void)
+    }
+
+    fn stopping(self) -> bool {
+        self.gate.lock()
+        defer self.gate.unlock()
+        return self.state.get().stopping
+    }
+
+    fn prefetch_loop(self) -> void {
+        while true {
+            let wake = Completion.create()
+            let selected = self.select_prefetch(wake)
+            if selected.stopping { wake.destroy(); return }
+            if let Some(position) = selected.position {
+                wake.destroy()
+                let consumer = self
+                self.workers.spawn(move || { consumer.prefetch(position) }) catch |_| {
+                    self.prefetch(position)
+                }
+                continue
+            }
+            wake.wait_until(selected.deadline) catch |_| {}
+            self.clear_prefetch_wake()
+            wake.destroy()
+        }
+    }
+
+    fn select_prefetch(self, wake: Completion) -> KafkaPrefetchSelection {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let mut state = self.state.get()
+        let mut deadline = 0
+        let positions = self.positions.items
+        if !state.stopping && state.in_flight < self.config.max_in_flight &&
+           self.ready.items.len() + state.in_flight < self.config.max_prefetch_batches {
+            let now = monotonic_now_ns()
+            for scan in 0..positions.len() {
+                let index = (state.scan_from + scan) % positions.len()
+                let mut position = positions.iter_get(index)
+                if !position.enabled || position.queued || position.busy { continue }
+                if position.eligible_at <= now {
+                    position.busy = true
+                    let _stored = positions.set(index, position)
+                    state.scan_from = (index + 1) % positions.len()
+                    state.in_flight += 1
+                    self.state.set(state)
+                    return KafkaPrefetchSelection { position: Some(position), deadline: 0, stopping: false }
+                }
+                if deadline == 0 || position.eligible_at < deadline { deadline = position.eligible_at }
+            }
+        }
+        if !state.stopping { state.wake = Some(wake); self.state.set(state) }
+        return KafkaPrefetchSelection { position: None, deadline: deadline, stopping: state.stopping }
+    }
+
+    fn wake_prefetch(self) -> void {
+        if let Some(wake) = self.state.get().wake { wake.complete() }
+    }
+
+    fn clear_prefetch_wake(self) -> void {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let mut state = self.state.get()
+        state.wake = None
+        self.state.set(state)
+    }
+
+    fn position_index(self, token: i64) -> Option[i64] {
+        for index in 0..self.positions.items.len() {
+            if self.positions.items.iter_get(index).token == token { return Some(index) }
+        }
+        return None
+    }
+
+    fn prefetch(self, position: KafkaConsumerPosition) -> void {
+        let target = position.target
+        let reply = self.pool.fetch(target.topic, target.partition, position.offset, self.config.fetch_max_bytes,
+                                    self.config.fetch_max_wait_ms, self.config.isolation_level) catch |error| {
+            if error.code == 1 && self.config.offset_reset != KafkaOffsetReset.Error {
+                let offset = self.reset_offset(position.target) catch |failure| {
+                    self.finish_fetch_error(position.token, failure)
+                    return
+                }
+                self.finish_fetch_reset(position.token, offset)
+                return
+            }
+            self.finish_fetch_error(position.token, error)
+            return
+        }
+        self.finish_prefetch(position, reply)
+    }
+
+    fn finish_prefetch(self, position: KafkaConsumerPosition, reply: KafkaFetchResult) -> void {
+        self.gate.lock()
+        defer self.gate.unlock()
+        defer self.release_prefetch()
+        let index = self.position_index(position.token) orelse { reply.destroy(); return }
+        let mut current = self.positions.items.iter_get(index)
+        current.busy = false
+        current.offset = reply.next_offset
+        if reply.records.is_empty() {
+            current.eligible_at = monotonic_now_ns() + 10000000
+            reply.destroy()
+        } else {
+            current.queued = true
+            self.ready.items.push(KafkaPrefetchedBatch { token: position.token, result: reply })
+        }
+        let _stored = self.positions.items.set(index, current)
+    }
+
+    fn finish_fetch_error(self, token: i64, error: KafkaError) -> void {
+        self.gate.lock()
+        defer self.gate.unlock()
+        defer self.release_prefetch()
+        let index = self.position_index(token) orelse { return }
+        let mut position = self.positions.items.iter_get(index)
+        position.busy = false
+        position.eligible_at = monotonic_now_ns() + 50000000
+        let _stored = self.positions.items.set(index, position)
+        if !retry_leader(error.code) && !retry_transport(error) {
+            let mut state = self.state.get()
+            state.fetch_error = Some(error)
+            self.state.set(state)
+        }
+    }
+
+    fn finish_fetch_reset(self, token: i64, offset: i64) -> void {
+        self.gate.lock()
+        defer self.gate.unlock()
+        defer self.release_prefetch()
+        let index = self.position_index(token) orelse { return }
+        let mut position = self.positions.items.iter_get(index)
+        position.offset = offset
+        position.busy = false
+        let _stored = self.positions.items.set(index, position)
+    }
+
+    fn release_prefetch(self) -> void {
+        let mut state = self.state.get()
+        state.in_flight -= 1
+        self.state.set(state)
+        self.wake_prefetch()
+    }
+}
+
+fn copy_subscription_topics(topics: Vec[String]) -> Result[Vec[String], KafkaError] {
+    let names = try OwnedVec[String].create(topics.len())
+    for index in 0..topics.len() {
+        let name = topics.iter_get(index)
+        if name == "" || byte_len(name) > 32767 || producer_has_topic(names.items, name) {
+            destroy_topic_names(names.items)
+            return Err(protocol("invalid Kafka subscription topic"))
+        }
+        let stable = own_text(name) catch |error| { destroy_topic_names(names.items); return Err(error) }
+        names.items.push(stable)
+    }
+    return Ok(names.items)
+}
+
+fn destroy_borrowed_assignments(assignments: Vec[KafkaTopicAssignment]) -> void {
+    for index in 0..assignments.len() { assignments.iter_get(index).partitions.destroy() }
+    assignments.destroy()
+}
+
+fn in_consumer_assignment(assigned: Vec[KafkaTopicAssignment], target: KafkaConsumerPartition) -> bool {
+    for index in 0..assigned.len() {
+        let row = assigned.iter_get(index)
+        if row.topic == target.topic && contains_partition(row.partitions, target.partition) { return true }
+    }
+    return false
+}
