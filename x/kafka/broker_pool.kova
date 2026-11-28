@@ -557,7 +557,7 @@ fn dial_kafka_broker(broker: KafkaBroker, client_id: String) -> Result[KafkaOpen
 fn broker_io[T](pool: KafkaBrokerPool, operation: fn() -> Result[T, KafkaError]) -> Result[T, KafkaError] {
     let timeout = pool.request_timeout_ms
     if worker_index() >= 0 { return timed_broker_io(timeout, operation) }
-    // Socket calls inherit deadlines from a Keel task. Enter one when a
+    // Socket calls inherit deadlines from a Kovar task. Enter one when a
     // synchronous caller has no scheduler worker of its own.
     let result = try OwnedSlot[KafkaBrokerIoOutcome[T]].create(KafkaBrokerIoOutcome[T] { result: Err(disconnected()) })
     defer result.destroy()

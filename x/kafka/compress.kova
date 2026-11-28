@@ -390,7 +390,7 @@ fn gzip_run(module: i64, input: ByteBuffer, out: ByteBuffer, read: bool) -> Resu
     let step = try symbol(module, if read { "inflate" } else { "deflate" })
     let finish = try symbol(module, if read { "inflateEnd" } else { "deflateEnd" })
     // zlib checks the major version and the native z_stream size. A resolved
-    // function pointer takes a C string address, regardless of Keel's String ABI.
+    // function pointer takes a C string address, regardless of Kovar's String ABI.
     let version = byte_address("1")
     let status = if read {
         let init = try symbol(module, "inflateInit2_")

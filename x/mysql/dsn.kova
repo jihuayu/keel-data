@@ -15,7 +15,7 @@ pub struct MysqlConnectSpec {
     pub tls: bool,
     pub charset: String,
     // Requested TCP dial timeout. MysqlClient.connect and connect_tls use
-    // the ambient Keel cancellation scope for dialing.
+    // the ambient Kovar cancellation scope for dialing.
     pub timeout_ns: i64,
     storage: MysqlList[MysqlValue],
 }

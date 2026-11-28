@@ -42,16 +42,16 @@ fn sqlite_error(kind: SqliteErrorKind, code: i32, message: String) -> SqliteErro
 }
 
 fn sqlite_diagnostic(db: i64, opening: bool) -> SqliteError {
-    let code = unsafe { keel_sqlite_errcode(db) }
+    let code = unsafe { kovar_sqlite_errcode(db) }
     if code == -2 { return sqlite_closed() }
-    let extended = unsafe { keel_sqlite_extended_errcode(db) }
-    return sqlite_diagnostic_error(code, extended, unsafe { keel_sqlite_error_message(db) }, opening)
+    let extended = unsafe { kovar_sqlite_extended_errcode(db) }
+    return sqlite_diagnostic_error(code, extended, unsafe { kovar_sqlite_error_message(db) }, opening)
 }
 
 fn sqlite_close_error(status: i32) -> SqliteError {
     if status == -2 { return sqlite_closed() }
     let code = if status < 0 { status } else { status & 255 }
-    return sqlite_diagnostic_error(code, status, unsafe { keel_sqlite_status_message(status) }, false)
+    return sqlite_diagnostic_error(code, status, unsafe { kovar_sqlite_status_message(status) }, false)
 }
 
 fn sqlite_diagnostic_error(code: i32, extended: i32, message: String, opening: bool) -> SqliteError {
@@ -96,7 +96,7 @@ pub struct SqliteExecResult {
     pub last_insert_rowid: i64,
 }
 
-// TEXT and column names own NUL-terminated buffers for the Keel String ABI.
+// TEXT and column names own NUL-terminated buffers for the Kovar String ABI.
 // BLOB buffers retain their exact byte length, including embedded zeros.
 enum SqliteCell {
     Null,
@@ -137,7 +137,7 @@ impl SqliteRows {
     pub fn col_name(self, col: i64) -> Option[String] {
         let columns = self.columns orelse { return None }
         let name = columns.names.get(col) orelse { return None }
-        return Some(unsafe { keel_sqlite_text_view(name.runtime_handle()) })
+        return Some(unsafe { kovar_sqlite_text_view(name.runtime_handle()) })
     }
 
     pub fn affected_rows(self) -> i64 { return self.result.affected_rows }
@@ -152,7 +152,7 @@ impl SqliteRows {
             SqliteCell.Null => SqliteValue.Null,
             SqliteCell.Int(value) => SqliteValue.Int(value),
             SqliteCell.Float(value) => SqliteValue.Float(value),
-            SqliteCell.Text(value) => SqliteValue.Text(unsafe { keel_sqlite_text_view(value.runtime_handle()) }),
+            SqliteCell.Text(value) => SqliteValue.Text(unsafe { kovar_sqlite_text_view(value.runtime_handle()) }),
             SqliteCell.Blob(value) => SqliteValue.Blob(value),
         })
     }

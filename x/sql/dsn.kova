@@ -6,8 +6,8 @@ import std.bytes.{ByteBuffer, Bytes}
 import std.collections.{Vec}
 import std.text.{byte_at}
 
-extern "c" fn keel_utf8_validate(bytes: *mut u8, size: usize) -> bool
-extern "c" fn keel_bytes_borrow_cstr(handle: i64, start: i64) -> String
+extern "c" fn kovar_utf8_validate(bytes: *mut u8, size: usize) -> bool
+extern "c" fn kovar_bytes_borrow_cstr(handle: i64, start: i64) -> String
 
 pub enum DsnErr {
     InvalidScheme,
@@ -108,11 +108,11 @@ fn dsn_decode(raw: String, start: i64, end: i64, storage: ByteBuffer) -> Result[
         *address = *address + offset
         *pointer
     }
-    if !unsafe { keel_utf8_validate(text_ptr, length as usize) } {
+    if !unsafe { kovar_utf8_validate(text_ptr, length as usize) } {
         return Err(DsnErr.InvalidText)
     }
     try dsn_push(storage, 0)
-    return Ok(unsafe { keel_bytes_borrow_cstr(storage.runtime_handle(), offset) })
+    return Ok(unsafe { kovar_bytes_borrow_cstr(storage.runtime_handle(), offset) })
 }
 
 fn dsn_scheme_end(raw: String) -> Result[i64, DsnErr] {

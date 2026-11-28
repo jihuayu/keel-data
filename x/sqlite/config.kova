@@ -204,7 +204,7 @@ fn dsn_text(raw: ByteString, start: i64, end: i64, scratch: ByteBuffer, fold_cas
         pos += 1
     }
     scratch.push_byte(0) catch |_| { return Err(dsn_memory()) }
-    return Ok(unsafe { keel_sqlite_text_view(scratch.runtime_handle()) })
+    return Ok(unsafe { kovar_sqlite_text_view(scratch.runtime_handle()) })
 }
 
 impl SqliteDb {
@@ -277,6 +277,6 @@ impl SqliteDb {
             scale /= 10
         }
         sql.push_byte(0) catch |_| { return Err(self.memory()) }
-        return self.command(unsafe { keel_sqlite_text_view(sql.runtime_handle()) })
+        return self.command(unsafe { kovar_sqlite_text_view(sql.runtime_handle()) })
     }
 }

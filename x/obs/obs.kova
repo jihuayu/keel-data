@@ -1,4 +1,4 @@
-//! Observability for SQL and Redis clients in keel-data.
+//! Observability for SQL and Redis clients in kovar-data.
 
 package x.obs
 

@@ -21,7 +21,7 @@ impl Migration {
 
 pub struct MigrateConfig {
     pub table_name: String = "schema_migrations",
-    pub lock_key: String = "keel:schema_migrations",
+    pub lock_key: String = "kovar:schema_migrations",
     pub lock_timeout_ms: i64 = 30000,
     pub dry_run: bool = false,
     pub allow_out_of_order: bool = false,

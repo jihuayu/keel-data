@@ -50,7 +50,7 @@ pub struct KafkaConfig {
 impl KafkaConfig {
     pub fn create() -> KafkaConfig {
         return KafkaConfig {
-            client_id: "keel", brokers: Vec[String].create(), sasl_user: "", sasl_password: "",
+            client_id: "kovar", brokers: Vec[String].create(), sasl_user: "", sasl_password: "",
             idempotent: false, compression: KafkaCompression.None, request_timeout_ms: 30000,
         }
     }
@@ -220,9 +220,9 @@ fn check_broker(code: i16) -> Result[void, KafkaError] {
 
 // Vec's first field is its runtime ABI word. The driver uses the fallible
 // collection ABI so that allocation failure never traps a broker exchange.
-pub extern "c" fn keel_typed_buf_create(elem_size: i64, elem_align: i64, initial_cap: i64) -> i64
-pub extern "c" fn keel_typed_buf_reserve(handle: i64, needed_cap: i64) -> i64
-// The ArenaMgr ABI word is also read by Keel's modal lowering. A null
+pub extern "c" fn kovar_typed_buf_create(elem_size: i64, elem_align: i64, initial_cap: i64) -> i64
+pub extern "c" fn kovar_typed_buf_reserve(handle: i64, needed_cap: i64) -> i64
+// The ArenaMgr ABI word is also read by Kovar's modal lowering. A null
 // binding explicitly selects unscoped storage for an escaping result.
 fn unscoped_manager(slot: ByteBuffer) -> ArenaMgr {
     let word = unsafe { data(slot) as *mut i64 }
@@ -243,7 +243,7 @@ impl[T] OwnedVec[T] {
         let align = alignof[T]()
         let stride = ((sizeof[T]() + align - 1) / align) * align
         let unscoped = unscoped_manager(slot)
-        let handle = with (mem: unscoped) { unsafe { keel_typed_buf_create(stride, align, capacity) } }
+        let handle = with (mem: unscoped) { unsafe { kovar_typed_buf_create(stride, align, capacity) } }
         if handle == 0 { return Err(memory()) }
         let word = unsafe { data(slot) as *mut i64 }
         let value = unsafe { data(slot) as *mut Vec[T] }
@@ -255,7 +255,7 @@ impl[T] OwnedVec[T] {
         let items = self.items
         if items.len() == items.capacity() {
             let size = if items.len() == 0 { 8 } else { items.len() + 1 }
-            if unsafe { keel_typed_buf_reserve(self.handle, size) } == 0 { return Err(memory()) }
+            if unsafe { kovar_typed_buf_reserve(self.handle, size) } == 0 { return Err(memory()) }
         }
         items.push(value)
         return Ok(void)
@@ -336,7 +336,7 @@ impl KafkaSession {
         try check_scram_text(self.password)
         let random = try buffer(24)
         defer random.destroy()
-        if unsafe { keel_crypto_random_bytes(data(random), 24) } != 0 {
+        if unsafe { kovar_crypto_random_bytes(data(random), 24) } != 0 {
             return Err(auth_error(0, "Kafka SCRAM entropy unavailable"))
         }
         commit_bytes(random, 24)
@@ -364,7 +364,7 @@ impl KafkaSession {
     }
 }
 
-extern "c" fn keel_crypto_random_bytes(out: *mut u8, count: usize) -> i32
+extern "c" fn kovar_crypto_random_bytes(out: *mut u8, count: usize) -> i32
 
 fn auth_error(code: i16, message: String) -> KafkaError {
     return KafkaError { kind: KafkaErrorKind.Auth, code: code, message: message }

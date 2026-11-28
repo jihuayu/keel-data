@@ -10,7 +10,7 @@ import std.task.{is_canceled, monotonic_now_ns}
 
 pub enum RecycleAction { Keep, Discard, }
 
-// Keel expresses connection and error parameters as associated types.
+// Kovar expresses connection and error parameters as associated types.
 pub trait ConnManager {
     type Connection
     type Error
@@ -236,7 +236,7 @@ impl[C, E] SqlConnPool[C, E] {
             return Err(PoolErr[E].Closed)
         }
         defer self.identity.end_borrow_read()
-        let _ = unsafe { keel_atomic_i64_fetch_add(self.identity.address(), 1, POOL_ACQ_REL_ORDER) }
+        let _ = unsafe { kovar_atomic_i64_fetch_add(self.identity.address(), 1, POOL_ACQ_REL_ORDER) }
         return Ok(unsafe { ptr_load[SqlPoolState[C, E]](self.state, 0) })
     }
 
@@ -347,7 +347,7 @@ impl[C, E] SqlConnPool[C, E] {
             return Ok(void)
         }
         defer self.identity.end_borrow_write()
-        if unsafe { keel_atomic_i64_load(self.identity.address(), POOL_ACQUIRE_ORDER) } != 0 {
+        if unsafe { kovar_atomic_i64_load(self.identity.address(), POOL_ACQUIRE_ORDER) } != 0 {
             return Err(PoolErr[E].Busy)
         }
         let state = unsafe { ptr_load[SqlPoolState[C, E]](self.state, 0) }

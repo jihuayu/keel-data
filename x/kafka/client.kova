@@ -551,7 +551,7 @@ fn api_versions_body(version: i16) -> Result[ByteBuffer, KafkaError] {
 
 fn api_versions_fields(body: ByteBuffer, version: i16) -> Result[void, KafkaError] {
     if version >= 3 {
-        try string(body, "keel", true)
+        try string(body, "kovar", true)
         try string(body, "0.2", true)
         try empty_tags(body, true)
     }

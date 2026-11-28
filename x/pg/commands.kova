@@ -11,8 +11,8 @@ import std.collections.{Vec}
 import std.encoding.{ByteString}
 import std.text.{byte_address}
 
-extern "c" fn keel_json_format_f64(value: f64, output: i64) -> String
-extern "c" fn keel_json_decimal_point() -> String
+extern "c" fn kovar_json_format_f64(value: f64, output: i64) -> String
+extern "c" fn kovar_json_decimal_point() -> String
 
 pub enum PgParam {
     Null,
@@ -154,13 +154,13 @@ fn pg_bind_float(out: ByteBuffer, value: f64) -> Result[void, PgError] {
     defer scratch.destroy()
     // Borrow the stable scratch address through the runtime String ABI.
     try pg_put(scratch, 0)
-    let base = unsafe { keel_bytes_borrow_cstr(scratch.runtime_handle(), 0) }
+    let base = unsafe { kovar_bytes_borrow_cstr(scratch.runtime_handle(), 0) }
     let address = byte_address(base)
-    let text = unsafe { keel_json_format_f64(value, address) }
+    let text = unsafe { kovar_json_format_f64(value, address) }
     if text == "inf" { return pg_bind_text(out, "Infinity") }
     if text == "-inf" { return pg_bind_text(out, "-Infinity") }
     if text == "nan" || text == "-nan" { return pg_bind_text(out, "NaN") }
-    let decimal = unsafe { keel_json_decimal_point() }
+    let decimal = unsafe { kovar_json_decimal_point() }
     let glyphs = ByteString.from_str(text)
     let mut i = 0
     let offset = out.len()

@@ -184,7 +184,7 @@ fn nats_connect_line(config: NatsConfig, headers: bool) -> Result[String, NatsEr
     defer out.destroy()
     try nats_append(out, "CONNECT {\"verbose\":" ++ (if config.verbose { "true" } else { "false" }) ++
         ",\"pedantic\":" ++ (if config.pedantic { "true" } else { "false" }) ++
-        ",\"lang\":\"keel\",\"version\":\"0.1\",\"protocol\":1")
+        ",\"lang\":\"kovar\",\"version\":\"0.1\",\"protocol\":1")
     if headers { try nats_append(out, ",\"headers\":true,\"no_responders\":true") }
     try nats_json_field(out, "user", config.user)
     try nats_json_field(out, "pass", config.pass)

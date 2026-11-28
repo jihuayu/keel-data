@@ -113,9 +113,9 @@ fn empty_tags(out: ByteBuffer, compact: bool) -> Result[void, KafkaError] {
     return Ok(void)
 }
 
-extern "c" fn keel_utf8_validate(bytes: *mut u8, size: usize) -> bool
-extern "c" fn keel_bytes_borrow_cstr(handle: i64, start: i64) -> String
-pub extern "c" fn keel_bytes_destroy(handle: i64) -> void
+extern "c" fn kovar_utf8_validate(bytes: *mut u8, size: usize) -> bool
+extern "c" fn kovar_bytes_borrow_cstr(handle: i64, start: i64) -> String
+pub extern "c" fn kovar_bytes_destroy(handle: i64) -> void
 
 // Keep the owned byte buffer's handle just before its NUL-terminated text
 // so public Kafka records can release it through their destructors.
@@ -147,21 +147,21 @@ fn finish_name(bytes: ByteBuffer) -> Result[String, KafkaError] {
     let first = advance(data(bytes), 8, bytes)
     let length = bytes.len() - 9
     if bytes.index_of_byte(0, 8) != Some(bytes.len() - 1) ||
-       !unsafe { keel_utf8_validate(first, length as usize) } {
+       !unsafe { kovar_utf8_validate(first, length as usize) } {
         bytes.destroy()
         return Err(protocol("invalid Kafka UTF-8 string"))
     }
     let owner = unsafe { data(bytes) as *mut i64 }
     unsafe { *owner = bytes.runtime_handle() }
-    // Let the C ABI bridge construct a Keel String from the borrowed pointer.
-    return Ok(unsafe { keel_bytes_borrow_cstr(bytes.runtime_handle(), 8) })
+    // Let the C ABI bridge construct a Kovar String from the borrowed pointer.
+    return Ok(unsafe { kovar_bytes_borrow_cstr(bytes.runtime_handle(), 8) })
 }
 
 fn free_text(text: String) -> void {
     if text == "" { return }
     let address = byte_address(text)
     let owner = unsafe { ptr_load[i64](address - 8, 0) }
-    unsafe { keel_bytes_destroy(owner) }
+    unsafe { kovar_bytes_destroy(owner) }
 }
 
 // The runtime index checks a token's generation before touching its chunk.

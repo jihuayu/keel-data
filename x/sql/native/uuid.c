@@ -7,7 +7,7 @@
  * positions are available before carrying into the next logical millisecond.
  * The UUID also carries 62 independent random bits supplied by the caller.
  */
-int64_t keel_data_uuid_v7_next(int64_t unix_ms, uint64_t seed) {
+int64_t kovar_data_uuid_v7_next(int64_t unix_ms, uint64_t seed) {
     static _Atomic uint64_t last;
     const uint64_t base = ((uint64_t)unix_ms << 12) | (seed & UINT64_C(2047));
     const uint64_t maximum = (UINT64_C(1) << 60) - 1;

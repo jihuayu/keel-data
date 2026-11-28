@@ -328,7 +328,7 @@ fn pg_scan_float_bits(word: u64, double: bool) -> Result[f64, ScanErr] {
     defer scratch.destroy()
     // The backing allocation is aligned for both integer and float loads.
     pg_put(scratch, 0) catch |_| { return Err(ScanErr.DriverError) }
-    let address = byte_address(unsafe { keel_bytes_borrow_cstr(scratch.runtime_handle(), 0) })
+    let address = byte_address(unsafe { kovar_bytes_borrow_cstr(scratch.runtime_handle(), 0) })
     if double {
         unsafe { ptr_store[u64](address, 0, word) }
         return Ok(unsafe { ptr_load[f64](address, 0) })

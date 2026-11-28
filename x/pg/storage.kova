@@ -8,8 +8,8 @@ import wire
 import std.bytes.{ByteBuffer, Bytes}
 import std.collections.{Vec}
 
-pub extern "c" fn keel_bytes_valid_text(handle: i64) -> i32
-extern "c" fn keel_bytes_borrow_cstr(handle: i64, start: i64) -> String
+pub extern "c" fn kovar_bytes_valid_text(handle: i64) -> i32
+extern "c" fn kovar_bytes_borrow_cstr(handle: i64, start: i64) -> String
 
 fn pg_vec[T](capacity: i64) -> Result[Vec[T], PgError] {
     let values = Vec[T].try_owned_with_capacity(capacity) orelse { return Err(pg_memory()) }
@@ -52,9 +52,9 @@ fn pg_owned_text(input: ByteBuffer, start: i64, end: i64) -> Result[PgOwnedText,
 
 fn pg_terminate_text(bytes: ByteBuffer) -> Result[PgOwnedText, PgError] {
     let handle = bytes.runtime_handle()
-    if unsafe { keel_bytes_valid_text(handle) } == 0 { return Err(pg_protocol("invalid PostgreSQL text")) }
+    if unsafe { kovar_bytes_valid_text(handle) } == 0 { return Err(pg_protocol("invalid PostgreSQL text")) }
     bytes.push_byte(0) catch |_| { return Err(pg_memory()) }
-    return Ok(PgOwnedText { bytes: bytes, text: unsafe { keel_bytes_borrow_cstr(handle, 0) } })
+    return Ok(PgOwnedText { bytes: bytes, text: unsafe { kovar_bytes_borrow_cstr(handle, 0) } })
 }
 
 fn pg_owned_cstring(body: ByteBuffer) -> Result[PgOwnedText, PgError] {

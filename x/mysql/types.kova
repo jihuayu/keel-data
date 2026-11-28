@@ -146,14 +146,14 @@ fn mysql_bytes(capacity: i64) -> Result[ByteBuffer, MysqlError] {
 // The native typed load/store intrinsics take integer addresses. A leading
 // NUL provides an empty C string at the aligned base of the backing buffer.
 extern "c" fn strchr(text: *mut u8, byte: i32) -> String
-pub extern "c" fn keel_bytes_valid_text(handle: i64) -> i32
+pub extern "c" fn kovar_bytes_valid_text(handle: i64) -> i32
 
 // Add a terminator outside the logical byte range. The returned view borrows
 // the buffer, which must remain alive and unchanged while the view is used.
 fn mysql_text_view(bytes: ByteBuffer) -> Result[Option[String], MysqlError] {
     let first = bytes.at(0) orelse { return Ok(Some("")) }
     let handle = bytes.runtime_handle()
-    if unsafe { keel_bytes_valid_text(handle) } == 0 { return Ok(None) }
+    if unsafe { kovar_bytes_valid_text(handle) } == 0 { return Ok(None) }
     let length = bytes.len()
     bytes.push_byte(0) catch |_| { return Err(mysql_memory()) }
     bytes.set_len(length)

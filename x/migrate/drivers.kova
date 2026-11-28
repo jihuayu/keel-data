@@ -300,7 +300,7 @@ impl SqliteMigrateBackend {
             return Ok(lock_path)
         }
         if path == "" { return Ok(":memory:") }
-        return Ok(path ++ "-keel-migrate-lock.sqlite3")
+        return Ok(path ++ "-kovar-migrate-lock.sqlite3")
     }
 }
 

@@ -8,8 +8,8 @@ import wire
 import std.bytes.{ByteBuffer}
 import std.encoding.{ByteString}
 
-pub extern "c" fn keel_json_format_f64(value: f64, output: i64) -> String
-pub extern "c" fn keel_json_decimal_point() -> String
+pub extern "c" fn kovar_json_format_f64(value: f64, output: i64) -> String
+pub extern "c" fn kovar_json_decimal_point() -> String
 
 fn mysql_binary_row(body: ByteBuffer, columns: MysqlList[MysqlColumn], cells: MysqlList[Option[MysqlValue]]) -> Result[void, MysqlError] {
     let mut cursor = MysqlCursor.start(body)
@@ -112,8 +112,8 @@ fn mysql_binary_float(word: u64, double: bool) -> Result[ByteBuffer, MysqlError]
             ptr_load[f32](address, 0) as f64
         }
     }
-    let text = unsafe { keel_json_format_f64(value, address + 8) }
-    let decimal = unsafe { keel_json_decimal_point() }
+    let text = unsafe { kovar_json_format_f64(value, address + 8) }
+    let decimal = unsafe { kovar_json_decimal_point() }
     let out = try mysql_bytes(text.len)
     mysql_format_float(out, ByteString.from_str(text), decimal.len) catch |error| {
         out.destroy()

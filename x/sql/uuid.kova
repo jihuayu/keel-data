@@ -22,7 +22,7 @@ pub struct Uuid {
 }
 
 // Reserves a process-wide timestamp and sequence for live v7 generation.
-extern "c" fn keel_data_uuid_v7_next(unix_ms: i64, seed: u64) -> i64
+extern "c" fn kovar_data_uuid_v7_next(unix_ms: i64, seed: u64) -> i64
 
 const UUID_MAX_MILLIS: i64 = 281474976710655
 const UUID_RFC_VARIANT: u64 = 0x8000000000000000
@@ -67,7 +67,7 @@ impl Uuid {
         if millis < 0 || millis > UUID_MAX_MILLIS { return Err(UuidErr.InvalidTimestamp) }
         let seed = try uuid_random()
         let random = try uuid_random()
-        let reservation = unsafe { keel_data_uuid_v7_next(millis, seed) }
+        let reservation = unsafe { kovar_data_uuid_v7_next(millis, seed) }
         if reservation < 0 { return Err(UuidErr.InvalidTimestamp) }
         return Ok(Uuid {
             high: uuid_v7_high(reservation / 4096, reservation as u64),

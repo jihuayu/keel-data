@@ -66,16 +66,16 @@ pub struct PgConfig {
     pub entropy: Option[PgEntropy],
 }
 
-extern "c" fn keel_crypto_random_buffer(out: i64) -> i32
+extern "c" fn kovar_crypto_random_buffer(out: i64) -> i32
 
 fn pg_system_entropy(out: ByteBuffer) -> bool {
-    return unsafe { keel_crypto_random_buffer(out.runtime_handle()) } == 0 && out.len() == 32
+    return unsafe { kovar_crypto_random_buffer(out.runtime_handle()) } == 0 && out.len() == 32
 }
 
 impl PgConfig {
     pub fn create(user: String, database: String, password: String) -> PgConfig {
         return PgConfig {
-            user: user, database: database, application_name: "keel", password: password, entropy: None,
+            user: user, database: database, application_name: "kovar", password: password, entropy: None,
         }
     }
 
@@ -83,7 +83,7 @@ impl PgConfig {
     // out-of-the-box constructor for PostgreSQL 14+ SCRAM-SHA-256 servers.
     pub fn create_with_system_entropy(user: String, database: String, password: String) -> PgConfig {
         return PgConfig {
-            user: user, database: database, application_name: "keel", password: password,
+            user: user, database: database, application_name: "kovar", password: password,
             entropy: Some(pg_system_entropy),
         }
     }

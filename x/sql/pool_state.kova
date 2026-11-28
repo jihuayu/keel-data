@@ -7,8 +7,8 @@ import std.mem.{ArenaMgr, ArenaRef}
 import std.sync.{CoMutex, Completion, SyncErr}
 import std.task.{is_canceled, monotonic_now_ns}
 
-extern "c" fn keel_atomic_i64_load(address: usize, order: i32) -> i64
-extern "c" fn keel_atomic_i64_fetch_add(address: usize, delta: i64, order: i32) -> i64
+extern "c" fn kovar_atomic_i64_load(address: usize, order: i32) -> i64
+extern "c" fn kovar_atomic_i64_fetch_add(address: usize, delta: i64, order: i32) -> i64
 
 // Memory ordering constants from rt_coro.h.
 const POOL_ACQUIRE_ORDER: i32 = 1
@@ -112,7 +112,7 @@ impl[C, E] SqlPoolState[C, E] {
 
     fn leave(self) -> void {
         // The decrement is this caller's final access to the pool.
-        let _ = unsafe { keel_atomic_i64_fetch_add(self.identity.address(), -1, POOL_ACQ_REL_ORDER) }
+        let _ = unsafe { kovar_atomic_i64_fetch_add(self.identity.address(), -1, POOL_ACQ_REL_ORDER) }
     }
 
     fn slot(self, index: i64) -> PoolSlot[C] {

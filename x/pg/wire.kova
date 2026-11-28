@@ -110,7 +110,7 @@ fn pg_read_cstring(input: ByteBuffer, start: i64) -> Result[PgText, PgError] {
     return Ok(PgText { text: try pg_text(input, start, end), next: end + 1 })
 }
 
-extern "c" fn keel_tls_send_buffer(handle: i64, data: i64, deadline_ns: u64) -> i64
+extern "c" fn kovar_tls_send_buffer(handle: i64, data: i64, deadline_ns: u64) -> i64
 
 enum PgWire {
     Tcp(TcpStream),
@@ -128,7 +128,7 @@ impl PgWire {
             },
             PgWire.Tls(tls) => {
                 if deadline > 0 {
-                    let status = unsafe { keel_tls_send_buffer(tls.runtime_handle(), bytes.runtime_handle(), deadline as u64) }
+                    let status = unsafe { kovar_tls_send_buffer(tls.runtime_handle(), bytes.runtime_handle(), deadline as u64) }
                     if status == -7 { return Err(pg_error(PgErrorKind.Tls(TlsErr.TimedOut), "TLS write timed out")) }
                     if status == -6 { return Err(pg_error(PgErrorKind.Tls(TlsErr.Canceled), "TLS write canceled")) }
                     if status < 0 { return Err(pg_error(PgErrorKind.Tls(TlsErr.IoFailed), "TLS write failed")) }

@@ -259,7 +259,7 @@ fn pg_prepared_entry(id: u64, name: String, sql: String, cached: bool) -> Result
 }
 
 fn pg_format_cache_name(bytes: ByteBuffer, id: u64) -> Result[PgOwnedText, PgError] {
-    try pg_append(bytes, "keel_cache_")
+    try pg_append(bytes, "kovar_cache_")
     try pg_decimal(bytes, id)
     return pg_terminate_text(bytes)
 }
