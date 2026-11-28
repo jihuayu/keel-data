@@ -67,6 +67,10 @@ fn number(data: ByteBuffer, at: i64, width: i64) -> u64 {
     return value
 }
 
+fn zstd_block_type(encoded: ByteBuffer, at: i64) -> u64 {
+    return (number(encoded, at, 3) >> 1) & 3
+}
+
 fn expected_error[T](outcome: Result[T, MysqlError], kind: MysqlErrorKind) -> void {
     outcome catch |error| {
         defer error.destroy()
@@ -381,7 +385,7 @@ fn zstd_units() -> Result[void, MysqlError] {
     for i in 0..1024 { put(run, 65) }
     let encoded = try mysql_zstd_encode(run)
     defer encoded.destroy()
-    assert_msg(encoded.len() < 20 && ((number(encoded, 7, 3) >> 1) & 3) == 1, "zstd RLE encoding")
+    assert_msg(encoded.len() < 20 && zstd_block_type(encoded, 7) == 1, "zstd RLE encoding")
     append(combined, encoded)
     let d = try mysql_zstd_decode(combined, 1027)
     defer d.destroy()
@@ -391,6 +395,22 @@ fn zstd_units() -> Result[void, MysqlError] {
     let repeated = try mysql_slice(d, 3, d.len())
     defer repeated.destroy()
     assert_msg(repeated.eq(run), "zstd concatenated frame RLE data")
+
+    let mixed = bytes(135)
+    defer mixed.destroy()
+    for i in 0..64 { put(mixed, 65) }
+    text(mixed, "literal")
+    for i in 0..64 { put(mixed, 66) }
+    let mixed_encoded = try mysql_zstd_encode(mixed)
+    defer mixed_encoded.destroy()
+    let literal_block = 6 + 3 + 1
+    let trailing_block = literal_block + 3 + "literal".len
+    assert_msg(zstd_block_type(mixed_encoded, 6) == 1, "zstd mixed leading RLE block type")
+    assert_msg(zstd_block_type(mixed_encoded, literal_block) == 0, "zstd mixed literal block type")
+    assert_msg(zstd_block_type(mixed_encoded, trailing_block) == 1, "zstd mixed trailing RLE block type")
+    let mixed_decoded = try mysql_zstd_decode(mixed_encoded, mixed.len())
+    defer mixed_decoded.destroy()
+    assert_msg(mixed_decoded.eq(mixed), "zstd mixed literal and RLE round trip")
     return Ok(void)
 }
 
