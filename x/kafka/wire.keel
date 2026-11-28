@@ -464,17 +464,21 @@ impl KafkaWire {
     }
 
     fn response(self, correlation: i32) -> Result[ByteBuffer, KafkaError] {
-        let prefix = try self.exact(4)
-        defer prefix.destroy()
-        let size = ((try int_at(prefix, 0, 4)) as i32) as i64
-        if size < 4 { return Err(protocol("invalid Kafka response length")) }
-        if size > kafka_max_frame() { return Err(limit()) }
-        let body = try self.exact(size)
+        let body = try self.response_frame()
         if ((try int_at(body, 0, 4)) as i32) != correlation {
             body.destroy()
             return Err(protocol("Kafka response correlation mismatch"))
         }
         return Ok(body)
+    }
+
+    fn response_frame(self) -> Result[ByteBuffer, KafkaError] {
+        let prefix = try self.exact(4)
+        defer prefix.destroy()
+        let size = ((try int_at(prefix, 0, 4)) as i32) as i64
+        if size < 4 { return Err(protocol("invalid Kafka response length")) }
+        if size > kafka_max_frame() { return Err(limit()) }
+        return self.exact(size)
     }
 }
 
@@ -488,21 +492,30 @@ fn tls_failure(error: TlsErr) -> KafkaError {
     return kafka_error(KafkaErrorKind.Tls(error), "Kafka TLS I/O failed")
 }
 
+struct KafkaClusterMetadata {
+    data: KafkaMetadata,
+    controller: i32,
+}
+
 fn read_metadata(r: KafkaWireReader, version: i16) -> Result[KafkaMetadata, KafkaError] {
+    return Ok((try read_cluster_metadata(r, version)).data)
+}
+
+fn read_cluster_metadata(r: KafkaWireReader, version: i16) -> Result[KafkaClusterMetadata, KafkaError] {
     let compact = version >= 9
     if version >= 3 { try r.skip(4) }
     let count = try r.count(compact, false)
     if count > r.remaining() / 9 { return Err(protocol("truncated Kafka broker array")) }
     let brokers = try OwnedVec[KafkaBroker].create(count)
-    let partitions = read_metadata_rest(r, version, brokers, count) catch |error| {
+    let cluster = read_metadata_rest(r, version, brokers, count) catch |error| {
         destroy_brokers(brokers.items)
         return Err(error)
     }
-    return Ok(KafkaMetadata { brokers: brokers.items, partitions: partitions })
+    return Ok(cluster)
 }
 
 fn read_metadata_rest(r: KafkaWireReader, version: i16, brokers: OwnedVec[KafkaBroker],
-                      count: i64) -> Result[Vec[KafkaPartition], KafkaError] {
+                      count: i64) -> Result[KafkaClusterMetadata, KafkaError] {
     let compact = version >= 9
     let mut i = 0
     while i < count {
@@ -510,13 +523,13 @@ fn read_metadata_rest(r: KafkaWireReader, version: i16, brokers: OwnedVec[KafkaB
         i += 1
     }
     if version >= 2 { try r.skip_string(compact, true) }
-    if version >= 1 { try r.skip(4) }
+    let controller = if version >= 1 { try r.i32() } else { -1 as i32 }
     let partitions = try OwnedVec[KafkaPartition].create(0)
     read_topics(r, version, partitions) catch |error| {
         destroy_partitions(partitions.items)
         return Err(error)
     }
-    return Ok(partitions.items)
+    return Ok(KafkaClusterMetadata { data: KafkaMetadata { brokers: brokers.items, partitions: partitions.items }, controller: controller })
 }
 
 fn read_broker(r: KafkaWireReader, version: i16) -> Result[KafkaBroker, KafkaError] {

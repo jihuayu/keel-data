@@ -286,44 +286,20 @@ impl KafkaSession {
 
     fn send_request(self, wire: KafkaWire, key: i16, version: i16, flexible: bool, correlation: i32,
                     body: ByteBuffer) -> Result[ByteBuffer, KafkaError] {
-        let out = try buffer(16 + byte_len(self.client_id) + body.len())
+        let out = try kafka_request_frame(self.client_id, key, version, flexible, correlation, body)
         defer out.destroy()
-        try integer(out, 0, 4)
-        try integer(out, key as i64, 2)
-        try integer(out, version as i64, 2)
-        try integer(out, correlation as i64, 4)
-        try string(out, self.client_id, false)
-        try empty_tags(out, flexible)
-        try append(out, body)
-        try patch32(out, 0, out.len() - 4)
         try wire.write_all(out)
         return wire.response(correlation)
     }
 
     fn negotiate(self, version: i16) -> Result[Vec[KafkaApiVersion], KafkaError] {
-        let body = try buffer(32)
+        let body = try api_versions_body(version)
         defer body.destroy()
-        if version >= 3 {
-            try string(body, "keel", true)
-            try string(body, "0.2", true)
-            try empty_tags(body, true)
-        }
         let response = try self.exchange(18, version, version >= 3, body)
         defer response.destroy()
-        let r = try kafka_response_body(response, false)
-        defer r.destroy()
-        let code = try r.i16()
-        if code == 35 && version != 0 { return self.negotiate(api_fallback(r, version)) }
-        try check_broker(code)
-        let compact = version >= 3
-        let count = try r.count(compact, false)
-        if count > r.remaining() / 6 { return Err(protocol("truncated Kafka API version array")) }
-        let entries = try OwnedVec[KafkaApiVersion].create(count)
-        read_versions(r, entries, count, version) catch |error| {
-            entries.items.destroy()
-            return Err(error)
-        }
-        return Ok(entries.items)
+        let negotiation = try decode_api_versions(response, version)
+        if let Some(fallback) = negotiation.fallback { return self.negotiate(fallback) }
+        return Ok(negotiation.versions orelse { return Err(protocol("missing Kafka API versions")) })
     }
 
     fn copy_versions(self) -> Result[Vec[KafkaApiVersion], KafkaError] {
@@ -333,15 +309,7 @@ impl KafkaSession {
 
     fn version(self, key: i16, minimum: i16, preferred: i16) -> Result[i16, KafkaError] {
         let cached = self.state.get().versions orelse { return Err(closed()) }
-        for api_index in 0..cached.len() {
-            let api = cached.iter_get(api_index)
-            if api.api_key == key {
-                let selected = if api.max_version < preferred { api.max_version } else { preferred }
-                if selected < minimum || selected < api.min_version { return Err(broker_error(35)) }
-                return Ok(selected)
-            }
-        }
-        return Err(broker_error(35))
+        return select_api_version(cached, key, minimum, preferred)
     }
 
     fn metadata_impl(self, topics: Vec[String]) -> Result[KafkaMetadata, KafkaError] {
@@ -363,19 +331,8 @@ impl KafkaSession {
     fn request_metadata(self, topics: Option[Vec[String]]) -> Result[KafkaMetadata, KafkaError] {
         let version = try self.version(3, 0, 9)
         let compact = version >= 9
-        let body = try buffer(0)
+        let body = try metadata_body(topics, version)
         defer body.destroy()
-        if let Some(names) = topics {
-            try array_size(body, names.len(), compact)
-            for name_index in 0..names.len() {
-                let name = names.iter_get(name_index)
-                try string(body, name, compact)
-                try empty_tags(body, compact)
-            }
-        } else { try array_size(body, if version == 0 { 0 } else { -1 }, compact) }
-        if version >= 4 { try put(body, 0) }
-        if version >= 8 { try integer(body, 0, 2) }
-        try empty_tags(body, compact)
         let reply = try self.exchange(3, version, compact, body)
         defer reply.destroy()
         let r = try kafka_response_body(reply, compact)
@@ -562,4 +519,89 @@ fn copy_partitions(source: Vec[KafkaPartition]) -> Result[Vec[KafkaPartition], K
         entries.items.push(partition)
     }
     return Ok(entries.items)
+}
+
+fn kafka_request_frame(client_id: String, key: i16, version: i16, flexible: bool,
+                       correlation: i32, body: ByteBuffer) -> Result[ByteBuffer, KafkaError] {
+    let out = try buffer(16 + byte_len(client_id) + body.len())
+    let mut complete = false
+    defer { if !complete { out.destroy() } }
+    try integer(out, 0, 4)
+    try integer(out, key as i64, 2)
+    try integer(out, version as i64, 2)
+    try integer(out, correlation as i64, 4)
+    try string(out, client_id, false)
+    try empty_tags(out, flexible)
+    try append(out, body)
+    try patch32(out, 0, out.len() - 4)
+    complete = true
+    return Ok(out)
+}
+
+struct KafkaVersionNegotiation {
+    fallback: Option[i16],
+    versions: Option[Vec[KafkaApiVersion]],
+}
+
+fn api_versions_body(version: i16) -> Result[ByteBuffer, KafkaError] {
+    let body = try buffer(32)
+    api_versions_fields(body, version) catch |error| { body.destroy(); return Err(error) }
+    return Ok(body)
+}
+
+fn api_versions_fields(body: ByteBuffer, version: i16) -> Result[void, KafkaError] {
+    if version >= 3 {
+        try string(body, "keel", true)
+        try string(body, "0.2", true)
+        try empty_tags(body, true)
+    }
+    return Ok(void)
+}
+
+fn decode_api_versions(response: ByteBuffer, version: i16) -> Result[KafkaVersionNegotiation, KafkaError] {
+    let r = try kafka_response_body(response, false)
+    defer r.destroy()
+    let code = try r.i16()
+    if code == 35 && version != 0 {
+        return Ok(KafkaVersionNegotiation { fallback: Some(api_fallback(r, version)), versions: None })
+    }
+    try check_broker(code)
+    let count = try r.count(version >= 3, false)
+    if count > r.remaining() / 6 { return Err(protocol("truncated Kafka API version array")) }
+    let entries = try OwnedVec[KafkaApiVersion].create(count)
+    read_versions(r, entries, count, version) catch |error| { entries.items.destroy(); return Err(error) }
+    return Ok(KafkaVersionNegotiation { fallback: None, versions: Some(entries.items) })
+}
+
+fn select_api_version(cached: Vec[KafkaApiVersion], key: i16, minimum: i16,
+                      preferred: i16) -> Result[i16, KafkaError] {
+    for api_index in 0..cached.len() {
+        let api = cached.iter_get(api_index)
+        if api.api_key == key {
+            let selected = if api.max_version < preferred { api.max_version } else { preferred }
+            if selected < minimum || selected < api.min_version { return Err(broker_error(35)) }
+            return Ok(selected)
+        }
+    }
+    return Err(broker_error(35))
+}
+
+fn metadata_body(topics: Option[Vec[String]], version: i16) -> Result[ByteBuffer, KafkaError] {
+    let compact = version >= 9
+    let body = try buffer(0)
+    let mut complete = false
+    defer { if !complete { body.destroy() } }
+    if let Some(names) = topics {
+        try array_size(body, names.len(), compact)
+        for name_index in 0..names.len() {
+            let name = names.iter_get(name_index)
+            try string(body, name, compact)
+            try empty_tags(body, compact)
+        }
+    } else { try array_size(body, if version == 0 { 0 } else { -1 }, compact) }
+    if version >= 4 { try put(body, 0) }
+    if version >= 8 { try integer(body, 0, 2) }
+    try empty_tags(body, compact)
+    complete = true
+    return Ok(body)
 }
