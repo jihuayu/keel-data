@@ -1,0 +1,187 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.keel.dev/data-protocols/sql-query-matrix.v1.schema.json",
+  "title": "Keel offline typed-query dialect matrix",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "version", "queries"],
+  "properties": {
+    "schema": { "const": "keel.sql.query-matrix.v1" },
+    "version": { "const": "0.5.0" },
+    "queries": {
+      "type": "array",
+      "minItems": 4,
+      "items": { "$ref": "#/$defs/query" }
+    }
+  },
+  "$defs": {
+    "portableType": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": { "kind": { "const": "bool" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "bits", "signed"],
+          "properties": {
+            "kind": { "const": "integer" },
+            "bits": { "const": 64 },
+            "signed": { "const": true }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "bits"],
+          "properties": {
+            "kind": { "const": "float" },
+            "bits": { "const": 64 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "precision", "scale"],
+          "properties": {
+            "kind": { "const": "decimal" },
+            "precision": { "type": "integer", "minimum": 1, "maximum": 38 },
+            "scale": { "type": "integer", "minimum": 0, "maximum": 38 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": { "kind": { "const": "text" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": { "kind": { "const": "bytes" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": { "kind": { "const": "uuid" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": { "kind": { "const": "date" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "timezone"],
+          "properties": {
+            "kind": { "const": "timestamp" },
+            "timezone": { "const": "utc" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": { "kind": { "const": "json" } }
+        }
+      ]
+    },
+    "columnRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["table", "column"],
+      "properties": {
+        "table": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$" },
+        "column": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$" }
+      }
+    },
+    "parameter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "type", "nullable"],
+      "properties": {
+        "name": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$" },
+        "type": { "$ref": "#/$defs/portableType" },
+        "nullable": { "type": "boolean" },
+        "binds_to": { "$ref": "#/$defs/columnRef" }
+      }
+    },
+    "resultColumn": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "type", "nullable", "source", "nullability"],
+      "properties": {
+        "name": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$" },
+        "type": { "$ref": "#/$defs/portableType" },
+        "nullable": { "type": "boolean" },
+        "source": { "$ref": "#/$defs/columnRef" },
+        "nullability": { "enum": ["column", "outer_join"] }
+      }
+    },
+    "dialectSql": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sql", "parameter_order", "placeholder_count"],
+      "properties": {
+        "sql": { "type": "string", "minLength": 1 },
+        "parameter_order": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$" }
+        },
+        "placeholder_count": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "query": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "statement_kind",
+        "result_mode",
+        "parameters",
+        "reads",
+        "writes",
+        "result",
+        "dialects"
+      ],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z][a-z0-9_]*\\.[a-z][a-z0-9_]*$" },
+        "statement_kind": { "enum": ["select", "insert"] },
+        "result_mode": { "enum": ["rows", "rows_affected"] },
+        "parameters": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/parameter" }
+        },
+        "reads": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/columnRef" }
+        },
+        "writes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/columnRef" }
+        },
+        "result": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/resultColumn" }
+        },
+        "dialects": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["postgresql", "mysql", "sqlite"],
+          "properties": {
+            "postgresql": { "$ref": "#/$defs/dialectSql" },
+            "mysql": { "$ref": "#/$defs/dialectSql" },
+            "sqlite": { "$ref": "#/$defs/dialectSql" }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,290 @@
+{
+  "schema": "keel.sql.query-matrix.v1",
+  "version": "0.5.0",
+  "queries": [
+    {
+      "id": "accounts.lookup",
+      "statement_kind": "select",
+      "result_mode": "rows",
+      "parameters": [
+        {
+          "name": "email",
+          "type": { "kind": "text" },
+          "nullable": false,
+          "binds_to": { "table": "accounts", "column": "email" }
+        }
+      ],
+      "reads": [
+        { "table": "accounts", "column": "email" }
+      ],
+      "writes": [],
+      "result": [
+        {
+          "name": "id",
+          "type": { "kind": "uuid" },
+          "nullable": false,
+          "source": { "table": "accounts", "column": "id" },
+          "nullability": "column"
+        },
+        {
+          "name": "email",
+          "type": { "kind": "text" },
+          "nullable": false,
+          "source": { "table": "accounts", "column": "email" },
+          "nullability": "column"
+        },
+        {
+          "name": "display_name",
+          "type": { "kind": "text" },
+          "nullable": true,
+          "source": { "table": "accounts", "column": "display_name" },
+          "nullability": "column"
+        },
+        {
+          "name": "balance",
+          "type": { "kind": "decimal", "precision": 19, "scale": 4 },
+          "nullable": false,
+          "source": { "table": "accounts", "column": "balance" },
+          "nullability": "column"
+        },
+        {
+          "name": "created_at",
+          "type": { "kind": "timestamp", "timezone": "utc" },
+          "nullable": false,
+          "source": { "table": "accounts", "column": "created_at" },
+          "nullability": "column"
+        }
+      ],
+      "dialects": {
+        "postgresql": {
+          "sql": "SELECT id, email, display_name, balance, created_at FROM accounts WHERE email = $1",
+          "parameter_order": ["email"],
+          "placeholder_count": 1
+        },
+        "mysql": {
+          "sql": "SELECT id, email, display_name, balance, created_at FROM accounts WHERE email = ?",
+          "parameter_order": ["email"],
+          "placeholder_count": 1
+        },
+        "sqlite": {
+          "sql": "SELECT id, email, display_name, balance, created_at FROM accounts WHERE email = ?",
+          "parameter_order": ["email"],
+          "placeholder_count": 1
+        }
+      }
+    },
+    {
+      "id": "accounts.orders",
+      "statement_kind": "select",
+      "result_mode": "rows",
+      "parameters": [
+        {
+          "name": "email",
+          "type": { "kind": "text" },
+          "nullable": false,
+          "binds_to": { "table": "accounts", "column": "email" }
+        }
+      ],
+      "reads": [
+        { "table": "accounts", "column": "email" },
+        { "table": "orders", "column": "account_id" },
+        { "table": "orders", "column": "placed_at" }
+      ],
+      "writes": [],
+      "result": [
+        {
+          "name": "account_id",
+          "type": { "kind": "uuid" },
+          "nullable": false,
+          "source": { "table": "accounts", "column": "id" },
+          "nullability": "column"
+        },
+        {
+          "name": "display_name",
+          "type": { "kind": "text" },
+          "nullable": true,
+          "source": { "table": "accounts", "column": "display_name" },
+          "nullability": "column"
+        },
+        {
+          "name": "order_id",
+          "type": { "kind": "integer", "bits": 64, "signed": true },
+          "nullable": true,
+          "source": { "table": "orders", "column": "id" },
+          "nullability": "outer_join"
+        },
+        {
+          "name": "order_status",
+          "type": { "kind": "text" },
+          "nullable": true,
+          "source": { "table": "orders", "column": "status" },
+          "nullability": "outer_join"
+        },
+        {
+          "name": "order_total",
+          "type": { "kind": "decimal", "precision": 19, "scale": 4 },
+          "nullable": true,
+          "source": { "table": "orders", "column": "total" },
+          "nullability": "outer_join"
+        }
+      ],
+      "dialects": {
+        "postgresql": {
+          "sql": "SELECT a.id AS account_id, a.display_name, o.id AS order_id, o.status AS order_status, o.total AS order_total FROM accounts AS a LEFT JOIN orders AS o ON o.account_id = a.id WHERE a.email = $1 ORDER BY o.placed_at DESC, o.id DESC",
+          "parameter_order": ["email"],
+          "placeholder_count": 1
+        },
+        "mysql": {
+          "sql": "SELECT a.id AS account_id, a.display_name, o.id AS order_id, o.status AS order_status, o.total AS order_total FROM accounts AS a LEFT JOIN orders AS o ON o.account_id = a.id WHERE a.email = ? ORDER BY o.placed_at DESC, o.id DESC",
+          "parameter_order": ["email"],
+          "placeholder_count": 1
+        },
+        "sqlite": {
+          "sql": "SELECT a.id AS account_id, a.display_name, o.id AS order_id, o.status AS order_status, o.total AS order_total FROM accounts AS a LEFT JOIN orders AS o ON o.account_id = a.id WHERE a.email = ? ORDER BY o.placed_at DESC, o.id DESC",
+          "parameter_order": ["email"],
+          "placeholder_count": 1
+        }
+      }
+    },
+    {
+      "id": "orders.page",
+      "statement_kind": "select",
+      "result_mode": "rows",
+      "parameters": [
+        {
+          "name": "account_id",
+          "type": { "kind": "uuid" },
+          "nullable": false,
+          "binds_to": { "table": "orders", "column": "account_id" }
+        },
+        {
+          "name": "page_size",
+          "type": { "kind": "integer", "bits": 64, "signed": true },
+          "nullable": false
+        }
+      ],
+      "reads": [
+        { "table": "orders", "column": "account_id" },
+        { "table": "orders", "column": "placed_at" }
+      ],
+      "writes": [],
+      "result": [
+        {
+          "name": "id",
+          "type": { "kind": "integer", "bits": 64, "signed": true },
+          "nullable": false,
+          "source": { "table": "orders", "column": "id" },
+          "nullability": "column"
+        },
+        {
+          "name": "status",
+          "type": { "kind": "text" },
+          "nullable": false,
+          "source": { "table": "orders", "column": "status" },
+          "nullability": "column"
+        },
+        {
+          "name": "total",
+          "type": { "kind": "decimal", "precision": 19, "scale": 4 },
+          "nullable": false,
+          "source": { "table": "orders", "column": "total" },
+          "nullability": "column"
+        },
+        {
+          "name": "note",
+          "type": { "kind": "text" },
+          "nullable": true,
+          "source": { "table": "orders", "column": "note" },
+          "nullability": "column"
+        },
+        {
+          "name": "placed_at",
+          "type": { "kind": "timestamp", "timezone": "utc" },
+          "nullable": false,
+          "source": { "table": "orders", "column": "placed_at" },
+          "nullability": "column"
+        }
+      ],
+      "dialects": {
+        "postgresql": {
+          "sql": "SELECT id, status, total, note, placed_at FROM orders WHERE account_id = $1 ORDER BY placed_at DESC, id DESC LIMIT $2",
+          "parameter_order": ["account_id", "page_size"],
+          "placeholder_count": 2
+        },
+        "mysql": {
+          "sql": "SELECT id, status, total, note, placed_at FROM orders WHERE account_id = ? ORDER BY placed_at DESC, id DESC LIMIT ?",
+          "parameter_order": ["account_id", "page_size"],
+          "placeholder_count": 2
+        },
+        "sqlite": {
+          "sql": "SELECT id, status, total, note, placed_at FROM orders WHERE account_id = ? ORDER BY placed_at DESC, id DESC LIMIT ?",
+          "parameter_order": ["account_id", "page_size"],
+          "placeholder_count": 2
+        }
+      }
+    },
+    {
+      "id": "audit.record",
+      "statement_kind": "insert",
+      "result_mode": "rows_affected",
+      "parameters": [
+        {
+          "name": "id",
+          "type": { "kind": "integer", "bits": 64, "signed": true },
+          "nullable": false,
+          "binds_to": { "table": "audit_events", "column": "id" }
+        },
+        {
+          "name": "account_id",
+          "type": { "kind": "uuid" },
+          "nullable": false,
+          "binds_to": { "table": "audit_events", "column": "account_id" }
+        },
+        {
+          "name": "event_type",
+          "type": { "kind": "text" },
+          "nullable": false,
+          "binds_to": { "table": "audit_events", "column": "event_type" }
+        },
+        {
+          "name": "detail",
+          "type": { "kind": "json" },
+          "nullable": true,
+          "binds_to": { "table": "audit_events", "column": "detail" }
+        },
+        {
+          "name": "recorded_at",
+          "type": { "kind": "timestamp", "timezone": "utc" },
+          "nullable": false,
+          "binds_to": { "table": "audit_events", "column": "recorded_at" }
+        }
+      ],
+      "reads": [],
+      "writes": [
+        { "table": "audit_events", "column": "id" },
+        { "table": "audit_events", "column": "account_id" },
+        { "table": "audit_events", "column": "event_type" },
+        { "table": "audit_events", "column": "detail" },
+        { "table": "audit_events", "column": "recorded_at" }
+      ],
+      "result": [],
+      "dialects": {
+        "postgresql": {
+          "sql": "INSERT INTO audit_events (id, account_id, event_type, detail, recorded_at) VALUES ($1, $2, $3, $4, $5)",
+          "parameter_order": ["id", "account_id", "event_type", "detail", "recorded_at"],
+          "placeholder_count": 5
+        },
+        "mysql": {
+          "sql": "INSERT INTO audit_events (id, account_id, event_type, detail, recorded_at) VALUES (?, ?, ?, ?, ?)",
+          "parameter_order": ["id", "account_id", "event_type", "detail", "recorded_at"],
+          "placeholder_count": 5
+        },
+        "sqlite": {
+          "sql": "INSERT INTO audit_events (id, account_id, event_type, detail, recorded_at) VALUES (?, ?, ?, ?, ?)",
+          "parameter_order": ["id", "account_id", "event_type", "detail", "recorded_at"],
+          "placeholder_count": 5
+        }
+      }
+    }
+  ]
+}

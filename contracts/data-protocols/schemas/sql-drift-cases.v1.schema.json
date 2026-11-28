@@ -1,0 +1,255 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.keel.dev/data-protocols/sql-drift-cases.v1.schema.json",
+  "title": "Keel offline SQL schema-drift decisions",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "version", "base_snapshot", "cases"],
+  "properties": {
+    "schema": { "const": "keel.sql.drift-cases.v1" },
+    "version": { "const": "0.5.0" },
+    "base_snapshot": { "enum": ["postgresql", "mysql", "sqlite"] },
+    "cases": {
+      "type": "array",
+      "minItems": 10,
+      "items": { "$ref": "#/$defs/case" }
+    }
+  },
+  "$defs": {
+    "column": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "ordinal",
+        "type",
+        "native_type",
+        "nullable",
+        "default_sql",
+        "generated"
+      ],
+      "properties": {
+        "name": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$" },
+        "ordinal": { "type": "integer", "minimum": 1 },
+        "type": { "type": "object" },
+        "native_type": { "type": "string", "minLength": 1 },
+        "nullable": { "type": "boolean" },
+        "default_sql": { "type": ["string", "null"] },
+        "generated": { "type": "boolean" }
+      }
+    },
+    "index": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "columns", "unique"],
+      "properties": {
+        "name": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$" },
+        "columns": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$" }
+        },
+        "unique": { "type": "boolean" }
+      }
+    },
+    "table": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "columns", "primary_key", "unique", "indexes", "foreign_keys"],
+      "properties": {
+        "name": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$" },
+        "columns": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/column" }
+        },
+        "primary_key": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string" }
+        },
+        "unique": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        },
+        "indexes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/index" }
+        },
+        "foreign_keys": {
+          "type": "array",
+          "items": { "type": "object" }
+        }
+      }
+    },
+    "mutation": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "table"],
+          "properties": {
+            "op": { "const": "add_table" },
+            "table": { "$ref": "#/$defs/table" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "table", "column"],
+          "properties": {
+            "op": { "const": "add_column" },
+            "table": { "type": "string" },
+            "column": { "$ref": "#/$defs/column" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "table"],
+          "properties": {
+            "op": { "const": "remove_table" },
+            "table": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "table", "column"],
+          "properties": {
+            "op": { "const": "remove_column" },
+            "table": { "type": "string" },
+            "column": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "table", "from", "to"],
+          "properties": {
+            "op": { "const": "rename_column" },
+            "table": { "type": "string" },
+            "from": { "type": "string" },
+            "to": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "table", "column", "nullable"],
+          "properties": {
+            "op": { "const": "set_nullable" },
+            "table": { "type": "string" },
+            "column": { "type": "string" },
+            "nullable": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "table", "column", "type", "native_type"],
+          "properties": {
+            "op": { "const": "set_type" },
+            "table": { "type": "string" },
+            "column": { "type": "string" },
+            "type": { "type": "object" },
+            "native_type": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "table", "column", "native_type"],
+          "properties": {
+            "op": { "const": "set_native_type" },
+            "table": { "type": "string" },
+            "column": { "type": "string" },
+            "native_type": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "table", "index"],
+          "properties": {
+            "op": { "const": "add_index" },
+            "table": { "type": "string" },
+            "index": { "$ref": "#/$defs/index" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "dialect"],
+          "properties": {
+            "op": { "const": "set_dialect" },
+            "dialect": { "enum": ["postgresql", "mysql", "sqlite"] }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "server_version"],
+          "properties": {
+            "op": { "const": "set_server_version" },
+            "server_version": { "type": "string" }
+          }
+        }
+      ]
+    },
+    "reason": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["query", "code"],
+      "properties": {
+        "query": { "type": "string" },
+        "code": {
+          "enum": [
+            "table_missing",
+            "column_missing",
+            "type_changed",
+            "native_type_changed",
+            "nullability_changed",
+            "dialect_changed",
+            "snapshot_identity_changed"
+          ]
+        },
+        "table": { "type": "string" },
+        "column": { "type": "string" }
+      }
+    },
+    "case": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "mutations", "expected"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" },
+        "mutations": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/mutation" }
+        },
+        "expected": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["decision", "affected_queries", "reasons"],
+          "properties": {
+            "decision": { "enum": ["accept", "reject"] },
+            "affected_queries": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": { "type": "string" }
+            },
+            "reasons": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/reason" }
+            }
+          }
+        }
+      }
+    }
+  }
+}

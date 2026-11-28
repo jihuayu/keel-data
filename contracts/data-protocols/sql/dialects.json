@@ -1,0 +1,300 @@
+{
+  "schema": "keel.sql.dialect-matrix.v1",
+  "version": "0.5.0",
+  "portable_types": [
+    {
+      "kind": "bool",
+      "description": "Boolean with exactly two logical states.",
+      "mappings": {
+        "postgresql": {
+          "native_type_template": "boolean",
+          "codec": "bool",
+          "lossless": true
+        },
+        "mysql": {
+          "native_type_template": "TINYINT(1)",
+          "codec": "bool_i64",
+          "lossless": true,
+          "note": "Drivers normalize 0 and 1 to bool."
+        },
+        "sqlite": {
+          "native_type_template": "INTEGER",
+          "codec": "bool_i64",
+          "lossless": true,
+          "note": "CHECK (value IN (0, 1)) is required when enforcing the domain."
+        }
+      }
+    },
+    {
+      "kind": "integer",
+      "description": "Signed 64-bit integer.",
+      "mappings": {
+        "postgresql": {
+          "native_type_template": "bigint",
+          "codec": "i64",
+          "lossless": true
+        },
+        "mysql": {
+          "native_type_template": "BIGINT",
+          "codec": "i64",
+          "lossless": true
+        },
+        "sqlite": {
+          "native_type_template": "INTEGER",
+          "codec": "i64",
+          "lossless": true
+        }
+      }
+    },
+    {
+      "kind": "float",
+      "description": "IEEE-754 binary64 value.",
+      "mappings": {
+        "postgresql": {
+          "native_type_template": "double precision",
+          "codec": "f64",
+          "lossless": true
+        },
+        "mysql": {
+          "native_type_template": "DOUBLE",
+          "codec": "f64",
+          "lossless": true
+        },
+        "sqlite": {
+          "native_type_template": "REAL",
+          "codec": "f64",
+          "lossless": true
+        }
+      }
+    },
+    {
+      "kind": "decimal",
+      "description": "Exact base-10 decimal with explicit precision and scale.",
+      "mappings": {
+        "postgresql": {
+          "native_type_template": "numeric({precision},{scale})",
+          "codec": "decimal_text",
+          "lossless": true
+        },
+        "mysql": {
+          "native_type_template": "DECIMAL({precision},{scale})",
+          "codec": "decimal_text",
+          "lossless": true
+        },
+        "sqlite": {
+          "native_type_template": "TEXT",
+          "codec": "decimal_ascii",
+          "lossless": true,
+          "note": "The offline contract stores canonical decimal text; NUMERIC affinity would lose scale."
+        }
+      }
+    },
+    {
+      "kind": "text",
+      "description": "Unicode text with no embedded NUL requirement at this layer.",
+      "mappings": {
+        "postgresql": {
+          "native_type_template": "text",
+          "codec": "utf8",
+          "lossless": true
+        },
+        "mysql": {
+          "native_type_template": "TEXT",
+          "codec": "utf8",
+          "lossless": true
+        },
+        "sqlite": {
+          "native_type_template": "TEXT",
+          "codec": "utf8",
+          "lossless": true
+        }
+      }
+    },
+    {
+      "kind": "bytes",
+      "description": "Arbitrary byte string including embedded NUL.",
+      "mappings": {
+        "postgresql": {
+          "native_type_template": "bytea",
+          "codec": "bytes",
+          "lossless": true
+        },
+        "mysql": {
+          "native_type_template": "BLOB",
+          "codec": "bytes",
+          "lossless": true
+        },
+        "sqlite": {
+          "native_type_template": "BLOB",
+          "codec": "bytes",
+          "lossless": true
+        }
+      }
+    },
+    {
+      "kind": "uuid",
+      "description": "RFC 9562 UUID rendered as lowercase hyphenated hexadecimal.",
+      "mappings": {
+        "postgresql": {
+          "native_type_template": "uuid",
+          "codec": "uuid_text",
+          "lossless": true
+        },
+        "mysql": {
+          "native_type_template": "CHAR(36)",
+          "codec": "uuid_text",
+          "lossless": true,
+          "note": "Column collation is ASCII binary."
+        },
+        "sqlite": {
+          "native_type_template": "TEXT",
+          "codec": "uuid_text",
+          "lossless": true
+        }
+      }
+    },
+    {
+      "kind": "date",
+      "description": "Proleptic Gregorian civil date without a time or zone.",
+      "mappings": {
+        "postgresql": {
+          "native_type_template": "date",
+          "codec": "date_iso",
+          "lossless": true
+        },
+        "mysql": {
+          "native_type_template": "DATE",
+          "codec": "date_iso",
+          "lossless": true
+        },
+        "sqlite": {
+          "native_type_template": "TEXT",
+          "codec": "date_iso",
+          "lossless": true
+        }
+      }
+    },
+    {
+      "kind": "timestamp",
+      "description": "UTC instant with microsecond precision.",
+      "mappings": {
+        "postgresql": {
+          "native_type_template": "timestamptz",
+          "codec": "rfc3339_utc",
+          "lossless": true
+        },
+        "mysql": {
+          "native_type_template": "DATETIME(6)",
+          "codec": "utc_datetime6",
+          "lossless": true,
+          "note": "The adapter converts between UTC and DATETIME; DATETIME itself has no zone."
+        },
+        "sqlite": {
+          "native_type_template": "TEXT",
+          "codec": "rfc3339_utc",
+          "lossless": true
+        }
+      }
+    },
+    {
+      "kind": "json",
+      "description": "UTF-8 JSON value represented by the canonical JSON contract.",
+      "mappings": {
+        "postgresql": {
+          "native_type_template": "jsonb",
+          "codec": "json_text",
+          "lossless": true,
+          "note": "jsonb member order is not semantically significant."
+        },
+        "mysql": {
+          "native_type_template": "JSON",
+          "codec": "json_text",
+          "lossless": true
+        },
+        "sqlite": {
+          "native_type_template": "TEXT",
+          "codec": "json_text",
+          "lossless": true,
+          "note": "The adapter validates JSON; SQLite does not enforce it."
+        }
+      }
+    }
+  ],
+  "dialects": {
+    "postgresql": {
+      "display_name": "PostgreSQL",
+      "placeholder": {
+        "style": "numbered",
+        "token": "$N",
+        "start": 1
+      },
+      "identifier_quote": "\"",
+      "default_charset": "UTF8",
+      "timestamp_codec": "timestamptz_utc",
+      "features": {
+        "returning": true,
+        "upsert_conflict_target": true,
+        "nulls_last_syntax": true,
+        "native_uuid": true,
+        "native_json": true,
+        "zone_aware_timestamp": true,
+        "exact_decimal": true
+      },
+      "nullability": {
+        "ddl": "NULL | NOT NULL",
+        "enforced": true,
+        "outer_join_widens": true
+      }
+    },
+    "mysql": {
+      "display_name": "MySQL",
+      "placeholder": {
+        "style": "positional",
+        "token": "?",
+        "start": 0
+      },
+      "identifier_quote": "`",
+      "default_charset": "utf8mb4",
+      "timestamp_codec": "datetime6_utc",
+      "features": {
+        "returning": false,
+        "upsert_conflict_target": true,
+        "nulls_last_syntax": false,
+        "native_uuid": false,
+        "native_json": true,
+        "zone_aware_timestamp": false,
+        "exact_decimal": true
+      },
+      "nullability": {
+        "ddl": "NULL | NOT NULL",
+        "enforced": true,
+        "outer_join_widens": true
+      }
+    },
+    "sqlite": {
+      "display_name": "SQLite",
+      "placeholder": {
+        "style": "positional",
+        "token": "?",
+        "start": 0
+      },
+      "identifier_quote": "\"",
+      "default_charset": "UTF-8",
+      "timestamp_codec": "rfc3339_utc",
+      "features": {
+        "returning": true,
+        "upsert_conflict_target": true,
+        "nulls_last_syntax": true,
+        "native_uuid": false,
+        "native_json": false,
+        "zone_aware_timestamp": false,
+        "exact_decimal": true
+      },
+      "nullability": {
+        "ddl": "NULL | NOT NULL",
+        "enforced": true,
+        "outer_join_widens": true
+      }
+    }
+  }
+}

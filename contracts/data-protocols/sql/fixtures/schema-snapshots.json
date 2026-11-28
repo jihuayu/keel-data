@@ -1,0 +1,657 @@
+{
+  "schema": "keel.sql.snapshots.v1",
+  "version": "0.5.0",
+  "snapshots": [
+    {
+      "schema": "keel.sql.snapshot.v1",
+      "dialect": "postgresql",
+      "server_version": "16.4",
+      "database": "checkout",
+      "snapshot_digest": "sha256:7dff247fc116dd42a73d520d059a095cf5a8975451a0de1e0637a2d0ccc9d975",
+      "tables": [
+        {
+          "name": "accounts",
+          "primary_key": ["id"],
+          "unique": [["email"]],
+          "indexes": [
+            { "name": "accounts_created_idx", "columns": ["created_at"], "unique": false }
+          ],
+          "foreign_keys": [],
+          "columns": [
+            {
+              "name": "id",
+              "ordinal": 1,
+              "type": { "kind": "uuid" },
+              "native_type": "uuid",
+              "nullable": false,
+              "default_sql": null,
+              "generated": false
+            },
+            {
+              "name": "email",
+              "ordinal": 2,
+              "type": { "kind": "text" },
+              "native_type": "text",
+              "nullable": false,
+              "default_sql": null,
+              "generated": false
+            },
+            {
+              "name": "display_name",
+              "ordinal": 3,
+              "type": { "kind": "text" },
+              "native_type": "text",
+              "nullable": true,
+              "default_sql": null,
+              "generated": false
+            },
+            {
+              "name": "balance",
+              "ordinal": 4,
+              "type": { "kind": "decimal", "precision": 19, "scale": 4 },
+              "native_type": "numeric(19,4)",
+              "nullable": false,
+              "default_sql": "0",
+              "generated": false
+            },
+            {
+              "name": "created_at",
+              "ordinal": 5,
+              "type": { "kind": "timestamp", "timezone": "utc" },
+              "native_type": "timestamptz",
+              "nullable": false,
+              "default_sql": "CURRENT_TIMESTAMP",
+              "generated": false
+            },
+            {
+              "name": "metadata",
+              "ordinal": 6,
+              "type": { "kind": "json" },
+              "native_type": "jsonb",
+              "nullable": true,
+              "default_sql": null,
+              "generated": false
+            }
+          ]
+        },
+        {
+          "name": "orders",
+          "primary_key": ["id"],
+          "unique": [],
+          "indexes": [
+            {
+              "name": "orders_account_placed_idx",
+              "columns": ["account_id", "placed_at"],
+              "unique": false
+            }
+          ],
+          "foreign_keys": [
+            {
+              "name": "orders_account_fk",
+              "columns": ["account_id"],
+              "references": { "table": "accounts", "columns": ["id"] },
+              "on_delete": "cascade"
+            }
+          ],
+          "columns": [
+            {
+              "name": "id",
+              "ordinal": 1,
+              "type": { "kind": "integer", "bits": 64, "signed": true },
+              "native_type": "bigint",
+              "nullable": false,
+              "default_sql": null,
+              "generated": false
+            },
+            {
+              "name": "account_id",
+              "ordinal": 2,
+              "type": { "kind": "uuid" },
+              "native_type": "uuid",
+              "nullable": false,
+              "default_sql": null,
+              "generated": false
+            },
+            {
+              "name": "status",
+              "ordinal": 3,
+              "type": { "kind": "text" },
+              "native_type": "text",
+              "nullable": false,
+              "default_sql": "'pending'",
+              "generated": false
+            },
+            {
+              "name": "total",
+              "ordinal": 4,
+              "type": { "kind": "decimal", "precision": 19, "scale": 4 },
+              "native_type": "numeric(19,4)",
+              "nullable": false,
+              "default_sql": "0",
+              "generated": false
+            },
+            {
+              "name": "note",
+              "ordinal": 5,
+              "type": { "kind": "text" },
+              "native_type": "text",
+              "nullable": true,
+              "default_sql": null,
+              "generated": false
+            },
+            {
+              "name": "placed_at",
+              "ordinal": 6,
+              "type": { "kind": "timestamp", "timezone": "utc" },
+              "native_type": "timestamptz",
+              "nullable": false,
+              "default_sql": "CURRENT_TIMESTAMP",
+              "generated": false
+            }
+          ]
+        },
+        {
+          "name": "audit_events",
+          "primary_key": ["id"],
+          "unique": [],
+          "indexes": [
+            {
+              "name": "audit_events_recorded_idx",
+              "columns": ["recorded_at"],
+              "unique": false
+            }
+          ],
+          "foreign_keys": [
+            {
+              "name": "audit_events_account_fk",
+              "columns": ["account_id"],
+              "references": { "table": "accounts", "columns": ["id"] },
+              "on_delete": "restrict"
+            }
+          ],
+          "columns": [
+            {
+              "name": "id",
+              "ordinal": 1,
+              "type": { "kind": "integer", "bits": 64, "signed": true },
+              "native_type": "bigint",
+              "nullable": false,
+              "default_sql": null,
+              "generated": false
+            },
+            {
+              "name": "account_id",
+              "ordinal": 2,
+              "type": { "kind": "uuid" },
+              "native_type": "uuid",
+              "nullable": false,
+              "default_sql": null,
+              "generated": false
+            },
+            {
+              "name": "event_type",
+              "ordinal": 3,
+              "type": { "kind": "text" },
+              "native_type": "text",
+              "nullable": false,
+              "default_sql": null,
+              "generated": false
+            },
+            {
+              "name": "detail",
+              "ordinal": 4,
+              "type": { "kind": "json" },
+              "native_type": "jsonb",
+              "nullable": true,
+              "default_sql": null,
+              "generated": false
+            },
+            {
+              "name": "recorded_at",
+              "ordinal": 5,
+              "type": { "kind": "timestamp", "timezone": "utc" },
+              "native_type": "timestamptz",
+              "nullable": false,
+              "default_sql": "CURRENT_TIMESTAMP",
+              "generated": false
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "schema": "keel.sql.snapshot.v1",
+      "dialect": "mysql",
+      "server_version": "8.4.0",
+      "database": "checkout",
+      "snapshot_digest": "sha256:fc8756edcb56927411dc0fdf13fcc9da62caae7ed4bbf370cb471170d0a2cc0a",
+      "tables": [
+        {
+          "name": "accounts",
+          "primary_key": ["id"],
+          "unique": [["email"]],
+          "indexes": [
+            { "name": "accounts_created_idx", "columns": ["created_at"], "unique": false }
+          ],
+          "foreign_keys": [],
+          "columns": [
+            {
+              "name": "id",
+              "ordinal": 1,
+              "type": { "kind": "uuid" },
+              "native_type": "CHAR(36)",
+              "nullable": false,
+              "default_sql": null,
+              "generated": false
+            },
+            {
+              "name": "email",
+              "ordinal": 2,
+              "type": { "kind": "text" },
+              "native_type": "TEXT",
+              "nullable": false,
+              "default_sql": null,
+              "generated": false
+            },
+            {
+              "name": "display_name",
+              "ordinal": 3,
+              "type": { "kind": "text" },
+              "native_type": "TEXT",
+              "nullable": true,
+              "default_sql": null,
+              "generated": false
+            },
+            {
+              "name": "balance",
+              "ordinal": 4,
+              "type": { "kind": "decimal", "precision": 19, "scale": 4 },
+              "native_type": "DECIMAL(19,4)",
+              "nullable": false,
+              "default_sql": "0",
+              "generated": false
+            },
+            {
+              "name": "created_at",
+              "ordinal": 5,
+              "type": { "kind": "timestamp", "timezone": "utc" },
+              "native_type": "DATETIME(6)",
+              "nullable": false,
+              "default_sql": "CURRENT_TIMESTAMP(6)",
+              "generated": false
+            },
+            {
+              "name": "metadata",
+              "ordinal": 6,
+              "type": { "kind": "json" },
+              "native_type": "JSON",
+              "nullable": true,
+              "default_sql": null,
+              "generated": false
+            }
+          ]
+        },
+        {
+          "name": "orders",
+          "primary_key": ["id"],
+          "unique": [],
+          "indexes": [
+            {
+              "name": "orders_account_placed_idx",
+              "columns": ["account_id", "placed_at"],
+              "unique": false
+            }
+          ],
+          "foreign_keys": [
+            {
+              "name": "orders_account_fk",
+              "columns": ["account_id"],
+              "references": { "table": "accounts", "columns": ["id"] },
+              "on_delete": "cascade"
+            }
+          ],
+          "columns": [
+            {
+              "name": "id",
+              "ordinal": 1,
+              "type": { "kind": "integer", "bits": 64, "signed": true },
+              "native_type": "BIGINT",
+              "nullable": false,
+              "default_sql": null,
+              "generated": false
+            },
+            {
+              "name": "account_id",
+              "ordinal": 2,
+              "type": { "kind": "uuid" },
+              "native_type": "CHAR(36)",
+              "nullable": false,
+              "default_sql": null,
+              "generated": false
+            },
+            {
+              "name": "status",
+              "ordinal": 3,
+              "type": { "kind": "text" },
+              "native_type": "TEXT",
+              "nullable": false,
+              "default_sql": "'pending'",
+              "generated": false
+            },
+            {
+              "name": "total",
+              "ordinal": 4,
+              "type": { "kind": "decimal", "precision": 19, "scale": 4 },
+              "native_type": "DECIMAL(19,4)",
+              "nullable": false,
+              "default_sql": "0",
+              "generated": false
+            },
+            {
+              "name": "note",
+              "ordinal": 5,
+              "type": { "kind": "text" },
+              "native_type": "TEXT",
+              "nullable": true,
+              "default_sql": null,
+              "generated": false
+            },
+            {
+              "name": "placed_at",
+              "ordinal": 6,
+              "type": { "kind": "timestamp", "timezone": "utc" },
+              "native_type": "DATETIME(6)",
+              "nullable": false,
+              "default_sql": "CURRENT_TIMESTAMP(6)",
+              "generated": false
+            }
+          ]
+        },
+        {
+          "name": "audit_events",
+          "primary_key": ["id"],
+          "unique": [],
+          "indexes": [
+            {
+              "name": "audit_events_recorded_idx",
+              "columns": ["recorded_at"],
+              "unique": false
+            }
+          ],
+          "foreign_keys": [
+            {
+              "name": "audit_events_account_fk",
+              "columns": ["account_id"],
+              "references": { "table": "accounts", "columns": ["id"] },
+              "on_delete": "restrict"
+            }
+          ],
+          "columns": [
+            {
+              "name": "id",
+              "ordinal": 1,
+              "type": { "kind": "integer", "bits": 64, "signed": true },
+              "native_type": "BIGINT",
+              "nullable": false,
+              "default_sql": null,
+              "generated": false
+            },
+            {
+              "name": "account_id",
+              "ordinal": 2,
+              "type": { "kind": "uuid" },
+              "native_type": "CHAR(36)",
+              "nullable": false,
+              "default_sql": null,
+              "generated": false
+            },
+            {
+              "name": "event_type",
+              "ordinal": 3,
+              "type": { "kind": "text" },
+              "native_type": "TEXT",
+              "nullable": false,
+              "default_sql": null,
+              "generated": false
+            },
+            {
+              "name": "detail",
+              "ordinal": 4,
+              "type": { "kind": "json" },
+              "native_type": "JSON",
+              "nullable": true,
+              "default_sql": null,
+              "generated": false
+            },
+            {
+              "name": "recorded_at",
+              "ordinal": 5,
+              "type": { "kind": "timestamp", "timezone": "utc" },
+              "native_type": "DATETIME(6)",
+              "nullable": false,
+              "default_sql": "CURRENT_TIMESTAMP(6)",
+              "generated": false
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "schema": "keel.sql.snapshot.v1",
+      "dialect": "sqlite",
+      "server_version": "3.46.0",
+      "database": "checkout",
+      "snapshot_digest": "sha256:32b126ac6774d51f5dcb650a795ef37322413573a4dd19faa470c205565b6c5b",
+      "tables": [
+        {
+          "name": "accounts",
+          "primary_key": ["id"],
+          "unique": [["email"]],
+          "indexes": [
+            { "name": "accounts_created_idx", "columns": ["created_at"], "unique": false }
+          ],
+          "foreign_keys": [],
+          "columns": [
+            {
+              "name": "id",
+              "ordinal": 1,
+              "type": { "kind": "uuid" },
+              "native_type": "TEXT",
+              "nullable": false,
+              "default_sql": null,
+              "generated": false
+            },
+            {
+              "name": "email",
+              "ordinal": 2,
+              "type": { "kind": "text" },
+              "native_type": "TEXT",
+              "nullable": false,
+              "default_sql": null,
+              "generated": false
+            },
+            {
+              "name": "display_name",
+              "ordinal": 3,
+              "type": { "kind": "text" },
+              "native_type": "TEXT",
+              "nullable": true,
+              "default_sql": null,
+              "generated": false
+            },
+            {
+              "name": "balance",
+              "ordinal": 4,
+              "type": { "kind": "decimal", "precision": 19, "scale": 4 },
+              "native_type": "TEXT",
+              "nullable": false,
+              "default_sql": "0",
+              "generated": false
+            },
+            {
+              "name": "created_at",
+              "ordinal": 5,
+              "type": { "kind": "timestamp", "timezone": "utc" },
+              "native_type": "TEXT",
+              "nullable": false,
+              "default_sql": "CURRENT_TIMESTAMP",
+              "generated": false
+            },
+            {
+              "name": "metadata",
+              "ordinal": 6,
+              "type": { "kind": "json" },
+              "native_type": "TEXT",
+              "nullable": true,
+              "default_sql": null,
+              "generated": false
+            }
+          ]
+        },
+        {
+          "name": "orders",
+          "primary_key": ["id"],
+          "unique": [],
+          "indexes": [
+            {
+              "name": "orders_account_placed_idx",
+              "columns": ["account_id", "placed_at"],
+              "unique": false
+            }
+          ],
+          "foreign_keys": [
+            {
+              "name": "orders_account_fk",
+              "columns": ["account_id"],
+              "references": { "table": "accounts", "columns": ["id"] },
+              "on_delete": "cascade"
+            }
+          ],
+          "columns": [
+            {
+              "name": "id",
+              "ordinal": 1,
+              "type": { "kind": "integer", "bits": 64, "signed": true },
+              "native_type": "INTEGER",
+              "nullable": false,
+              "default_sql": null,
+              "generated": false
+            },
+            {
+              "name": "account_id",
+              "ordinal": 2,
+              "type": { "kind": "uuid" },
+              "native_type": "TEXT",
+              "nullable": false,
+              "default_sql": null,
+              "generated": false
+            },
+            {
+              "name": "status",
+              "ordinal": 3,
+              "type": { "kind": "text" },
+              "native_type": "TEXT",
+              "nullable": false,
+              "default_sql": "'pending'",
+              "generated": false
+            },
+            {
+              "name": "total",
+              "ordinal": 4,
+              "type": { "kind": "decimal", "precision": 19, "scale": 4 },
+              "native_type": "TEXT",
+              "nullable": false,
+              "default_sql": "0",
+              "generated": false
+            },
+            {
+              "name": "note",
+              "ordinal": 5,
+              "type": { "kind": "text" },
+              "native_type": "TEXT",
+              "nullable": true,
+              "default_sql": null,
+              "generated": false
+            },
+            {
+              "name": "placed_at",
+              "ordinal": 6,
+              "type": { "kind": "timestamp", "timezone": "utc" },
+              "native_type": "TEXT",
+              "nullable": false,
+              "default_sql": "CURRENT_TIMESTAMP",
+              "generated": false
+            }
+          ]
+        },
+        {
+          "name": "audit_events",
+          "primary_key": ["id"],
+          "unique": [],
+          "indexes": [
+            {
+              "name": "audit_events_recorded_idx",
+              "columns": ["recorded_at"],
+              "unique": false
+            }
+          ],
+          "foreign_keys": [
+            {
+              "name": "audit_events_account_fk",
+              "columns": ["account_id"],
+              "references": { "table": "accounts", "columns": ["id"] },
+              "on_delete": "restrict"
+            }
+          ],
+          "columns": [
+            {
+              "name": "id",
+              "ordinal": 1,
+              "type": { "kind": "integer", "bits": 64, "signed": true },
+              "native_type": "INTEGER",
+              "nullable": false,
+              "default_sql": null,
+              "generated": false
+            },
+            {
+              "name": "account_id",
+              "ordinal": 2,
+              "type": { "kind": "uuid" },
+              "native_type": "TEXT",
+              "nullable": false,
+              "default_sql": null,
+              "generated": false
+            },
+            {
+              "name": "event_type",
+              "ordinal": 3,
+              "type": { "kind": "text" },
+              "native_type": "TEXT",
+              "nullable": false,
+              "default_sql": null,
+              "generated": false
+            },
+            {
+              "name": "detail",
+              "ordinal": 4,
+              "type": { "kind": "json" },
+              "native_type": "TEXT",
+              "nullable": true,
+              "default_sql": null,
+              "generated": false
+            },
+            {
+              "name": "recorded_at",
+              "ordinal": 5,
+              "type": { "kind": "timestamp", "timezone": "utc" },
+              "native_type": "TEXT",
+              "nullable": false,
+              "default_sql": "CURRENT_TIMESTAMP",
+              "generated": false
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

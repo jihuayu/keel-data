@@ -1,0 +1,136 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.keel.dev/data-protocols/sql-dialects.v1.schema.json",
+  "title": "Keel SQL dialect and portable type matrix",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "version", "portable_types", "dialects"],
+  "properties": {
+    "schema": { "const": "keel.sql.dialect-matrix.v1" },
+    "version": { "const": "0.5.0" },
+    "portable_types": {
+      "type": "array",
+      "minItems": 10,
+      "items": { "$ref": "#/$defs/portableMapping" }
+    },
+    "dialects": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["postgresql", "mysql", "sqlite"],
+      "properties": {
+        "postgresql": { "$ref": "#/$defs/dialect" },
+        "mysql": { "$ref": "#/$defs/dialect" },
+        "sqlite": { "$ref": "#/$defs/dialect" }
+      }
+    }
+  },
+  "$defs": {
+    "nativeMapping": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["native_type_template", "codec", "lossless"],
+      "properties": {
+        "native_type_template": { "type": "string", "minLength": 1 },
+        "codec": { "type": "string", "minLength": 1 },
+        "lossless": { "type": "boolean" },
+        "note": { "type": "string", "minLength": 1 }
+      }
+    },
+    "portableMapping": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "description", "mappings"],
+      "properties": {
+        "kind": {
+          "enum": [
+            "bool",
+            "integer",
+            "float",
+            "decimal",
+            "text",
+            "bytes",
+            "uuid",
+            "date",
+            "timestamp",
+            "json"
+          ]
+        },
+        "description": { "type": "string", "minLength": 1 },
+        "mappings": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["postgresql", "mysql", "sqlite"],
+          "properties": {
+            "postgresql": { "$ref": "#/$defs/nativeMapping" },
+            "mysql": { "$ref": "#/$defs/nativeMapping" },
+            "sqlite": { "$ref": "#/$defs/nativeMapping" }
+          }
+        }
+      }
+    },
+    "placeholder": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["style", "token", "start"],
+      "properties": {
+        "style": { "enum": ["numbered", "positional"] },
+        "token": { "enum": ["$N", "?"] },
+        "start": { "type": "integer", "minimum": 0, "maximum": 1 }
+      }
+    },
+    "features": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "returning",
+        "upsert_conflict_target",
+        "nulls_last_syntax",
+        "native_uuid",
+        "native_json",
+        "zone_aware_timestamp",
+        "exact_decimal"
+      ],
+      "properties": {
+        "returning": { "type": "boolean" },
+        "upsert_conflict_target": { "type": "boolean" },
+        "nulls_last_syntax": { "type": "boolean" },
+        "native_uuid": { "type": "boolean" },
+        "native_json": { "type": "boolean" },
+        "zone_aware_timestamp": { "type": "boolean" },
+        "exact_decimal": { "type": "boolean" }
+      }
+    },
+    "nullability": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ddl", "enforced", "outer_join_widens"],
+      "properties": {
+        "ddl": { "const": "NULL | NOT NULL" },
+        "enforced": { "const": true },
+        "outer_join_widens": { "const": true }
+      }
+    },
+    "dialect": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "display_name",
+        "placeholder",
+        "identifier_quote",
+        "default_charset",
+        "timestamp_codec",
+        "features",
+        "nullability"
+      ],
+      "properties": {
+        "display_name": { "type": "string", "minLength": 1 },
+        "placeholder": { "$ref": "#/$defs/placeholder" },
+        "identifier_quote": { "enum": ["\"", "`"] },
+        "default_charset": { "type": "string", "minLength": 1 },
+        "timestamp_codec": { "type": "string", "minLength": 1 },
+        "features": { "$ref": "#/$defs/features" },
+        "nullability": { "$ref": "#/$defs/nullability" }
+      }
+    }
+  }
+}

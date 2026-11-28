@@ -1,0 +1,317 @@
+{
+  "schema": "keel.sql.drift-cases.v1",
+  "version": "0.5.0",
+  "base_snapshot": "postgresql",
+  "cases": [
+    {
+      "id": "safe-add-unreferenced-table",
+      "mutations": [
+        {
+          "op": "add_table",
+          "table": {
+            "name": "feature_flags",
+            "primary_key": ["id"],
+            "unique": [["name"]],
+            "indexes": [],
+            "foreign_keys": [],
+            "columns": [
+              {
+                "name": "id",
+                "ordinal": 1,
+                "type": { "kind": "integer", "bits": 64, "signed": true },
+                "native_type": "bigint",
+                "nullable": false,
+                "default_sql": null,
+                "generated": false
+              },
+              {
+                "name": "name",
+                "ordinal": 2,
+                "type": { "kind": "text" },
+                "native_type": "text",
+                "nullable": false,
+                "default_sql": null,
+                "generated": false
+              }
+            ]
+          }
+        }
+      ],
+      "expected": {
+        "decision": "accept",
+        "affected_queries": [],
+        "reasons": []
+      }
+    },
+    {
+      "id": "safe-add-unreferenced-column",
+      "mutations": [
+        {
+          "op": "add_column",
+          "table": "accounts",
+          "column": {
+            "name": "last_seen_at",
+            "ordinal": 7,
+            "type": { "kind": "timestamp", "timezone": "utc" },
+            "native_type": "timestamptz",
+            "nullable": true,
+            "default_sql": null,
+            "generated": false
+          }
+        }
+      ],
+      "expected": {
+        "decision": "accept",
+        "affected_queries": [],
+        "reasons": []
+      }
+    },
+    {
+      "id": "safe-add-index",
+      "mutations": [
+        {
+          "op": "add_index",
+          "table": "accounts",
+          "index": {
+            "name": "accounts_balance_idx",
+            "columns": ["balance"],
+            "unique": false
+          }
+        }
+      ],
+      "expected": {
+        "decision": "accept",
+        "affected_queries": [],
+        "reasons": []
+      }
+    },
+    {
+      "id": "safe-drop-unreferenced-column",
+      "mutations": [
+        {
+          "op": "remove_column",
+          "table": "accounts",
+          "column": "metadata"
+        }
+      ],
+      "expected": {
+        "decision": "accept",
+        "affected_queries": [],
+        "reasons": []
+      }
+    },
+    {
+      "id": "reject-drop-referenced-column",
+      "mutations": [
+        {
+          "op": "remove_column",
+          "table": "accounts",
+          "column": "email"
+        }
+      ],
+      "expected": {
+        "decision": "reject",
+        "affected_queries": ["accounts.lookup", "accounts.orders"],
+        "reasons": [
+          {
+            "query": "accounts.lookup",
+            "code": "column_missing",
+            "table": "accounts",
+            "column": "email"
+          },
+          {
+            "query": "accounts.orders",
+            "code": "column_missing",
+            "table": "accounts",
+            "column": "email"
+          }
+        ]
+      }
+    },
+    {
+      "id": "reject-type-change",
+      "mutations": [
+        {
+          "op": "set_type",
+          "table": "orders",
+          "column": "total",
+          "type": { "kind": "text" },
+          "native_type": "text"
+        }
+      ],
+      "expected": {
+        "decision": "reject",
+        "affected_queries": ["accounts.orders", "orders.page"],
+        "reasons": [
+          {
+            "query": "accounts.orders",
+            "code": "type_changed",
+            "table": "orders",
+            "column": "total"
+          },
+          {
+            "query": "orders.page",
+            "code": "type_changed",
+            "table": "orders",
+            "column": "total"
+          }
+        ]
+      }
+    },
+    {
+      "id": "reject-native-type-change",
+      "mutations": [
+        {
+          "op": "set_native_type",
+          "table": "orders",
+          "column": "status",
+          "native_type": "VARCHAR(32)"
+        }
+      ],
+      "expected": {
+        "decision": "reject",
+        "affected_queries": ["accounts.orders", "orders.page"],
+        "reasons": [
+          {
+            "query": "accounts.orders",
+            "code": "native_type_changed",
+            "table": "orders",
+            "column": "status"
+          },
+          {
+            "query": "orders.page",
+            "code": "native_type_changed",
+            "table": "orders",
+            "column": "status"
+          }
+        ]
+      }
+    },
+    {
+      "id": "reject-nullability-change",
+      "mutations": [
+        {
+          "op": "set_nullable",
+          "table": "accounts",
+          "column": "display_name",
+          "nullable": false
+        }
+      ],
+      "expected": {
+        "decision": "reject",
+        "affected_queries": ["accounts.lookup", "accounts.orders"],
+        "reasons": [
+          {
+            "query": "accounts.lookup",
+            "code": "nullability_changed",
+            "table": "accounts",
+            "column": "display_name"
+          },
+          {
+            "query": "accounts.orders",
+            "code": "nullability_changed",
+            "table": "accounts",
+            "column": "display_name"
+          }
+        ]
+      }
+    },
+    {
+      "id": "reject-column-rename",
+      "mutations": [
+        {
+          "op": "rename_column",
+          "table": "orders",
+          "from": "account_id",
+          "to": "customer_id"
+        }
+      ],
+      "expected": {
+        "decision": "reject",
+        "affected_queries": ["accounts.orders", "orders.page"],
+        "reasons": [
+          {
+            "query": "accounts.orders",
+            "code": "column_missing",
+            "table": "orders",
+            "column": "account_id"
+          },
+          {
+            "query": "orders.page",
+            "code": "column_missing",
+            "table": "orders",
+            "column": "account_id"
+          }
+        ]
+      }
+    },
+    {
+      "id": "reject-table-drop",
+      "mutations": [
+        {
+          "op": "remove_table",
+          "table": "audit_events"
+        }
+      ],
+      "expected": {
+        "decision": "reject",
+        "affected_queries": ["audit.record"],
+        "reasons": [
+          {
+            "query": "audit.record",
+            "code": "table_missing",
+            "table": "audit_events"
+          }
+        ]
+      }
+    },
+    {
+      "id": "reject-dialect-change",
+      "mutations": [
+        {
+          "op": "set_dialect",
+          "dialect": "mysql"
+        }
+      ],
+      "expected": {
+        "decision": "reject",
+        "affected_queries": [
+          "accounts.lookup",
+          "accounts.orders",
+          "audit.record",
+          "orders.page"
+        ],
+        "reasons": [
+          { "query": "accounts.lookup", "code": "dialect_changed" },
+          { "query": "accounts.orders", "code": "dialect_changed" },
+          { "query": "audit.record", "code": "dialect_changed" },
+          { "query": "orders.page", "code": "dialect_changed" }
+        ]
+      }
+    },
+    {
+      "id": "reject-server-identity-change",
+      "mutations": [
+        {
+          "op": "set_server_version",
+          "server_version": "17.0"
+        }
+      ],
+      "expected": {
+        "decision": "reject",
+        "affected_queries": [
+          "accounts.lookup",
+          "accounts.orders",
+          "audit.record",
+          "orders.page"
+        ],
+        "reasons": [
+          { "query": "accounts.lookup", "code": "snapshot_identity_changed" },
+          { "query": "accounts.orders", "code": "snapshot_identity_changed" },
+          { "query": "audit.record", "code": "snapshot_identity_changed" },
+          { "query": "orders.page", "code": "snapshot_identity_changed" }
+        ]
+      }
+    }
+  ]
+}
