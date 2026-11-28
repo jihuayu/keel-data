@@ -2,5 +2,7 @@
 
 package x.s3.stream_io
 
-import types
 import cancel
+import http
+import reader
+import types

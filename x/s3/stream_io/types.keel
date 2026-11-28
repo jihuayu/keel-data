@@ -5,6 +5,7 @@ package x.s3.stream_io
 import std.bytes.{BytesErr}
 import std.net.{NetErr}
 import std.tls.{TlsClientConfig, TlsErr}
+
 import x.s3.{S3Error}
 
 pub const MAX_UPLOAD_PARTS: i64 = 1000
