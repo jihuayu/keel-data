@@ -5,7 +5,7 @@ package x.mysql
 import x.mysql
 import std.bytes.{Bytes, ByteBuffer}
 import std.collections.{Vec}
-import std.encoding.{hex_decode}
+import std.encoding.{ByteString, hex_decode}
 import std.net.{TcpListener, TcpStream, NetErr}
 import std.sync.{Channel}
 import std.task.{TaskMgr, monotonic_now_ns}
@@ -320,9 +320,72 @@ fn zlib_units() -> Result[void, MysqlError] {
     return Ok(void)
 }
 
+fn zstd_reference(out: ByteBuffer, n: i64) -> void {
+    let alphabet = ByteString.from_str("AAAAAAAAAABBBBBBBCCCCDDDEEFGHIJK")
+    let mut state: u32 = 12345
+    for i in 0..n {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223)
+        put(out, alphabet.at(((state >> 16) as i64) % alphabet.len()) orelse 0)
+    }
+}
+
+fn zstd_units() -> Result[void, MysqlError] {
+    // libzstd reference frames with checksums. The short frame uses a single
+    // Huffman bitstream with FSE weights. The longer frame uses four Huffman
+    // bitstreams and compressed distributions for all three sequence types.
+    let single = from_hex("28b52ffd0458b50300120f1a0cc0251d84b44db6940c00e70562a1999c246b02be4086fe504f480010d9f1223a374c93ac2e35d7cca545890869de51f01eaac78d708ebadf56a0d6720913a3f1e18e84bdfbac1b8aedc97e3ebd544e0d42d8f2ba290b08736caf55543caa33984ca00eea39200103040287c3222feca5d30c63e35e0d")
+    defer single.destroy()
+    let four = from_hex("28b52ffd04583d15001a4dc0070bc0a7034444c8969201e0bc730073007a009afa9f595774976454413ce8a7243529ef568e61d52112fd78284c4e9a3585af0cd127ea0d29c4cc929fd1b9609a6675a9b9c25c7ad4cc90c21b54de447570613883badf56516bf9808da0e0c40d03f6ee611d716c6ff6f3e9a5726a0160cfebe62c0126d95eebe838a8ceb209450dd4733101aa05c69f06a0af7153b64781b3e73cd4a0fd8b25e876fd20053214829a640ee669d333d02d533d2614ab5f8910a470478d105b08d841bbe15325f638f8d6886eee81c5045d312d10032fe9ce8e5ca6777b52ee342b2c4d12218aafacb7eed8b9392d8faafbc0e3a2f461a8b042beb643ad719e6e6374cce02bc942eba0a228265192688cea3518394b41a441aa3130e135f2b8195d67320cb0646a7e120d6229711a177a7572c03a2210d5368517284512d55c2472262a042a29d08b1e4c11160d05be1fe4a0de201ec860d80c7046a9ecf880574508a7cc956862bf5551db081d420f97d4ec2cf6d00a8aa08a72bee078126309df5072d4215388c0786151f16354997788c96c9450c0d68bd1460b9b463287185825ca4ab312f3a23fb662ba116e9ca450741c499c7820b04c1585f4202dc9b4354f30ec912966310ca1418366800b1a682641178be42b3661408070c24966465d580be1a5a268cfb3a1edad27ee2609c0c81519e0240c48a85118882863048c182330c80c8d086d1d2042428861ac0f1010dc03061257218884e0479ad3644e2cc5d3b226339a820f9b4943b487578a073c8ed96eab51e975ce3c8b4b83d4904e03a167018e06a09e2e8ef960e3bac10fc9352ca9a0a88efbcade678db27eddcb0a535518059d74041bc9051c52106acc8c1dde2ab500a6b2a6507fae6cf588b495a610071db790fcd48701e39fc7dd280952e64fdaa1d074edf5d4337b48a75187e3156fe64bad5303d246b8b4")
+    defer four.destroy()
+    let expected = bytes(1600)
+    defer expected.destroy()
+    zstd_reference(expected, 256)
+    let a = try mysql_zstd_decode(single, expected.len())
+    defer a.destroy()
+    assert_msg(a.eq(expected), "zstd one-stream Huffman and sequence reference vector")
+
+    expected.clear()
+    zstd_reference(expected, 1600)
+    let b = try mysql_zstd_decode(four, expected.len())
+    defer b.destroy()
+    assert_msg(b.eq(expected), "zstd four-stream Huffman and FSE reference vector")
+    expected_error(mysql_zstd_decode(four, expected.len() - 1), MysqlErrorKind.FrameTooLarge)
+    let last = four.len() - 1
+    four.set(last, (four.at(last) orelse 0) ^ 1) catch |_| { assert_msg(false, "fixture xxHash64 mutation") }
+    expected_error(mysql_zstd_decode(four, expected.len()), MysqlErrorKind.Protocol)
+
+    let multiple = from_hex("28b52ffd04586c00002861626364650100f8ffc88b164c000008630100fcff3910024500000865010034920742dcf7f3b9")
+    defer multiple.destroy()
+    let c = try mysql_zstd_decode(multiple, 275000)
+    defer c.destroy()
+    assert_msg(c.len() == 275000, "zstd multi-block size")
+    let pattern = ByteString.from_str("abcde")
+    for i in 0..c.len() { assert_msg(c.at(i) == pattern.at(i % 5), "zstd multi-block history") }
+
+    let combined = from_hex("502a4d180300000061626328b52ffd2003190000726177")
+    defer combined.destroy()
+    let run = bytes(1024)
+    defer run.destroy()
+    for i in 0..1024 { put(run, 65) }
+    let encoded = try mysql_zstd_encode(run)
+    defer encoded.destroy()
+    assert_msg(encoded.len() < 20 && ((number(encoded, 7, 3) >> 1) & 3) == 1, "zstd RLE encoding")
+    append(combined, encoded)
+    let d = try mysql_zstd_decode(combined, 1027)
+    defer d.destroy()
+    let raw = try mysql_slice(d, 0, 3)
+    defer raw.destroy()
+    assert_msg((try mysql_text_view(raw)) == Some("raw"), "zstd skips metadata and decodes raw blocks")
+    let repeated = try mysql_slice(d, 3, d.len())
+    defer repeated.destroy()
+    assert_msg(repeated.eq(run), "zstd concatenated frame RLE data")
+    return Ok(void)
+}
+
 fn run_trials() -> Result[void, MysqlError] {
     try rsa_units()
     try zlib_units()
+    try zstd_units()
     let tasks = TaskMgr.isolated(1, 1)
     defer tasks.destroy()
     let ready = Channel.create(1)
