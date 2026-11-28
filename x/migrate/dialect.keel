@@ -1,0 +1,72 @@
+//! SQL for the portable migration history table.
+
+package x.migrate
+
+import std.encoding.{hex_encode}
+import std.fmt.{fmt_i64}
+import std.text.{byte_at, byte_len, contains, replace_all}
+
+pub enum MigrateDialect { Postgres, MySql, Sqlite }
+
+fn migrate_ident_start(ch: i64) -> bool {
+    return (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95
+}
+
+impl MigrateDialect {
+    pub fn quote_table(self, table_name: String) -> Result[String, MigrateErr] {
+        let size = byte_len(table_name)
+        if size < 1 || size > 63 || !migrate_ident_start(byte_at(table_name, 0)) {
+            return Err(MigrateErr.InvalidTableName(table_name))
+        }
+        let mut i = 1
+        while i < size {
+            let ch = byte_at(table_name, i)
+            if !migrate_ident_start(ch) && (ch < 48 || ch > 57) {
+                return Err(MigrateErr.InvalidTableName(table_name))
+            }
+            i += 1
+        }
+        let quote = if self == MigrateDialect.MySql { "`" } else { "\"" }
+        return Ok(quote ++ table_name ++ quote)
+    }
+
+    pub fn create_table_sql(self, table_name: String) -> Result[String, MigrateErr] {
+        let table = try self.quote_table(table_name)
+        let columns = match self {
+            MigrateDialect.Postgres =>
+                "version BIGINT PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at BIGINT NOT NULL)",
+            MigrateDialect.MySql =>
+                "version BIGINT PRIMARY KEY, name VARCHAR(255) NOT NULL, checksum VARCHAR(64) NOT NULL, applied_at BIGINT NOT NULL) ENGINE=InnoDB",
+            MigrateDialect.Sqlite =>
+                "version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at INTEGER NOT NULL)",
+        }
+        return Ok("CREATE TABLE IF NOT EXISTS " ++ table ++ " (" ++ columns)
+    }
+
+    pub fn select_history_sql(self, table_name: String) -> Result[String, MigrateErr] {
+        let table = try self.quote_table(table_name)
+        return Ok("SELECT version, name, checksum, applied_at FROM " ++ table ++ " ORDER BY version")
+    }
+
+    fn insert_history_sql(self, table: String, version: i64, name: String, checksum: String) -> String {
+        let clock = match self {
+            MigrateDialect.Postgres => "CAST(FLOOR(EXTRACT(EPOCH FROM clock_timestamp())) AS BIGINT)",
+            MigrateDialect.MySql => "UNIX_TIMESTAMP()",
+            MigrateDialect.Sqlite => "CAST(strftime('%s', 'now') AS INTEGER)",
+        }
+        return "INSERT INTO " ++ table ++ " (version, name, checksum, applied_at) VALUES (" ++
+            fmt_i64(version) ++ ", " ++ self.text_literal(name) ++ ", '" ++ checksum ++ "', " ++ clock ++ ")"
+    }
+
+    fn text_literal(self, value: String) -> String {
+        if self == MigrateDialect.MySql && contains(value, "\\") {
+            // Hex literals have the same meaning under NO_BACKSLASH_ESCAPES.
+            return "CONVERT(X'" ++ hex_encode(value) ++ "' USING utf8mb4)"
+        }
+        let escaped = replace_all(value, "'", "''")
+        if self == MigrateDialect.Postgres && contains(value, "\\") {
+            return "E'" ++ replace_all(escaped, "\\", "\\\\") ++ "'"
+        }
+        return "'" ++ escaped ++ "'"
+    }
+}

@@ -1,0 +1,103 @@
+//! Migration definitions, history, and execution reports.
+
+package x.migrate
+
+import std.collections.{Vec}
+
+pub struct Migration {
+    pub version: i64,
+    pub name: String,
+    pub up_sql: String,
+    pub down_sql: String = "",
+    pub transactional: bool = true,
+    pub checksum: Option[String] = None,
+}
+
+impl Migration {
+    pub fn create(version: i64, name: String, up_sql: String, down_sql: String) -> Migration {
+        return Migration { version: version, name: name, up_sql: up_sql, down_sql: down_sql }
+    }
+}
+
+pub struct MigrateConfig {
+    pub table_name: String = "schema_migrations",
+    pub lock_key: String = "keel:schema_migrations",
+    pub lock_timeout_ms: i64 = 30000,
+    pub dry_run: bool = false,
+    pub allow_out_of_order: bool = false,
+    pub verify_checksums: bool = true,
+}
+
+impl MigrateConfig {
+    pub fn create() -> MigrateConfig { return MigrateConfig {} }
+}
+
+pub enum MigrateErr {
+    InvalidMigration(i64, String),
+    DuplicateVersion(i64),
+    InvalidTableName(String),
+    InvalidConfig(String),
+    ChecksumDrift(i64, String, String), // version, local checksum, stored checksum
+    UnknownAppliedVersion(i64),
+    LockTimeout,
+    LockFailed(String),
+    MissingDownSql(i64),
+    DriverError(String),
+    OutOfOrder(i64),
+    TransactionFailed(String),
+}
+
+pub struct AppliedMigration {
+    pub version: i64,
+    pub name: String,
+    pub checksum: String,
+    pub applied_at: i64, // Unix seconds
+}
+
+pub struct MigrationStatus {
+    pub applied: Vec[i64],
+    pub pending: Vec[i64],
+    pub current_version: i64, // 0 when history is empty
+}
+
+impl MigrationStatus {
+    pub fn destroy(self) -> void {
+        let applied = self.applied
+        let pending = self.pending
+        applied.destroy()
+        pending.destroy()
+    }
+}
+
+pub struct MigrationStep {
+    pub version: i64,
+    pub sql: String,
+    pub tracking_sql: String,
+    // BEGIN precedes sql and COMMIT follows tracking_sql when transactional.
+    pub transactional: bool,
+}
+
+pub struct MigrateReport {
+    pub dry_run: bool,
+    pub setup_sql: Option[String],
+    pub planned: Vec[MigrationStep],
+    pub applied: Vec[i64],
+    pub rolled_back: Vec[i64],
+    pub skipped: Vec[i64], // previously applied versions within the up selection
+    pub status: MigrationStatus, // observed for dry runs, resulting for writes
+}
+
+impl MigrateReport {
+    pub fn destroy(self) -> void {
+        let planned = self.planned
+        let applied = self.applied
+        let rolled_back = self.rolled_back
+        let skipped = self.skipped
+        let status = self.status
+        planned.destroy()
+        applied.destroy()
+        rolled_back.destroy()
+        skipped.destroy()
+        status.destroy()
+    }
+}
