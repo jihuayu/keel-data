@@ -1,11 +1,15 @@
 //! Redis production features against scripted RESP peers.
 
 import x.redis
+import x.sql.{PoolConfig}
 import std.bytes.{Bytes, ByteBuffer}
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
+import std.io.{Reactor}
 import std.net.{TcpListener, TcpStream}
+import std.sync.{Channel}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import std.text.{parse_i64}
 
 extern "c" fn keel_default_reactor() -> i64
 extern "c" fn keel_rt_audit_live_bytes() -> i64
@@ -563,6 +567,137 @@ fn exercise_scripts(tasks: TaskMgr) -> void {
     assert_eq(scope.join(), 0)
 }
 
+fn serve_pool_connection(stream: TcpStream, id: i64) -> void {
+    let mut peer = stream
+    defer peer.close()
+    let identify = get_request("peer")
+    let drop = get_request("drop")
+    assert_eq(identify.len, drop.len)
+    let response = bulk(fmt_i64(id))
+    let bytes = checked(Bytes.owned_with_capacity(identify.len), "allocate pool request buffer")
+    defer bytes.destroy()
+    while true {
+        bytes.clear()
+        while bytes.len() < identify.len {
+            let part = checked(peer.recv_owned_bytes(identify.len - bytes.len()), "read pooled GET")
+            defer part.destroy()
+            if part.is_empty() {
+                assert_eq(bytes.len(), 0)
+                assert_msg(id != 1, "the first connection should receive the drop request")
+                return
+            }
+            checked(bytes.append_bytes(part), "append pooled GET")
+        }
+        let request = checked(bytes.to_str(), "decode pooled GET")
+        if request == drop {
+            assert_eq(id, 1)
+            return
+        }
+        assert_eq(request, identify)
+        send_wire(peer, response)
+    }
+}
+
+fn serve_pool(listener: TcpListener, scope: TaskScope, count: i64) -> void {
+    for i in 0..count {
+        let peer = checked(listener.accept(), "accept pooled Redis connection")
+        let id = i + 1
+        checked(scope.spawn(move || serve_pool_connection(peer, id)), "spawn pooled RESP peer")
+    }
+}
+
+fn pool_peer_id(pool: RedisPool, lease: RedisLease) -> i64 {
+    let reply = checked(pool.with_conn[Result[Option[String], RedisErr]](lease, |client| client.get("peer")), "borrow pooled Redis connection")
+    let id = checked(move reply, "GET peer ID") orelse { return fail_fixture[i64]("missing connection ID") }
+    return parse_i64(id) orelse { return fail_fixture[i64]("parse connection ID") }
+}
+
+fn pool_worker(pool: RedisPool, max_open: i64, acquired: Channel, proceed: Channel) -> void {
+    for round in 0..24 {
+        let lease = checked(pool.acquire(), "acquire contended Redis lease")
+        defer { checked(pool.release(lease), "release contended Redis lease") }
+        let stats = pool.stats()
+        assert_msg(stats.active + stats.idle <= max_open, "pool obeys its open connection limit")
+        let id = pool_peer_id(pool, lease)
+        assert_msg(id >= 2 && id <= max_open + 1, "only surviving or replacement connections are reused")
+        if round == 0 {
+            checked(acquired.send(id), "announce worker's first lease")
+            assert_eq(checked(proceed.recv(), "wait for worker release"), 1)
+        }
+    }
+}
+
+fn wait_for_pool_waiters(pool: RedisPool, count: i64) -> void {
+    let deadline = monotonic_now_ns() + 3000000000
+    let timer = Reactor.create()
+    defer timer.destroy()
+    while pool.stats().waiting < count && monotonic_now_ns() < deadline {
+        checked(timer.sleep_ns(1000000), "wait for Redis pool queue")
+    }
+    assert_eq(pool.stats().waiting, count)
+}
+
+fn exercise_pool(tasks: TaskMgr) -> void {
+    let max_open = 4
+    let worker_count = 32
+    let mut listener = listen()
+    defer listener.close()
+    let peers = TaskScope.create(tasks, monotonic_now_ns() + 15000000000)
+    defer peers.destroy()
+    checked(peers.spawn(move || serve_pool(listener, peers, max_open + 1)), "spawn Redis pool acceptor")
+    let mut config = PoolConfig.create(max_open)
+    config.acquire_timeout_ms = 10000
+    let pool = checked(RedisPool.open("127.0.0.1", listener.port, config), "open Redis pool")
+    defer { checked(pool.destroy(), "destroy Redis pool") }
+
+    let held = Vec[RedisLease].with_capacity(max_open)
+    defer held.destroy()
+    for i in 0..max_open {
+        let lease = checked(pool.acquire(), "fill Redis pool")
+        assert_eq(pool_peer_id(pool, lease), i + 1)
+        held.push(lease)
+    }
+    let full = pool.stats()
+    assert_eq(full.active, max_open)
+    assert_eq(full.idle, 0)
+    assert_eq(full.max_size, max_open)
+
+    let acquired = Channel.create(worker_count)
+    defer acquired.destroy()
+    let proceed = Channel.create(worker_count)
+    defer proceed.destroy()
+    let workers = TaskScope.create(tasks, monotonic_now_ns() + 12000000000)
+    defer workers.destroy()
+    for _ in 0..worker_count {
+        checked(workers.spawn(move || pool_worker(pool, max_open, acquired, proceed)), "spawn contending Redis worker")
+    }
+    wait_for_pool_waiters(pool, worker_count)
+
+    let broken = held.get(0) orelse { return fail_fixture[void]("missing first pool lease") }
+    let result = checked(pool.with_conn[Result[Option[String], RedisErr]](broken, |client| client.get("drop")), "borrow connection to drop")
+    assert_msg(match result {
+        Err(RedisErr.Network(_)) => true,
+        _ => false,
+    }, "dropped connection fails on the wire")
+    checked(pool.release(broken), "evict broken connection on release")
+    assert_eq(checked(acquired.recv(), "waiter gets replacement connection"), max_open + 1)
+    assert_eq(pool.stats().active, max_open)
+    wait_for_pool_waiters(pool, worker_count - 1)
+
+    for i in 1..max_open {
+        let lease = held.get(i) orelse { return fail_fixture[void]("missing held pool lease") }
+        checked(pool.release(lease), "wake another waiter with a reusable connection")
+    }
+    for _ in 0..worker_count { checked(proceed.send(1), "let contending worker return its first lease") }
+    assert_eq(workers.join(), 0)
+    assert_eq(pool.stats().active, 0)
+    assert_eq(pool.stats().waiting, 0)
+    assert_eq(pool.stats().idle, max_open)
+    checked(pool.close(), "close Redis pool")
+    assert_eq(pool.stats().idle, 0)
+    assert_eq(peers.join(), 0)
+}
+
 fn fd_count() -> i64 {
     let mut open = 0
     for fd in 0..1024 { if unsafe { fcntl(fd as i32, 1) } >= 0 { open += 1 } }
@@ -576,6 +711,7 @@ fn exercise() -> void {
     exercise_sentinel(tasks)
     exercise_scans(tasks)
     exercise_scripts(tasks)
+    exercise_pool(tasks)
 }
 
 fn main() -> i64 {
