@@ -3,6 +3,7 @@
 package x.sql
 
 import redact
+import std.mem.{ArenaMgr}
 import std.task.{monotonic_now_ns}
 import std.time.{unix_now_ms}
 
@@ -129,6 +130,13 @@ impl SqlHook for SqlHookChain {
     }
 }
 
+// A single execution owns scratch strings until finish. Call finish once,
+// including on failure, and copy strings before retaining callback events.
+pub struct SqlExecObservation {
+    event: SqlExecStart,
+    scratch: Option[ArenaMgr],
+}
+
 pub struct SqlObserver {
     hook: dyn SqlHook,
     redact_numbers: bool,
@@ -161,23 +169,35 @@ impl SqlObserver {
 
     // statement may contain literals. Bind values never enter this API.
     pub fn start(self, driver: String, operation: String, statement: String, param_count: i64,
-                 pool_wait_ns: Option[i64]) -> SqlExecStart {
-        let trace = match self.trace_factory {
-            Some(make_trace) => make_trace(self.parent),
-            None => self.parent,
+                 pool_wait_ns: Option[i64]) -> SqlExecObservation {
+        let budget = statement.len.saturating_add(4096)
+        let scratch = ArenaMgr.try_create(budget)
+        let prepared: (String, Option[SqlTraceContext]) = match scratch {
+            Some(arena) => with (mem: arena) {
+                let generated = match self.trace_factory {
+                    Some(make_trace) => make_trace(self.parent),
+                    None => self.parent,
+                }
+                (sql_redact_statement(statement, self.redact_numbers), generated)
+            },
+            None => ("?", None),
         }
+        let (redacted, trace) = prepared
         let event = SqlExecStart {
-            driver: driver, operation: operation,
-            statement: sql_redact_statement(statement, self.redact_numbers), param_count: param_count,
+            driver: driver, operation: operation, statement: redacted, param_count: param_count,
             trace: trace, parent: self.parent, started_at_ns: monotonic_now_ns(),
             unix_start_ns: match trace { Some(_) => unix_now_ms() * 1000000, None => 0 },
             pool_wait_ns: pool_wait_ns,
         }
         self.hook.before_exec(event)
-        return event
+        return SqlExecObservation { event: event, scratch: scratch }
     }
 
-    pub fn finish(self, start: SqlExecStart, rows_affected: Option[i64], error: Option[SqlHookError]) -> void {
+    pub fn finish(self, observation: SqlExecObservation, rows_affected: Option[i64], error: Option[SqlHookError]) -> void {
+        let start = observation.event
+        defer {
+            if let Some(arena) = observation.scratch { arena.destroy() }
+        }
         let duration = monotonic_now_ns() - start.started_at_ns
         self.hook.after_exec(SqlExecEnd {
             start: start, duration_ns: duration, rows_affected: rows_affected, error: error,
@@ -192,7 +212,7 @@ impl SqlObserver {
 }
 
 // Finish exactly once while preserving the driver's result and ownership.
-pub fn sql_finish_exec[T, E](observer: SqlObserver, start: SqlExecStart, result: Result[T, E],
+pub fn sql_finish_exec[T, E](observer: SqlObserver, start: SqlExecObservation, result: Result[T, E],
                              affected: fn(T) -> Option[i64], describe: fn(E) -> SqlHookError) -> Result[T, E] {
     match result {
         Ok(value) => observer.finish(start, affected(value), None),

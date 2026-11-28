@@ -1,0 +1,6 @@
+//! Observability for SQL and Redis clients in keel-data.
+
+package x.obs
+
+import redact
+import slow_query

@@ -3,7 +3,19 @@
 package x.sql
 
 import std.bytes.{Bytes, ByteBuffer, BytesErr}
-import std.text.{byte_at}
+import std.text.{byte_address, byte_at}
+
+struct SqlRedactInput {
+    address: i64,
+    length: i64,
+}
+
+impl SqlRedactInput {
+    fn at(self, index: i64) -> i64 {
+        if index < 0 || index >= self.length { return -1 }
+        return unsafe { ptr_load[u8](self.address, index) as i64 }
+    }
+}
 
 fn hook_digit(ch: i64) -> bool { return ch >= 48 && ch <= 57 }
 
@@ -11,16 +23,16 @@ fn hook_word(ch: i64) -> bool {
     return (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95 || ch >= 128 || hook_digit(ch)
 }
 
-fn hook_match(sql: String, start: i64, end: i64, keyword: String) -> bool {
+fn hook_match(sql: SqlRedactInput, start: i64, end: i64, keyword: String) -> bool {
     if end - start != keyword.len { return false }
     for i in 0..keyword.len {
-        let ch = byte_at(sql, start + i)
+        let ch = sql.at(start + i)
         if (if ch >= 97 && ch <= 122 { ch - 32 } else { ch }) != byte_at(keyword, i) { return false }
     }
     return true
 }
 
-fn hook_sensitive(sql: String, start: i64, end: i64) -> bool {
+fn hook_sensitive(sql: SqlRedactInput, start: i64, end: i64) -> bool {
     for name in ["PASSWORD", "PASSWD", "TOKEN", "SECRET", "API_KEY", "ACCESS_TOKEN", "REFRESH_TOKEN",
                  "CREDENTIALS", "DSN", "REQUIREPASS", "MASTERAUTH", "SECRET_KEY", "CLIENT_SECRET"] {
         if hook_match(sql, start, end, name) { return true }
@@ -28,33 +40,33 @@ fn hook_sensitive(sql: String, start: i64, end: i64) -> bool {
     return false
 }
 
-fn hook_copy(out: ByteBuffer, sql: String, start: i64, end: i64) -> Result[void, BytesErr] {
-    for i in start..end { try out.push_byte(byte_at(sql, i) as u8) }
+fn hook_copy(out: ByteBuffer, sql: SqlRedactInput, start: i64, end: i64) -> Result[void, BytesErr] {
+    for i in start..end { try out.push_byte(sql.at(i) as u8) }
     return Ok(void)
 }
 
 // Backslash escape rules depend on the connection's dialect and mode.
 // Suppress the suffix when a quoted token has ambiguous boundaries.
-fn hook_quote_end(sql: String, start: i64, quote: i64) -> i64 {
+fn hook_quote_end(sql: SqlRedactInput, start: i64, quote: i64) -> i64 {
     let mut at = start + 1
-    while at < sql.len {
-        let ch = byte_at(sql, at)
+    while at < sql.length {
+        let ch = sql.at(at)
         if ch == 92 { return -1 }
         at += 1
         if ch == quote {
-            if byte_at(sql, at) != quote { return at }
+            if sql.at(at) != quote { return at }
             at += 1
         }
     }
     return -1
 }
 
-fn hook_comment_end(sql: String, start: i64) -> i64 {
+fn hook_comment_end(sql: SqlRedactInput, start: i64) -> i64 {
     let mut depth = 1
     let mut at = start + 2
-    while at < sql.len {
-        let ch = byte_at(sql, at)
-        let next = byte_at(sql, at + 1)
+    while at < sql.length {
+        let ch = sql.at(at)
+        let next = sql.at(at + 1)
         if ch == 47 && next == 42 {
             depth += 1
             at += 2
@@ -69,57 +81,57 @@ fn hook_comment_end(sql: String, start: i64) -> i64 {
     return at
 }
 
-fn hook_dollar_end(sql: String, start: i64, tag_end: i64) -> i64 {
+fn hook_dollar_end(sql: SqlRedactInput, start: i64, tag_end: i64) -> i64 {
     let size = tag_end - start + 1
     let mut at = tag_end + 1
-    while at <= sql.len - size {
-        if byte_at(sql, at) == 36 {
+    while at <= sql.length - size {
+        if sql.at(at) == 36 {
             let mut i = 1
-            while i < size && byte_at(sql, at + i) == byte_at(sql, start + i) { i += 1 }
+            while i < size && sql.at(at + i) == sql.at(start + i) { i += 1 }
             if i == size { return at + size }
         }
         at += 1
     }
-    return sql.len
+    return sql.length
 }
 
-fn hook_number_end(sql: String, mut at: i64) -> i64 {
-    if byte_at(sql, at) == 48 {
-        let prefix = byte_at(sql, at + 1)
+fn hook_number_end(sql: SqlRedactInput, mut at: i64) -> i64 {
+    if sql.at(at) == 48 {
+        let prefix = sql.at(at + 1)
         if prefix == 120 || prefix == 88 || prefix == 98 || prefix == 66 {
             at += 2
-            while hook_word(byte_at(sql, at)) { at += 1 }
+            while hook_word(sql.at(at)) { at += 1 }
             return at
         }
     }
-    while hook_digit(byte_at(sql, at)) || byte_at(sql, at) == 95 { at += 1 }
-    if byte_at(sql, at) == 46 {
+    while hook_digit(sql.at(at)) || sql.at(at) == 95 { at += 1 }
+    if sql.at(at) == 46 {
         at += 1
-        while hook_digit(byte_at(sql, at)) || byte_at(sql, at) == 95 { at += 1 }
+        while hook_digit(sql.at(at)) || sql.at(at) == 95 { at += 1 }
     }
-    let suffix = byte_at(sql, at)
+    let suffix = sql.at(at)
     if suffix == 69 || suffix == 101 {
         at += 1
-        if byte_at(sql, at) == 43 || byte_at(sql, at) == 45 { at += 1 }
-        while hook_digit(byte_at(sql, at)) || byte_at(sql, at) == 95 { at += 1 }
+        if sql.at(at) == 43 || sql.at(at) == 45 { at += 1 }
+        while hook_digit(sql.at(at)) || sql.at(at) == 95 { at += 1 }
     }
     return at
 }
 
-fn hook_redact(out: ByteBuffer, sql: String, numbers: bool) -> Result[void, BytesErr] {
+fn hook_redact(out: ByteBuffer, sql: SqlRedactInput, numbers: bool) -> Result[void, BytesErr] {
     let mut at = 0
     let mut sensitive_key = false
     let mut sensitive_value = false
-    while at < sql.len {
+    while at < sql.length {
         let start = at
-        let ch = byte_at(sql, at)
-        let next = byte_at(sql, at + 1)
+        let ch = sql.at(at)
+        let next = sql.at(at + 1)
         at += 1
         if ch == 0 || ch == 92 {
             return out.append_str("?")
         }
         if (ch == 45 && next == 45) || ch == 35 {
-            while at < sql.len && byte_at(sql, at) != 10 && byte_at(sql, at) != 13 { at += 1 }
+            while at < sql.length && sql.at(at) != 10 && sql.at(at) != 13 { at += 1 }
             try out.append_str("-- ?")
             continue
         }
@@ -147,10 +159,10 @@ fn hook_redact(out: ByteBuffer, sql: String, numbers: bool) -> Result[void, Byte
             sensitive_value = true
             continue
         }
-        if ch == 36 || ch == 63 || ch == 64 || (ch == 58 && byte_at(sql, start - 1) != 58) {
+        if ch == 36 || ch == 63 || ch == 64 || (ch == 58 && sql.at(start - 1) != 58) {
             if ch == 63 || hook_word(next) || (ch == 36 && next == 36) {
-                while hook_word(byte_at(sql, at)) { at += 1 }
-                if ch == 36 && !hook_digit(next) && byte_at(sql, at) == 36 {
+                while hook_word(sql.at(at)) { at += 1 }
+                if ch == 36 && !hook_digit(next) && sql.at(at) == 36 {
                     at = hook_dollar_end(sql, start, at)
                 }
                 try out.append_str("?")
@@ -160,8 +172,8 @@ fn hook_redact(out: ByteBuffer, sql: String, numbers: bool) -> Result[void, Byte
             }
         }
         if sensitive_value && ch > 32 && ch != 44 && ch != 41 && ch != 59 {
-            while byte_at(sql, at) > 32 && byte_at(sql, at) != 44 && byte_at(sql, at) != 41 &&
-                  byte_at(sql, at) != 59 { at += 1 }
+            while sql.at(at) > 32 && sql.at(at) != 44 && sql.at(at) != 41 &&
+                  sql.at(at) != 59 { at += 1 }
             try out.append_str("?")
             sensitive_value = false
             continue
@@ -176,16 +188,16 @@ fn hook_redact(out: ByteBuffer, sql: String, numbers: bool) -> Result[void, Byte
             continue
         }
         if hook_word(ch) {
-            while hook_word(byte_at(sql, at)) || byte_at(sql, at) == 36 { at += 1 }
-            if hook_match(sql, start, at, "JDBC") && byte_at(sql, at) == 58 {
-                while byte_at(sql, at) > 32 && byte_at(sql, at) != 39 && byte_at(sql, at) != 34 { at += 1 }
+            while hook_word(sql.at(at)) || sql.at(at) == 36 { at += 1 }
+            if hook_match(sql, start, at, "JDBC") && sql.at(at) == 58 {
+                while sql.at(at) > 32 && sql.at(at) != 39 && sql.at(at) != 34 { at += 1 }
                 try out.append_str("?")
                 continue
             }
-            if byte_at(sql, at) == 58 && byte_at(sql, at + 1) == 47 && byte_at(sql, at + 2) == 47 {
+            if sql.at(at) == 58 && sql.at(at + 1) == 47 && sql.at(at + 2) == 47 {
                 // A URI can carry credentials in several components.
                 at += 3
-                while byte_at(sql, at) > 32 && byte_at(sql, at) != 39 && byte_at(sql, at) != 34 { at += 1 }
+                while sql.at(at) > 32 && sql.at(at) != 39 && sql.at(at) != 34 { at += 1 }
                 try out.append_str("?")
                 continue
             }
@@ -201,8 +213,9 @@ fn hook_redact(out: ByteBuffer, sql: String, numbers: bool) -> Result[void, Byte
 }
 
 // Invalid UTF-8 and allocation failure yield a constant redaction.
-pub fn sql_redact_statement(sql: String, numbers: bool) -> String {
-    let out = Bytes.owned_with_capacity(sql.len) catch |_| { return "?" }
+pub fn sql_redact_statement(statement: String, numbers: bool) -> String {
+    let sql = SqlRedactInput { address: byte_address(statement), length: statement.len }
+    let out = Bytes.owned_with_capacity(sql.length) catch |_| { return "?" }
     defer out.destroy()
     hook_redact(out, sql, numbers) catch |_| { return "?" }
     return out.to_str() catch |_| { "?" }
