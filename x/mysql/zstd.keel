@@ -184,8 +184,8 @@ fn mysql_zstd_run(input: ByteBuffer, start: i64, end: i64) -> i64 {
 
 fn mysql_zstd_write_block(out: ByteBuffer, input: ByteBuffer, start: i64, count: i64, rle: bool) -> Result[void, MysqlError] {
     let last: u64 = if start + count == input.len() { 1 } else { 0 }
-    let kind: u64 = if rle { 2 } else { 0 }
-    try mysql_uint(out, ((count as u64) << 3) | kind | last, 3)
+    let kind: u64 = if rle { 1 } else { 0 }
+    try mysql_uint(out, ((count as u64) << 3) | (kind << 1) | last, 3)
     if rle { return mysql_put(out, input.at(start) orelse 0) }
     return mysql_copy_range(out, input, start, count)
 }
