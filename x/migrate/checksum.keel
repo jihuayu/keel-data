@@ -1,0 +1,21 @@
+//! Migration checksums cover the exact bytes of the upward SQL.
+
+package x.migrate
+
+import std.crypto.{sha256_hex}
+
+pub fn migration_checksum(up_sql: String) -> String { return sha256_hex(up_sql) }
+
+impl Migration {
+    // Precomputed digests are checked against the SQL so a stale embedded
+    // digest cannot mask edits to a previously applied migration.
+    pub fn checked_checksum(self) -> Result[String, MigrateErr] {
+        let actual = migration_checksum(self.up_sql)
+        if let Some(expected) = self.checksum {
+            if expected != actual {
+                return Err(MigrateErr.InvalidMigration(self.version, "precomputed SHA-256 does not match up_sql"))
+            }
+        }
+        return Ok(actual)
+    }
+}
