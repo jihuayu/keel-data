@@ -10,8 +10,8 @@ import std.net.{TcpListener, TcpStream, NetErr}
 import std.sync.{Channel}
 import std.task.{TaskMgr, monotonic_now_ns}
 
-extern "c" fn keel_rt_audit_live_bytes() -> i64
-extern "c" fn keel_rt_audit_live_handles() -> i64
+extern "c" fn kovar_rt_audit_live_bytes() -> i64
+extern "c" fn kovar_rt_audit_live_handles() -> i64
 
 const PASSWORD: String = "long authentication password"
 const GREETING_SALT: String = "tck-seedabcdefghijkl"
@@ -196,7 +196,7 @@ fn greeting(tcp: TcpStream, capabilities: u64) -> Result[void, NetErr] {
     let out = bytes(96)
     defer out.destroy()
     put(out, 10)
-    nul(out, "8.0.36-keel-fixture")
+    nul(out, "8.0.36-kovar-fixture")
     integer(out, 1, 4)
     nul(out, "tck-seed")
     integer(out, capabilities, 2)
@@ -279,7 +279,7 @@ fn serve(mode: i64, ready: Channel) -> Result[void, NetErr] {
     return compressed_peer(tcp, mode)
 }
 
-fn keel_vthread_entry(mode: i64, arg: i64) -> void {
+fn kovar_vthread_entry(mode: i64, arg: i64) -> void {
     let ready = Channel.from_task_arg(arg) orelse { assert_msg(false, "fixture channel"); return }
     serve(mode, ready) catch |_| { assert_msg(false, "loopback server I/O") }
 }
@@ -733,15 +733,15 @@ fn run_trials() -> Result[void, MysqlError] {
     defer tasks.destroy()
     let ready = Channel.create(1)
     defer ready.destroy()
-    let before_bytes = unsafe { keel_rt_audit_live_bytes() }
-    let before_handles = unsafe { keel_rt_audit_live_handles() }
+    let before_bytes = unsafe { kovar_rt_audit_live_bytes() }
+    let before_handles = unsafe { kovar_rt_audit_live_handles() }
     for mode in 0..15 {
         let port = launch(tasks, ready, mode)
         if mode < 3 { try rsa_trial(port, mode) }
         else { try compressed_trial(port, mode) }
         assert_msg(tasks.join(monotonic_now_ns() + 10000000000), "loopback peer joined")
-        assert_msg(before_bytes == (unsafe { keel_rt_audit_live_bytes() }) &&
-            before_handles == (unsafe { keel_rt_audit_live_handles() }), "protocol fixture resource balance")
+        assert_msg(before_bytes == (unsafe { kovar_rt_audit_live_bytes() }) &&
+            before_handles == (unsafe { kovar_rt_audit_live_handles() }), "protocol fixture resource balance")
     }
     return Ok(void)
 }

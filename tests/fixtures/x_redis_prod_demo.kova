@@ -11,9 +11,9 @@ import std.sync.{Channel}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
 import std.text.{parse_i64}
 
-extern "c" fn keel_default_reactor() -> i64
-extern "c" fn keel_rt_audit_live_bytes() -> i64
-extern "c" fn keel_rt_audit_live_handles() -> i64
+extern "c" fn kovar_default_reactor() -> i64
+extern "c" fn kovar_rt_audit_live_bytes() -> i64
+extern "c" fn kovar_rt_audit_live_handles() -> i64
 extern "c" fn fcntl(fd: i32, op: i32) -> i32
 
 fn fail_fixture[T](label: String) -> T {
@@ -715,13 +715,13 @@ fn exercise() -> void {
 }
 
 fn main() -> i64 {
-    let _reactor = unsafe { keel_default_reactor() }
-    let bytes = unsafe { keel_rt_audit_live_bytes() }
-    let handles = unsafe { keel_rt_audit_live_handles() }
+    let _reactor = unsafe { kovar_default_reactor() }
+    let bytes = unsafe { kovar_rt_audit_live_bytes() }
+    let handles = unsafe { kovar_rt_audit_live_handles() }
     let fds = fd_count()
     exercise()
-    assert_eq(unsafe { keel_rt_audit_live_bytes() }, bytes)
-    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+    assert_eq(unsafe { kovar_rt_audit_live_bytes() }, bytes)
+    assert_eq(unsafe { kovar_rt_audit_live_handles() }, handles)
     assert_eq(fd_count(), fds)
     println("x.redis production PASS")
     return 0

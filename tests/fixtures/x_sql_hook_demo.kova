@@ -351,7 +351,7 @@ fn exercise_hook_redis(port: i64, observer: SqlObserver) -> void {
 }
 
 fn exercise_hook_sqlite(observer: SqlObserver) -> void {
-    let template = checked(Bytes.owned_from_str("./.keel-driver-pools-hook-XXXXXX"), "SQLite directory template")
+    let template = checked(Bytes.owned_from_str("./.kovar-driver-pools-hook-XXXXXX"), "SQLite directory template")
     defer template.destroy()
     checked(template.push_byte(0), "terminate SQLite directory template")
     assert_msg(unsafe { mkdtemp(template.as_mut_ptr()) } != 0, "create SQLite temp directory")

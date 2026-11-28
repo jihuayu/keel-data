@@ -12,12 +12,12 @@ import std.sync.{Channel}
 import std.task.{TaskMgr, monotonic_now_ns}
 import std.text.scan.{byte_len}
 
-extern "c" fn keel_rt_audit_live_bytes() -> i64
-extern "c" fn keel_rt_audit_live_handles() -> i64
-extern "c" fn keel_rt_audit_oom_arm(after: i64) -> void
-extern "c" fn keel_rt_audit_oom_disarm() -> void
-extern "c" fn keel_rt_audit_oom_hits() -> i64
-extern "c" fn keel_net_recv_buffer(fd: i64, data: i64) -> i64
+extern "c" fn kovar_rt_audit_live_bytes() -> i64
+extern "c" fn kovar_rt_audit_live_handles() -> i64
+extern "c" fn kovar_rt_audit_oom_arm(after: i64) -> void
+extern "c" fn kovar_rt_audit_oom_disarm() -> void
+extern "c" fn kovar_rt_audit_oom_hits() -> i64
+extern "c" fn kovar_net_recv_buffer(fd: i64, data: i64) -> i64
 
 fn require(ok: bool, label: String) -> void {
     if !ok { println(label) }
@@ -25,8 +25,8 @@ fn require(ok: bool, label: String) -> void {
 }
 
 fn no_leaks(bytes: i64, handles: i64) -> void {
-    require(unsafe { keel_rt_audit_live_bytes() } == bytes, "Kafka audited bytes returned to baseline")
-    require(unsafe { keel_rt_audit_live_handles() } == handles, "Kafka audited handles returned to baseline")
+    require(unsafe { kovar_rt_audit_live_bytes() } == bytes, "Kafka audited bytes returned to baseline")
+    require(unsafe { kovar_rt_audit_live_handles() } == handles, "Kafka audited handles returned to baseline")
 }
 
 fn owned(text: String) -> ByteBuffer {
@@ -613,7 +613,7 @@ fn serve_oom(listener: TcpListener) -> Result[void, NetErr] {
     defer end.destroy()
     try advertise(stream)
     try metadata_reply(stream, listener.port, 1)
-    let received = unsafe { keel_net_recv_buffer(stream.fd, end.runtime_handle()) }
+    let received = unsafe { kovar_net_recv_buffer(stream.fd, end.runtime_handle()) }
     require(received == 0, "a local OOM closed the Kafka session before writing")
     return Ok(void)
 }
@@ -778,7 +778,7 @@ fn serve(channel: Channel) -> Result[void, NetErr] {
     return serve_stress(listener)
 }
 
-fn keel_vthread_entry(entry: i64, arg: i64) -> void {
+fn kovar_vthread_entry(entry: i64, arg: i64) -> void {
     require(entry == 1, "Kafka broker task entry")
     let channel = Channel.from_task_arg(arg) orelse { require(false, "Kafka broker channel"); return }
     serve(channel) catch |_| { require(false, "Kafka mock socket exchange") }
@@ -848,14 +848,14 @@ fn codec_fixture() -> Result[void, KafkaError] {
     try audit_roundtrip(input, value, KafkaCompression.Zstd)
     let batch = try encode_kafka_batch(input, KafkaCompression.None, KafkaProducerId { id: -1, epoch: -1 }, -1, 0)
     defer batch.destroy()
-    let bytes = unsafe { keel_rt_audit_live_bytes() }
-    let handles = unsafe { keel_rt_audit_live_handles() }
+    let bytes = unsafe { kovar_rt_audit_live_bytes() }
+    let handles = unsafe { kovar_rt_audit_live_handles() }
     let mut i = 0
     let mut failures = 0
     while i < 50 {
-        unsafe { keel_rt_audit_oom_arm(i) }
+        unsafe { kovar_rt_audit_oom_arm(i) }
         let outcome = decode_kafka_batches(batch, "tck", 0, 0)
-        unsafe { keel_rt_audit_oom_disarm() }
+        unsafe { kovar_rt_audit_oom_disarm() }
         match outcome {
             Ok(rows) => { destroy_kafka_records(rows) },
             Err(error) => { require(error.kind == KafkaErrorKind.OutOfMemory, "record decoder reports OOM"); failures += 1 },
@@ -1048,24 +1048,24 @@ fn run_case(port: i64, mode: String) -> Result[void, KafkaError] {
         return group_fixture(client, mode == "mock-group", mode != "commit")
     }
     if mode == "group-oom" {
-        unsafe { keel_rt_audit_oom_arm(0) }
+        unsafe { kovar_rt_audit_oom_arm(0) }
         let group = client.consumer_group("allocation-test")
-        unsafe { keel_rt_audit_oom_disarm() }
+        unsafe { kovar_rt_audit_oom_disarm() }
         match group {
             Ok(value) => { value.destroy(); require(false, "consumer group ignored injected OOM") },
             Err(error) => { require(error.kind == KafkaErrorKind.OutOfMemory, "consumer group OOM classification") },
         }
-        require(unsafe { keel_rt_audit_oom_hits() } == 1 && !client.is_open(), "consumer group OOM closed its transport")
+        require(unsafe { kovar_rt_audit_oom_hits() } == 1 && !client.is_open(), "consumer group OOM closed its transport")
         return Ok(void)
     }
     if mode == "oom" {
         let names = Vec[String].create()
         defer names.destroy()
         names.push("tck")
-        unsafe { keel_rt_audit_oom_arm(0) }
+        unsafe { kovar_rt_audit_oom_arm(0) }
         let result = client.metadata(names)
-        unsafe { keel_rt_audit_oom_disarm() }
-        require(unsafe { keel_rt_audit_oom_hits() } == 1, "metadata OOM was injected")
+        unsafe { kovar_rt_audit_oom_disarm() }
+        require(unsafe { kovar_rt_audit_oom_hits() } == 1, "metadata OOM was injected")
         match result {
             Ok(metadata) => { metadata.destroy(); require(false, "metadata ignored injected OOM") },
             Err(error) => { require(error.kind == KafkaErrorKind.OutOfMemory, "metadata OOM classification") },
@@ -1118,7 +1118,7 @@ fn expect_closed[T](outcome: Result[T, KafkaError], label: String) -> void {
     }
 }
 
-// Keel consumes the local receiver of a method named destroy. Passing
+// Kovar consumes the local receiver of a method named destroy. Passing
 // a copy exercises repeated destruction of the same group token.
 fn destroy_group_alias(group: KafkaConsumerGroup) -> void { group.destroy() }
 
@@ -1245,8 +1245,8 @@ fn command_port(text: String) -> i64 {
 fn main() -> i64 {
     let argv = args()
     defer argv.destroy()
-    let bytes = unsafe { keel_rt_audit_live_bytes() }
-    let handles = unsafe { keel_rt_audit_live_handles() }
+    let bytes = unsafe { kovar_rt_audit_live_bytes() }
+    let handles = unsafe { kovar_rt_audit_live_handles() }
     if argv.len() > 2 {
         let port = command_port(argv.get(1) orelse "")
         let mode = argv.get(2) orelse ""
@@ -1290,8 +1290,8 @@ fn main() -> i64 {
         failover catch |error| { require(false, error.message) }
         checked_case(port, "control")
         let _ready = channel.recv() catch |_| { require(false, "lifecycle peer ready"); 0 }
-        let lifecycle_bytes = unsafe { keel_rt_audit_live_bytes() }
-        let lifecycle_handles = unsafe { keel_rt_audit_live_handles() }
+        let lifecycle_bytes = unsafe { kovar_rt_audit_live_bytes() }
+        let lifecycle_handles = unsafe { kovar_rt_audit_live_handles() }
         lifecycle_fixture(port) catch |error| { require(false, error.message) }
         let _done = channel.recv() catch |_| { require(false, "lifecycle peer finished"); 0 }
         no_leaks(lifecycle_bytes, lifecycle_handles)

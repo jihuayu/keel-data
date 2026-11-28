@@ -88,7 +88,7 @@ fn nats_mock_handshake(stream: TcpStream, mode: i64) -> Result[void, NetErr] {
     mq_require(contains(line, "\"headers\":true"), "NATS opted into headers")
     mq_require(contains(line, "\"no_responders\":true"), "NATS opted into no responders")
     if mode == 0 {
-        mq_require(line == "CONNECT {\"verbose\":true,\"pedantic\":true,\"lang\":\"keel\",\"version\":\"0.1\",\"protocol\":1," ++
+        mq_require(line == "CONNECT {\"verbose\":true,\"pedantic\":true,\"lang\":\"kovar\",\"version\":\"0.1\",\"protocol\":1," ++
             "\"headers\":true,\"no_responders\":true,\"user\":\"alice\",\"pass\":\"p\\\"ass\",\"name\":\"fixture\"}",
             "NATS CONNECT JSON auth and options")
     }
@@ -357,7 +357,7 @@ fn nats_request_timeout(port: i64) -> Result[void, NatsError] {
     return Ok(void)
 }
 
-fn keel_vthread_entry(entry: i64, arg: i64) -> void {
+fn kovar_vthread_entry(entry: i64, arg: i64) -> void {
     let port = Channel.from_task_arg(arg) orelse { mq_require(false, "broker mock channel"); return }
     if entry == 1 { nats_mock(port) catch |_| { mq_require(false, "NATS mock I/O") } }
     else if entry == 2 { amqp_mock(port) catch |_| { mq_require(false, "AMQP mock I/O") } }

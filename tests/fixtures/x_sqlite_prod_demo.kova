@@ -4,11 +4,11 @@ import std.bytes.{Bytes, ByteBuffer}
 import std.mem.{ArenaMgr}
 import x.sqlite
 
-extern "c" fn keel_rt_audit_live_bytes() -> i64
-extern "c" fn keel_rt_audit_live_handles() -> i64
-extern "c" fn keel_rt_audit_oom_arm(fail_after: i64) -> void
-extern "c" fn keel_rt_audit_oom_disarm() -> void
-extern "c" fn keel_rt_audit_oom_hits() -> i64
+extern "c" fn kovar_rt_audit_live_bytes() -> i64
+extern "c" fn kovar_rt_audit_live_handles() -> i64
+extern "c" fn kovar_rt_audit_oom_arm(fail_after: i64) -> void
+extern "c" fn kovar_rt_audit_oom_disarm() -> void
+extern "c" fn kovar_rt_audit_oom_hits() -> i64
 extern "c" fn opendir(path: String) -> i64
 extern "c" fn readdir(dir: i64) -> i64
 extern "c" fn closedir(dir: i64) -> i32
@@ -36,8 +36,8 @@ struct Audit {
 impl Audit {
     fn read() -> Audit {
         return Audit {
-            bytes: unsafe { keel_rt_audit_live_bytes() },
-            handles: unsafe { keel_rt_audit_live_handles() },
+            bytes: unsafe { kovar_rt_audit_live_bytes() },
+            handles: unsafe { kovar_rt_audit_live_handles() },
             fds: fd_count(),
         }
     }
@@ -320,7 +320,7 @@ fn dsn_checks(path: String, dsn: String) -> Result[void, SqliteError] {
 }
 
 fn shared_memory_dsn() -> Result[void, SqliteError] {
-    let config = try SqliteConfig.from_dsn("file:keel-sqlite-prod-cache?mode=memory&cache=shared")
+    let config = try SqliteConfig.from_dsn("file:kovar-sqlite-prod-cache?mode=memory&cache=shared")
     let writer = try SqliteDb.open_with_config(config)
     defer { writer.close() catch |_| {} }
     let _create = try writer.exec("CREATE TABLE shared (value); INSERT INTO shared VALUES (42)")
@@ -364,13 +364,13 @@ fn oom_sweep(path: String, dsn: String, backup_path: String) -> Result[void, Sql
     let audit = Audit.read()
     let mut fail_after = 0
     while fail_after < 256 {
-        unsafe { keel_rt_audit_oom_arm(fail_after) }
+        unsafe { kovar_rt_audit_oom_arm(fail_after) }
         let failure: Option[SqliteErrorKind] = match oom_work(dsn, backup_path, input) {
             Ok(_) => None,
             Err(error) => Some(error.kind),
         }
-        let hits = unsafe { keel_rt_audit_oom_hits() }
-        unsafe { keel_rt_audit_oom_disarm() }
+        let hits = unsafe { kovar_rt_audit_oom_hits() }
+        unsafe { kovar_rt_audit_oom_disarm() }
         audit.unchanged()
         {
             let db = try SqliteDb.open(path)
@@ -406,7 +406,7 @@ fn run() -> Result[void, SqliteError] {
     try shared_memory_dsn()
     before.unchanged()
     {
-        let template = Bytes.owned_from_str("./.keel-sqlite-prod-XXXXXX") catch |_| {
+        let template = Bytes.owned_from_str("./.kovar-sqlite-prod-XXXXXX") catch |_| {
             require("allocate temp path", false)
             return Ok(void)
         }

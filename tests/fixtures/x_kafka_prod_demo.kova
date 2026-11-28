@@ -8,19 +8,19 @@ import std.sync.{Completion, Mutex}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns, with_cancel_shield}
 import std.text.scan.{byte_len}
 
-extern "c" fn keel_rt_audit_live_bytes() -> i64
-extern "c" fn keel_rt_audit_live_handles() -> i64
-extern "c" fn keel_rt_audit_oom_arm(point: i64) -> void
-extern "c" fn keel_rt_audit_oom_hits() -> i64
-extern "c" fn keel_rt_audit_oom_disarm() -> void
+extern "c" fn kovar_rt_audit_live_bytes() -> i64
+extern "c" fn kovar_rt_audit_live_handles() -> i64
+extern "c" fn kovar_rt_audit_oom_arm(point: i64) -> void
+extern "c" fn kovar_rt_audit_oom_hits() -> i64
+extern "c" fn kovar_rt_audit_oom_disarm() -> void
 
 fn require(ok: bool, label: String) -> void {
     assert_msg(ok, label)
 }
 
 fn no_leaks(bytes: i64, handles: i64) -> void {
-    require(unsafe { keel_rt_audit_live_bytes() } == bytes, "Kafka audited bytes returned to baseline")
-    require(unsafe { keel_rt_audit_live_handles() } == handles, "Kafka audited handles returned to baseline")
+    require(unsafe { kovar_rt_audit_live_bytes() } == bytes, "Kafka audited bytes returned to baseline")
+    require(unsafe { kovar_rt_audit_live_handles() } == handles, "Kafka audited handles returned to baseline")
 }
 
 fn owned(text: String) -> ByteBuffer {
@@ -705,7 +705,7 @@ fn mock_admin_describe(mock: KafkaProdMock, out: ByteBuffer, req: ByteBuffer, st
     number(out, 1, 4)
     text(out, "member")
     text(out, "instance")
-    text(out, "keel")
+    text(out, "kovar")
     text(out, "/127.0.0.1")
     number(out, 1, 4)
     number(out, 7, 1)
@@ -885,7 +885,7 @@ fn mock_connection(mock: KafkaProdMock, mut stream: TcpStream, broker: i64) -> R
                     let _appended = mock.state.update(|prev| { let mut s = prev; s.window_requests += 1; s })
                     // Let the client reader park before failing allocation after EOF.
                     test_pause(15)
-                    unsafe { keel_rt_audit_oom_arm(0) }
+                    unsafe { kovar_rt_audit_oom_arm(0) }
                     return Ok(void)
                 } else if !mock_unconfirmed_produce(mock, broker, out, request, start) { return Ok(void) }
             },
@@ -1659,8 +1659,8 @@ fn exercise_unconfirmed_produce(mock: KafkaProdMock, fail_allocation: bool) -> R
     defer future.destroy()
     let result = future.await()
     if fail_allocation {
-        let hits = unsafe { keel_rt_audit_oom_hits() }
-        unsafe { keel_rt_audit_oom_disarm() }
+        let hits = unsafe { kovar_rt_audit_oom_hits() }
+        unsafe { kovar_rt_audit_oom_disarm() }
         require(hits == 1, "injected allocation failure after losing the Produce reply")
     }
     match result {
@@ -1689,8 +1689,8 @@ fn stop_listener(listener: TcpListener) -> void {
 }
 
 fn main() -> i64 {
-    let bytes = unsafe { keel_rt_audit_live_bytes() }
-    let handles = unsafe { keel_rt_audit_live_handles() }
+    let bytes = unsafe { kovar_rt_audit_live_bytes() }
+    let handles = unsafe { kovar_rt_audit_live_handles() }
     let mut first = TcpListener.bind("127.0.0.1", 0) catch |_| { return 1 }
     let mut second = TcpListener.bind("127.0.0.1", 0) catch |_| { first.close(); return 1 }
     let clients = TaskMgr.isolated(2, 0)

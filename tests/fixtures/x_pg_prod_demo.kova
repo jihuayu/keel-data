@@ -9,11 +9,11 @@ import std.net.{NetErr, TcpListener, TcpStream}
 import std.sync.{Channel}
 import std.task.{TaskMgr, monotonic_now_ns}
 
-extern "c" fn keel_rt_audit_live_bytes() -> i64
-extern "c" fn keel_rt_audit_live_handles() -> i64
-extern "c" fn keel_rt_audit_oom_arm(after: i64) -> void
-extern "c" fn keel_rt_audit_oom_disarm() -> void
-extern "c" fn keel_rt_audit_oom_hits() -> i64
+extern "c" fn kovar_rt_audit_live_bytes() -> i64
+extern "c" fn kovar_rt_audit_live_handles() -> i64
+extern "c" fn kovar_rt_audit_oom_arm(after: i64) -> void
+extern "c" fn kovar_rt_audit_oom_disarm() -> void
+extern "c" fn kovar_rt_audit_oom_hits() -> i64
 extern "c" fn fcntl(fd: i32, op: i32) -> i32
 
 const PREPARED_SQL: String = "SELECT $5::bytea WHERE $1::bool AND $2::bigint <> $3::float8 AND $4::text <> '' AND $6::json IS NOT NULL AND $7::text IS NULL"
@@ -367,8 +367,8 @@ impl Audit {
         for i in 0..1024 {
             if unsafe { fcntl(i as i32, 1) } >= 0 { fds += 1 }
         }
-        return Audit { bytes: unsafe { keel_rt_audit_live_bytes() },
-            handles: unsafe { keel_rt_audit_live_handles() }, fds: fds }
+        return Audit { bytes: unsafe { kovar_rt_audit_live_bytes() },
+            handles: unsafe { kovar_rt_audit_live_handles() }, fds: fds }
     }
 
     fn unchanged(self) -> void {
@@ -582,12 +582,12 @@ fn oom_sweep(port: i64, plans: Channel, done: Channel, values: Inputs) -> void {
     while i < 8192 {
         let scratch = ArenaMgr.create(65536)
         signal(plans, 1)
-        unsafe { keel_rt_audit_oom_arm(i) }
+        unsafe { kovar_rt_audit_oom_arm(i) }
         let kind: Option[PgErrorKind] = with (mem: scratch) {
             match exercise(port, values) { Ok(_) => None, Err(error) => Some(error.kind) }
         }
-        let hits = unsafe { keel_rt_audit_oom_hits() }
-        unsafe { keel_rt_audit_oom_disarm() }
+        let hits = unsafe { kovar_rt_audit_oom_hits() }
+        unsafe { kovar_rt_audit_oom_disarm() }
         scratch.destroy()
         let complete = receive(done)
         audit.unchanged()
@@ -609,9 +609,9 @@ fn main() -> i64 {
     let dsn = PgConfig.from_dsn("postgresql://alice:%40p%20@[::1]:5433/db%2Fone?sslmode=verify-full&application_name=prod") catch |_| { assert(false); return 1 }
     require(dsn.host == "::1" && dsn.port == 5433 && dsn.config.user == "alice" && dsn.config.password == "@p " &&
         dsn.config.database == "db/one" && dsn.sslmode == "verify-full" && dsn.config.application_name == "prod", "URL DSN")
-    let keyword = PgConfig.from_dsn("host=localhost port=5434 user=demo password='a b' dbname=other sslmode=disable application_name=keel\\ prod") catch |_| { assert(false); return 1 }
+    let keyword = PgConfig.from_dsn("host=localhost port=5434 user=demo password='a b' dbname=other sslmode=disable application_name=kovar\\ prod") catch |_| { assert(false); return 1 }
     require(keyword.port == 5434 && keyword.config.password == "a b" && keyword.config.database == "other" &&
-        keyword.config.application_name == "keel prod" && keyword.sslmode == "disable", "keyword DSN")
+        keyword.config.application_name == "kovar prod" && keyword.sslmode == "disable", "keyword DSN")
     let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| { assert(false); return 1 }
     defer listener.close()
     let plans = Channel.create(1)

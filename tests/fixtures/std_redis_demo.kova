@@ -9,8 +9,8 @@ import x.redis
 import std.sync.{Channel}
 import std.task.{TaskMgr, worker_index, monotonic_now_ns}
 
-extern "c" fn keel_rt_audit_live_bytes() -> i64
-extern "c" fn keel_rt_audit_live_handles() -> i64
+extern "c" fn kovar_rt_audit_live_bytes() -> i64
+extern "c" fn kovar_rt_audit_live_handles() -> i64
 
 fn require(label: String, ok: bool) -> void {
     if !ok { println("FAIL: " ++ label) }
@@ -29,7 +29,7 @@ fn wire_bytes(text: String) -> ByteBuffer {
 fn binary_value() -> ByteBuffer {
     let buffer = wire_bytes("")
     buffer.push_byte(0) catch |_| { fail("mock byte append") }
-    buffer.append_str("KEEL\r\n") catch |_| { fail("mock byte append") }
+    buffer.append_str("KOVAR\r\n") catch |_| { fail("mock byte append") }
     buffer.push_byte(0) catch |_| { fail("mock byte append") }
     return buffer
 }
@@ -169,7 +169,7 @@ fn serve(ready: Channel) -> Result[void, NetErr] {
     return Ok(void)
 }
 
-fn keel_vthread_entry(entry: i64, arg: i64) -> void {
+fn kovar_vthread_entry(entry: i64, arg: i64) -> void {
     require("Redis mock virtual thread", entry == 1 && worker_index() >= 0)
     let channel = Channel.from_task_arg(arg) orelse {
         fail("borrow Redis channel")
@@ -398,11 +398,11 @@ fn run_demo() -> i64 {
 }
 
 fn main() -> i64 {
-    let bytes = unsafe { keel_rt_audit_live_bytes() }
-    let handles = unsafe { keel_rt_audit_live_handles() }
+    let bytes = unsafe { kovar_rt_audit_live_bytes() }
+    let handles = unsafe { kovar_rt_audit_live_handles() }
     let status = run_demo()
     require("Redis releases audited bytes and handles", unsafe {
-        keel_rt_audit_live_bytes() == bytes && keel_rt_audit_live_handles() == handles
+        kovar_rt_audit_live_bytes() == bytes && kovar_rt_audit_live_handles() == handles
     })
     println("x.redis PASS")
     return status

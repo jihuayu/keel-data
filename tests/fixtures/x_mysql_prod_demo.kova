@@ -10,14 +10,14 @@ import std.net.{NetErr, TcpListener, TcpStream}
 import std.sync.{Channel}
 import std.task.{TaskMgr, monotonic_now_ns}
 
-extern "c" fn keel_default_reactor() -> i64
+extern "c" fn kovar_default_reactor() -> i64
 extern "c" fn fcntl(fd: i32, command: i32) -> i32
-extern "c" fn keel_rt_audit_live_bytes() -> i64
-extern "c" fn keel_rt_audit_live_handles() -> i64
-extern "c" fn keel_rt_audit_oom_arm(point: i64) -> void
-extern "c" fn keel_rt_audit_oom_disarm() -> void
-extern "c" fn keel_rt_audit_oom_hits() -> i64
-extern "c" fn keel_net_recv_buffer(fd: i64, bytes: i64) -> i64
+extern "c" fn kovar_rt_audit_live_bytes() -> i64
+extern "c" fn kovar_rt_audit_live_handles() -> i64
+extern "c" fn kovar_rt_audit_oom_arm(point: i64) -> void
+extern "c" fn kovar_rt_audit_oom_disarm() -> void
+extern "c" fn kovar_rt_audit_oom_hits() -> i64
+extern "c" fn kovar_net_recv_buffer(fd: i64, bytes: i64) -> i64
 
 fn require(ok: bool, label: String) -> void { assert_msg(ok, label) }
 fn fail(message: String) -> MysqlError { return MysqlError.create(MysqlErrorKind.Protocol, message) }
@@ -35,8 +35,8 @@ fn audit() -> Audit {
         if unsafe { fcntl(fd, 1) } >= 0 { count += 1 }
         fd += 1
     }
-    return Audit { bytes: unsafe { keel_rt_audit_live_bytes() },
-        handles: unsafe { keel_rt_audit_live_handles() }, fds: count }
+    return Audit { bytes: unsafe { kovar_rt_audit_live_bytes() },
+        handles: unsafe { kovar_rt_audit_live_handles() }, fds: count }
 }
 
 fn balanced(before: Audit) -> void {
@@ -83,7 +83,7 @@ struct Peer {
 impl Peer {
     fn recv_byte(self) -> Result[u8, NetErr] {
         let h = self.byte.runtime_handle()
-        let count = unsafe { keel_net_recv_buffer(self.tcp.fd, h) }
+        let count = unsafe { kovar_net_recv_buffer(self.tcp.fd, h) }
         if count != 1 { return Err(NetErr.IoFailed) }
         return Ok(self.byte.at(0) orelse 0)
     }
@@ -298,7 +298,7 @@ fn handshake(peer: Peer, mode: i64) -> Result[void, NetErr] {
     return commands(peer, mode == 0)
 }
 
-fn keel_vthread_entry(mode: i64, arg: i64) -> void {
+fn kovar_vthread_entry(mode: i64, arg: i64) -> void {
     let ready = Channel.from_task_arg(arg) orelse { require(false, "peer channel"); return }
     let arena = ArenaMgr.create(8192)
     defer arena.destroy()
@@ -433,10 +433,10 @@ fn stress(client: MysqlClient) -> Result[void, MysqlError] {
     defer arena.destroy()
     with (mem: arena) {
         let used = arena.used()
-        let heap = unsafe { keel_rt_audit_live_bytes() }
+        let heap = unsafe { kovar_rt_audit_live_bytes() }
         let stream = try client.query_stream("many")
         defer { stream.close() catch |error| { error.destroy() } }
-        require((unsafe { keel_rt_audit_live_bytes() }) - heap < 65536, "stream holds metadata before reading rows")
+        require((unsafe { kovar_rt_audit_live_bytes() }) - heap < 65536, "stream holds metadata before reading rows")
         let mut rows = 0
         while let Some(row) = try stream.next_row() {
             defer row.destroy()
@@ -489,7 +489,7 @@ fn trial(port: i64, normal: bool, params: Vec[MysqlParam], chunk: ByteBuffer, ta
 }
 
 fn main() -> i64 {
-    let _reactor = unsafe { keel_default_reactor() }
+    let _reactor = unsafe { kovar_default_reactor() }
     let mgr = TaskMgr.isolated(1, 1)
     defer mgr.destroy()
     let ready = Channel.create(1)
@@ -522,10 +522,10 @@ fn main() -> i64 {
 fn sweep(mgr: TaskMgr, ready: Channel, before: Audit, params: Vec[MysqlParam], chunk: ByteBuffer, tail: ByteBuffer) -> i64 {
     for point in 0..4096 {
         let port = launch(mgr, ready, 1)
-        unsafe { keel_rt_audit_oom_arm(point) }
+        unsafe { kovar_rt_audit_oom_arm(point) }
         let result = trial(port, false, params, chunk, tail)
-        unsafe { keel_rt_audit_oom_disarm() }
-        let hits = unsafe { keel_rt_audit_oom_hits() }
+        unsafe { kovar_rt_audit_oom_disarm() }
+        let hits = unsafe { kovar_rt_audit_oom_hits() }
         join_peer(mgr)
         result catch |error| {
             require(hits == 1 && error.kind == MysqlErrorKind.OutOfMemory, "injected allocation reported as OOM")

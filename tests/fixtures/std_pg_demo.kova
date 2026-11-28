@@ -92,9 +92,9 @@ fn expect_startup(stream: TcpStream, user: String) -> Result[void, NetErr] {
     cstring(expected, "user")
     cstring(expected, user)
     cstring(expected, "database")
-    cstring(expected, "keel")
+    cstring(expected, "kovar")
     cstring(expected, "application_name")
-    cstring(expected, "keel")
+    cstring(expected, "kovar")
     cstring(expected, "client_encoding")
     cstring(expected, "UTF8")
     cstring(expected, "DateStyle")
@@ -216,7 +216,7 @@ fn scram(stream: TcpStream, scenario: ScramCase) -> Result[void, NetErr] {
         return expect_closed(stream)
     }
 
-    let server_nonce = if scenario == ScramCase.EchoNonce { scram_nonce() } else { scram_nonce() ++ "serverKEEL+37" }
+    let server_nonce = if scenario == ScramCase.EchoNonce { scram_nonce() } else { scram_nonce() ++ "serverKOVAR+37" }
     try auth(stream, 11, "r=" ++ server_nonce ++ ",s=AEtFRUwNc2FsdP8=,i=4096,x=未来 data")
     if scenario == ScramCase.EchoNonce { return expect_closed(stream) }
 
@@ -334,7 +334,7 @@ fn expect_terminate(stream: TcpStream) -> Result[void, NetErr] {
 fn serve_queries(stream: TcpStream) -> Result[void, NetErr] {
     try expect_simple(stream, "SELECT id, name FROM users ORDER BY id")
     try description(stream, "id", "name", true)
-    try data_row(stream, "7", Some("Keel 猫"), 2)
+    try data_row(stream, "7", Some("Kovar 猫"), 2)
     try data_row(stream, "-9223372036854775808", None, 2)
     try complete(stream, "SELECT 2", "I")
 
@@ -465,7 +465,7 @@ fn serve(ready: Channel) -> Result[void, NetErr] {
     return Ok(void)
 }
 
-fn keel_vthread_entry(entry: i64, arg: i64) -> void {
+fn kovar_vthread_entry(entry: i64, arg: i64) -> void {
     require("PostgreSQL mock virtual thread", entry == 1 && worker_index() >= 0)
     let channel = Channel.from_task_arg(arg) orelse {
         require("borrow PostgreSQL channel", false)
@@ -498,7 +498,7 @@ fn client_queries(client: PgClient) -> Result[void, PgError] {
     defer rows.destroy()
     require("simple rows", rows.row_count() == 2 && rows.col_count() == 2 && rows.command_tag() == "SELECT 2")
     require("simple columns", rows.col_name(0) == Some("id") && rows.col_name(1) == Some("name"))
-    require("typed row values", rows.get_i64(0, 0) == Some(7) && rows.get_str(0, 1) == Some("Keel 猫"))
+    require("typed row values", rows.get_i64(0, 0) == Some(7) && rows.get_str(0, 1) == Some("Kovar 猫"))
     let row = rows.row(1) orelse {
         require("second simple query row", false)
         return Ok(void)
@@ -557,7 +557,7 @@ fn check_auth_failure(port: i64, config: PgConfig, kind: PgErrorKind, label: Str
 }
 
 fn client_demo(port: i64) -> Result[void, PgError] {
-    let mut config = PgConfig.create("lane,c=alice", "keel", "pencil")
+    let mut config = PgConfig.create("lane,c=alice", "kovar", "pencil")
     let scram_config = config.with_entropy(deterministic_entropy)
     {
         let client = try PgClient.connect("127.0.0.1", port, scram_config)
@@ -568,19 +568,19 @@ fn client_demo(port: i64) -> Result[void, PgError] {
     check_auth_failure(port, scram_config, PgErrorKind.Authentication, "wrong server signature")
     check_auth_failure(port, scram_config, PgErrorKind.Authentication, "authentication before server proof")
     check_auth_failure(port, scram_config, PgErrorKind.Authentication, "server nonce has no suffix")
-    check_auth_failure(port, PgConfig.create("lane,c=alice", "keel", "pencil"),
+    check_auth_failure(port, PgConfig.create("lane,c=alice", "kovar", "pencil"),
         PgErrorKind.Entropy, "missing SCRAM entropy source")
     check_auth_failure(port, config.with_entropy(fail_entropy), PgErrorKind.Entropy, "failed entropy source")
     check_auth_failure(port, config.with_entropy(short_entropy), PgErrorKind.Entropy, "short entropy source")
 
-    let plain = PgConfig.create("alice", "keel", "secret")
+    let plain = PgConfig.create("alice", "kovar", "secret")
     {
         let client = try PgClient.connect("127.0.0.1", port, plain)
         defer { client.close() catch |_| {} }
         require("cleartext authentication", client.transaction_status() == PgTxStatus.Idle)
         try client.close()
     }
-    require("wrong password is SQLSTATE 28P01", match PgClient.connect("127.0.0.1", port, PgConfig.create("alice", "keel", "wrong")) {
+    require("wrong password is SQLSTATE 28P01", match PgClient.connect("127.0.0.1", port, PgConfig.create("alice", "kovar", "wrong")) {
         Err(error) => error.kind == PgErrorKind.Server && error.sqlstate == "28P01" &&
             error.message == "password authentication failed",
         Ok(client) => {

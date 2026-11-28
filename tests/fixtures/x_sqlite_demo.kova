@@ -5,12 +5,12 @@ import std.collections.{Vec}
 import std.mem.{ArenaMgr}
 import x.sqlite
 
-extern "c" fn keel_rt_audit_live_bytes() -> i64
-extern "c" fn keel_rt_audit_live_handles() -> i64
-extern "c" fn keel_rt_audit_alloc_total() -> i64
-extern "c" fn keel_rt_audit_oom_arm(countdown: i64) -> void
-extern "c" fn keel_rt_audit_oom_disarm() -> void
-extern "c" fn keel_rt_audit_oom_hits() -> i64
+extern "c" fn kovar_rt_audit_live_bytes() -> i64
+extern "c" fn kovar_rt_audit_live_handles() -> i64
+extern "c" fn kovar_rt_audit_alloc_total() -> i64
+extern "c" fn kovar_rt_audit_oom_arm(countdown: i64) -> void
+extern "c" fn kovar_rt_audit_oom_disarm() -> void
+extern "c" fn kovar_rt_audit_oom_hits() -> i64
 
 // These POSIX pointers are compared as ABI words in this 64-bit fixture.
 extern "c" fn opendir(path: String) -> i64
@@ -42,8 +42,8 @@ struct Audit {
 impl Audit {
     fn read() -> Audit {
         return Audit {
-            bytes: unsafe { keel_rt_audit_live_bytes() },
-            handles: unsafe { keel_rt_audit_live_handles() },
+            bytes: unsafe { kovar_rt_audit_live_bytes() },
+            handles: unsafe { kovar_rt_audit_live_handles() },
             fds: fd_count(),
         }
     }
@@ -90,7 +90,7 @@ fn memory_work() -> Result[SqliteRows, SqliteError] {
     params.push(SqliteValue.Int(-9223372036854775807 - 1))
     params.push(SqliteValue.Int(9223372036854775807))
     params.push(SqliteValue.Float(-12.375))
-    params.push(SqliteValue.Text("Keel 猫 🛶"))
+    params.push(SqliteValue.Text("Kovar 猫 🛶"))
     params.push(SqliteValue.Blob(blob))
     let insert = try db.exec_params("INSERT INTO typed VALUES (?, ?, ?, ?, ?, ?); /* allowed tail */", params)
     require("insert metadata", insert.affected_rows == 1 && insert.last_insert_rowid == 1)
@@ -154,7 +154,7 @@ fn validate_snapshot(rows: SqliteRows) -> void {
     require("minimum i64", rows.get_i64(0, 1) == Some(-9223372036854775807 - 1))
     require("maximum i64", rows.get_i64(0, 2) == Some(9223372036854775807))
     require("f64", (rows.get_f64(0, 3) orelse 0.0) == -12.375)
-    require("UTF-8", rows.get_str(0, 4) == Some("Keel 猫 🛶"))
+    require("UTF-8", rows.get_str(0, 4) == Some("Kovar 猫 🛶"))
     let blob = rows.get_bytes(0, 5) orelse { require("blob in snapshot", false); return }
     let expected = binary_sample()
     defer expected.destroy()
@@ -238,12 +238,12 @@ fn wal_recovery(writer: SqliteDb, peer: SqliteDb, path: String, message: String)
     try writer.begin_immediate()
     let _write = try writer.exec("INSERT INTO items VALUES (300)")
     let idle_stmt = try writer.prepare("SELECT 1")
-    unsafe { keel_rt_audit_oom_arm(4) }
+    unsafe { kovar_rt_audit_oom_arm(4) }
     match writer.query("SELECT value FROM items") {
         Err(error) => require("injected OOM", error.kind == SqliteErrorKind.OutOfMemory),
         Ok(rows) => { rows.destroy(); require("query unexpectedly survived OOM", false) },
     }
-    require("OOM closes writer and leaves the other connection usable", unsafe { keel_rt_audit_oom_hits() } == 1 &&
+    require("OOM closes writer and leaves the other connection usable", unsafe { kovar_rt_audit_oom_hits() } == 1 &&
         !writer.is_open() && peer.is_open())
     try idle_stmt.close()
     require("OOM close rolls back uncommitted write", try scalar(peer, "SELECT count(*) FROM items") == 50)
@@ -268,12 +268,12 @@ fn returning_work(path: String) -> Result[void, SqliteError] {
     require("RETURNING starts in autocommit", try writer.autocommit())
     // Let prepare, SAVEPOINT, and the first step succeed. Fail while allocating
     // column metadata, after SQLite has already executed the INSERT.
-    unsafe { keel_rt_audit_oom_arm(3) }
+    unsafe { kovar_rt_audit_oom_arm(3) }
     let failed = match writer.query("INSERT INTO returned_items VALUES (17) RETURNING value") {
         Err(error) => error.kind == SqliteErrorKind.OutOfMemory && error.message == "SQLite buffer allocation failed",
         Ok(rows) => { rows.destroy(); false },
     }
-    require("RETURNING fails during result collection", failed && unsafe { keel_rt_audit_oom_hits() } == 1)
+    require("RETURNING fails during result collection", failed && unsafe { kovar_rt_audit_oom_hits() } == 1)
     require("OOM closed the writer", !writer.is_open())
 
     let reopened = try SqliteDb.open(path)
@@ -343,12 +343,12 @@ fn manual_returning_work(path: String) -> Result[void, SqliteError] {
     require("database close left no rows on disk", try scalar(writer, "SELECT count(*) FROM manual_items") == 0)
     let exhausted = try writer.prepare(sql)
     require("manual write before injected row OOM", try exhausted.step())
-    unsafe { keel_rt_audit_oom_arm(0) }
+    unsafe { kovar_rt_audit_oom_arm(0) }
     require("manual row reports injected OOM", match exhausted.row() {
         Err(error) => error.kind == SqliteErrorKind.OutOfMemory,
         Ok(rows) => { rows.destroy(); false },
     })
-    require("manual row OOM closed the writer", unsafe { keel_rt_audit_oom_hits() } == 1 && !writer.is_open())
+    require("manual row OOM closed the writer", unsafe { kovar_rt_audit_oom_hits() } == 1 && !writer.is_open())
     try exhausted.close()
     initial.unchanged()
 
@@ -358,12 +358,12 @@ fn manual_returning_work(path: String) -> Result[void, SqliteError] {
     let release_failure = try retry.prepare(sql)
     require("manual write before injected release OOM", try release_failure.step())
     // Let the native step reach DONE, then fail the savepoint release.
-    unsafe { keel_rt_audit_oom_arm(1) }
+    unsafe { kovar_rt_audit_oom_arm(1) }
     require("manual step reports injected release OOM", match release_failure.step() {
         Err(error) => error.kind == SqliteErrorKind.OutOfMemory,
         Ok(_) => false,
     })
-    require("manual step OOM closed the writer", unsafe { keel_rt_audit_oom_hits() } == 1 && !retry.is_open())
+    require("manual step OOM closed the writer", unsafe { kovar_rt_audit_oom_hits() } == 1 && !retry.is_open())
     try release_failure.close()
     initial.unchanged()
 
@@ -390,20 +390,20 @@ fn manual_returning_work(path: String) -> Result[void, SqliteError] {
 
 fn oom_work() -> Result[void, SqliteError] {
     let initial = Audit.read()
-    unsafe { keel_rt_audit_oom_arm(0) }
+    unsafe { kovar_rt_audit_oom_arm(0) }
     match SqliteDb.open_memory() {
         Ok(db) => { try db.close(); require("open unexpectedly survived OOM", false) },
         Err(error) => require("open OOM typed error", error.kind == SqliteErrorKind.OutOfMemory),
     }
-    require("open injection hit", unsafe { keel_rt_audit_oom_hits() } == 1)
+    require("open injection hit", unsafe { kovar_rt_audit_oom_hits() } == 1)
     initial.unchanged()
 
     let sql = "SELECT 'first' AS t, x'00ff00' AS b UNION ALL SELECT 'second', x'0000'"
     let db = try SqliteDb.open_memory()
     defer { db.close() catch |_| {} }
-    let before = unsafe { keel_rt_audit_alloc_total() }
+    let before = unsafe { kovar_rt_audit_alloc_total() }
     let rows = try db.query(sql)
-    let attempts = unsafe { keel_rt_audit_alloc_total() } - before
+    let attempts = unsafe { kovar_rt_audit_alloc_total() } - before
     require("exercise allocations across both rows", rows.row_count() == 2 && attempts > 10)
     rows.destroy()
     try db.close()
@@ -413,13 +413,13 @@ fn oom_work() -> Result[void, SqliteError] {
     while index < attempts {
         let trial = try SqliteDb.open_memory()
         defer { trial.close() catch |_| {} }
-        unsafe { keel_rt_audit_oom_arm(index) }
+        unsafe { kovar_rt_audit_oom_arm(index) }
         match trial.query(sql) {
             Err(error) => require("partial result allocation reports OOM", error.kind == SqliteErrorKind.OutOfMemory),
             Ok(unexpected) => { unexpected.destroy(); require("every allocation is injectable", false) },
         }
-        require("partial result and connection released", !trial.is_open() && unsafe { keel_rt_audit_oom_hits() } == 1)
-        unsafe { keel_rt_audit_oom_disarm() }
+        require("partial result and connection released", !trial.is_open() && unsafe { kovar_rt_audit_oom_hits() } == 1)
+        unsafe { kovar_rt_audit_oom_disarm() }
         initial.unchanged()
         index += 1
     }
@@ -467,7 +467,7 @@ fn run() -> Result[void, SqliteError] {
     initial.unchanged()
 
     {
-        let template = Bytes.owned_from_str("./.keel-sqlite-XXXXXX") catch |_| {
+        let template = Bytes.owned_from_str("./.kovar-sqlite-XXXXXX") catch |_| {
             require("allocate fixture path", false)
             return Ok(void)
         }

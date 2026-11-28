@@ -247,7 +247,7 @@ fn s3_serve(port: Channel) -> Result[void, NetErr] {
     return Ok(void)
 }
 
-fn keel_vthread_entry(entry: i64, arg: i64) -> void {
+fn kovar_vthread_entry(entry: i64, arg: i64) -> void {
     let port = Channel.from_task_arg(arg) orelse { require(false, "S3 mock channel"); return }
     s3_serve(port) catch |_| { require(false, "S3 mock I/O") }
 }

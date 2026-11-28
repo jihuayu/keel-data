@@ -122,12 +122,12 @@ fn test_json() -> Result[void, JsonPathError] {
         Ok(_) => false,
     })
 
-    let patch = try JsonPatch.parse("{\"user\":{\"active\":null,\"name\":\"Keel\"},\"items\":[1],\"new\":{\"gone\":null}}")
+    let patch = try JsonPatch.parse("{\"user\":{\"active\":null,\"name\":\"Kovar\"},\"items\":[1],\"new\":{\"gone\":null}}")
     let result = try patch.apply("{\"user\":{\"id\":42,\"active\":true},\"items\":[2,3],\"keep\":null}")
     require("merge preserves, deletes, inserts, and replaces arrays",
-        result == "{\"user\":{\"id\":42,\"name\":\"Keel\"},\"items\":[1],\"keep\":null,\"new\":{}}")
+        result == "{\"user\":{\"id\":42,\"name\":\"Kovar\"},\"items\":[1],\"keep\":null,\"new\":{}}")
     require("object patch can be reused on a scalar",
-        (try patch.apply("0")) == "{\"user\":{\"name\":\"Keel\"},\"items\":[1],\"new\":{}}")
+        (try patch.apply("0")) == "{\"user\":{\"name\":\"Kovar\"},\"items\":[1],\"new\":{}}")
     let replacement = try JsonPatch.parse(" [true, null] ")
     require("non-object patch replaces the root", (try replacement.apply(result)) == "[true, null]")
     let null_patch = try JsonPatch.parse("null")

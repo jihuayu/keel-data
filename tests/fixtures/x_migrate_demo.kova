@@ -19,7 +19,7 @@ const PG_TRY_LOCK: String = "SELECT pg_try_advisory_lock(-5010229573455851542)"
 const PG_UNLOCK: String = "SELECT pg_advisory_unlock(-5010229573455851542)"
 const MYSQL_TRY_LOCK: String = "SELECT GET_LOCK('demo''lock', 0)"
 const MYSQL_UNLOCK: String = "SELECT RELEASE_LOCK('demo''lock')"
-const SQLITE_LOCK_SUFFIX: String = "-keel-migrate-lock.sqlite3"
+const SQLITE_LOCK_SUFFIX: String = "-kovar-migrate-lock.sqlite3"
 
 fn require(condition: bool, label: String) -> void { assert_msg(condition, label) }
 
@@ -425,7 +425,7 @@ fn validate_configuration() -> Result[void, MigrateErr] {
         Some(MigrateErr.InvalidMigration(version, message)) => version == 1 && contains(message, "transactional=false"),
         _ => false,
     }, "MySQL refuses implicit-commit DDL in transactional steps")
-    require(recorder.trace() == "LOCK keel:schema_migrations\nHISTORY schema_migrations\nUNLOCK keel:schema_migrations\n",
+    require(recorder.trace() == "LOCK kovar:schema_migrations\nHISTORY schema_migrations\nUNLOCK kovar:schema_migrations\n",
         "unsupported MySQL transactional DDL fails before writing schema")
     return Ok(void)
 }

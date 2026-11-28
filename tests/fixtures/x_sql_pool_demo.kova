@@ -8,11 +8,11 @@ import std.mem.{ArenaMgr}
 import std.sync.{CoMutex, Completion, Mutex, WaitGroup}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
 
-extern "c" fn keel_rt_audit_live_bytes() -> i64
-extern "c" fn keel_rt_audit_live_handles() -> i64
-extern "c" fn keel_rt_audit_oom_arm(after: i64) -> void
-extern "c" fn keel_rt_audit_oom_disarm() -> void
-extern "c" fn keel_rt_audit_oom_hits() -> i64
+extern "c" fn kovar_rt_audit_live_bytes() -> i64
+extern "c" fn kovar_rt_audit_live_handles() -> i64
+extern "c" fn kovar_rt_audit_oom_arm(after: i64) -> void
+extern "c" fn kovar_rt_audit_oom_disarm() -> void
+extern "c" fn kovar_rt_audit_oom_hits() -> i64
 
 extern "c" fn opendir(path: String) -> i64
 extern "c" fn readdir(dir: i64) -> i64
@@ -286,9 +286,9 @@ fn verify_parallel(timer: Reactor) -> Result[void, DbErr] {
     assert_eq(scope.join(), 0)
     assert_eq(pool.idle(), 2)
 
-    unsafe { keel_rt_audit_oom_arm(0) }
+    unsafe { kovar_rt_audit_oom_arm(0) }
     let failed = DbTx.begin(pool)
-    unsafe { keel_rt_audit_oom_disarm() }
+    unsafe { kovar_rt_audit_oom_disarm() }
     assert_msg(match failed { Err(DbErr.OutOfMemory) => true, _ => false }, "transaction begin OOM")
     assert_eq(pool.active(), 0)
     assert_eq(pool.idle(), 1)
@@ -397,9 +397,9 @@ fn verify_timeout() -> Result[void, PoolErr[DemoErr]] {
     config.acquire_timeout_ms = 25
     let pool = try DemoPool.open[DemoManager](manager, config)
     let held = try pool.acquire()
-    unsafe { keel_rt_audit_oom_arm(0) }
+    unsafe { kovar_rt_audit_oom_arm(0) }
     let oom = pool.acquire()
-    unsafe { keel_rt_audit_oom_disarm() }
+    unsafe { kovar_rt_audit_oom_disarm() }
     assert_msg(match oom { Err(PoolErr[DemoErr].OutOfMemory) => true, _ => false }, "OOM while enqueueing")
     assert_eq(pool.stats().waiting, 0)
     let start = monotonic_now_ns()
@@ -436,15 +436,15 @@ fn verify_oom() -> Result[void, PoolErr[DemoErr]] {
     defer manager.destroy()
     let mut config = PoolConfig.create(2)
     config.min_idle = 2
-    let bytes = unsafe { keel_rt_audit_live_bytes() }
-    let handles = unsafe { keel_rt_audit_live_handles() }
+    let bytes = unsafe { kovar_rt_audit_live_bytes() }
+    let handles = unsafe { kovar_rt_audit_live_handles() }
     let mut hits = 0
     let mut successes = 0
     for n in 0..20 {
-        unsafe { keel_rt_audit_oom_arm(n) }
+        unsafe { kovar_rt_audit_oom_arm(n) }
         let result = DemoPool.open[DemoManager](manager, config)
-        hits += unsafe { keel_rt_audit_oom_hits() }
-        unsafe { keel_rt_audit_oom_disarm() }
+        hits += unsafe { kovar_rt_audit_oom_hits() }
+        unsafe { kovar_rt_audit_oom_disarm() }
         match result {
             Ok(pool) => {
                 successes += 1
@@ -457,15 +457,15 @@ fn verify_oom() -> Result[void, PoolErr[DemoErr]] {
                 _ => false,
             }, "pool open returned allocation failure"),
         }
-        assert_eq(unsafe { keel_rt_audit_live_bytes() }, bytes)
-        assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+        assert_eq(unsafe { kovar_rt_audit_live_bytes() }, bytes)
+        assert_eq(unsafe { kovar_rt_audit_live_handles() }, handles)
     }
     assert_msg(hits >= 5 && successes > 0, "OOM sweep covered allocations and success")
 
     let pool = try DemoPool.open[DemoManager](manager, PoolConfig.create(1))
-    unsafe { keel_rt_audit_oom_arm(0) }
+    unsafe { kovar_rt_audit_oom_arm(0) }
     let failed = pool.acquire()
-    unsafe { keel_rt_audit_oom_disarm() }
+    unsafe { kovar_rt_audit_oom_disarm() }
     assert_msg(match failed { Err(PoolErr[DemoErr].Driver(DemoErr.OutOfMemory)) => true, _ => false }, "connect OOM")
     assert_eq(pool.stats().active, 0)
     let recovered = try pool.acquire()
@@ -502,20 +502,20 @@ fn verify_dsn() -> Result[void, DsnErr] {
             Err(_) => {},
         }
     }
-    let audit = unsafe { keel_rt_audit_live_bytes() }
-    let handles = unsafe { keel_rt_audit_live_handles() }
+    let audit = unsafe { kovar_rt_audit_live_bytes() }
+    let handles = unsafe { kovar_rt_audit_live_handles() }
     let mut hits = 0
     for n in 0..8 {
-        unsafe { keel_rt_audit_oom_arm(n) }
+        unsafe { kovar_rt_audit_oom_arm(n) }
         let result = parse_dsn("pg://user:password@localhost:1234/database?option=setting")
-        hits += unsafe { keel_rt_audit_oom_hits() }
-        unsafe { keel_rt_audit_oom_disarm() }
+        hits += unsafe { kovar_rt_audit_oom_hits() }
+        unsafe { kovar_rt_audit_oom_disarm() }
         match result {
             Ok(value) => value.destroy(),
             Err(error) => assert_msg(error == DsnErr.OutOfMemory, "DSN allocation failure"),
         }
-        assert_eq(unsafe { keel_rt_audit_live_bytes() }, audit)
-        assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+        assert_eq(unsafe { kovar_rt_audit_live_bytes() }, audit)
+        assert_eq(unsafe { kovar_rt_audit_live_handles() }, handles)
     }
     assert_msg(hits > 0, "DSN OOM injected")
 
@@ -535,8 +535,8 @@ fn verify_dsn() -> Result[void, DsnErr] {
 }
 
 fn main() -> i64 {
-    let before_bytes = unsafe { keel_rt_audit_live_bytes() }
-    let before_handles = unsafe { keel_rt_audit_live_handles() }
+    let before_bytes = unsafe { kovar_rt_audit_live_bytes() }
+    let before_handles = unsafe { kovar_rt_audit_live_handles() }
     let before_fds = fd_count()
     let timer = Reactor.create()
 
@@ -551,8 +551,8 @@ fn main() -> i64 {
 
     timer.destroy()
     assert_eq(fd_count() - before_fds, 0)
-    assert_eq(unsafe { keel_rt_audit_live_bytes() } - before_bytes, 0)
-    assert_eq(unsafe { keel_rt_audit_live_handles() } - before_handles, 0)
+    assert_eq(unsafe { kovar_rt_audit_live_bytes() } - before_bytes, 0)
+    assert_eq(unsafe { kovar_rt_audit_live_handles() } - before_handles, 0)
     println("x.sql pool demo PASS")
     return 0
 }

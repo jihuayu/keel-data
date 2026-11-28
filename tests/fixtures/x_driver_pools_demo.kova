@@ -14,9 +14,9 @@ import std.net.{TcpListener, TcpStream}
 import std.sync.{Channel}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
 
-extern "c" fn keel_default_reactor() -> i64
-extern "c" fn keel_rt_audit_live_bytes() -> i64
-extern "c" fn keel_rt_audit_live_handles() -> i64
+extern "c" fn kovar_default_reactor() -> i64
+extern "c" fn kovar_rt_audit_live_bytes() -> i64
+extern "c" fn kovar_rt_audit_live_handles() -> i64
 extern "c" fn fcntl(fd: i32, op: i32) -> i32
 extern "c" fn mkdtemp(template: *mut u8) -> i64
 extern "c" fn unlink(path: String) -> i32
@@ -404,7 +404,7 @@ fn sqlite_reader(pool: SqlitePool, ready: Channel, check: Channel) -> void {
 }
 
 fn exercise_sqlite(tasks: TaskMgr) -> void {
-    let template = checked(Bytes.owned_from_str("./.keel-driver-pools-XXXXXX"), "SQLite temp directory")
+    let template = checked(Bytes.owned_from_str("./.kovar-driver-pools-XXXXXX"), "SQLite temp directory")
     defer template.destroy()
     checked(template.push_byte(0), "terminate SQLite directory name")
     assert_msg(unsafe { mkdtemp(template.as_mut_ptr()) } != 0, "create SQLite temp directory")
@@ -526,13 +526,13 @@ fn main() -> i64 {
         println(error.message)
         return 1
     }
-    let _reactor = unsafe { keel_default_reactor() }
-    let bytes = unsafe { keel_rt_audit_live_bytes() }
-    let handles = unsafe { keel_rt_audit_live_handles() }
+    let _reactor = unsafe { kovar_default_reactor() }
+    let bytes = unsafe { kovar_rt_audit_live_bytes() }
+    let handles = unsafe { kovar_rt_audit_live_handles() }
     let fds = fd_count()
     exercise()
-    assert_msg(unsafe { keel_rt_audit_live_bytes() } == bytes, "live_bytes_delta == 0")
-    assert_msg(unsafe { keel_rt_audit_live_handles() } == handles, "live_handles_delta == 0")
+    assert_msg(unsafe { kovar_rt_audit_live_bytes() } == bytes, "live_bytes_delta == 0")
+    assert_msg(unsafe { kovar_rt_audit_live_handles() } == handles, "live_handles_delta == 0")
     assert_msg(fd_count() == fds, "fd_delta == 0")
     println("x driver pools PASS. live_bytes_delta=0 live_handles_delta=0 fd_delta=0 arena_growth=0")
     return 0

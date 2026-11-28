@@ -10,7 +10,7 @@ import std.sync.{Mutex}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
 import std.text.{contains}
 
-extern "c" fn keel_bytes_borrow_cstr(handle: i64, start: i64) -> String
+extern "c" fn kovar_bytes_borrow_cstr(handle: i64, start: i64) -> String
 
 fn some[T](value: Option[T], label: String) -> T {
     return value orelse {
@@ -59,7 +59,7 @@ fn test_redaction() -> void {
     defer malformed.destroy()
     check(malformed.push_byte(255), "invalid UTF-8 byte")
     check(malformed.push_byte(0), "terminate invalid string")
-    assert_eq(redact_sql(unsafe { keel_bytes_borrow_cstr(malformed.runtime_handle(), 0) }), "?")
+    assert_eq(redact_sql(unsafe { kovar_bytes_borrow_cstr(malformed.runtime_handle(), 0) }), "?")
 }
 
 fn test_threshold() -> void {

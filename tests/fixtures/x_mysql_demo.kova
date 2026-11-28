@@ -15,17 +15,17 @@ import std.task.{TaskMgr, monotonic_now_ns}
 import std.text.{byte_at}
 import std.tls.{TlsClientConfig, TlsErr, TlsServerConfig, TlsStream}
 
-extern "c" fn keel_rt_audit_live_bytes() -> i64
-extern "c" fn keel_rt_audit_live_handles() -> i64
-extern "c" fn keel_rt_audit_oom_arm(after: i64) -> void
-extern "c" fn keel_rt_audit_oom_disarm() -> void
-extern "c" fn keel_rt_audit_oom_hits() -> i64
-extern "c" fn keel_mem_set_sanitize(enabled: bool) -> void
+extern "c" fn kovar_rt_audit_live_bytes() -> i64
+extern "c" fn kovar_rt_audit_live_handles() -> i64
+extern "c" fn kovar_rt_audit_oom_arm(after: i64) -> void
+extern "c" fn kovar_rt_audit_oom_disarm() -> void
+extern "c" fn kovar_rt_audit_oom_hits() -> i64
+extern "c" fn kovar_mem_set_sanitize(enabled: bool) -> void
 extern "c" fn memset(data: *mut u8, value: i32, size: usize) -> *mut u8
 
 const MAX_PACKET: i64 = 0xffffff
 const SELECT_ONE: String = "SELECT 1 AS n"
-const SENTINEL: String = "SELECT 'keel_sync_ok' AS sentinel"
+const SENTINEL: String = "SELECT 'kovar_sync_ok' AS sentinel"
 const MULTI_SQL: String = "SELECT 1 AS first; SELECT 2 AS second"
 const ROTATION_SQL: String = "SELECT ? AS first, ? AS second, ? AS payload, ? AS unsigned_value"
 const INSERT_SQL: String = "INSERT INTO tck_keys VALUES (?)"
@@ -212,7 +212,7 @@ fn expected_close(stream: TcpStream) -> Result[void, NetErr] {
 fn login_greeting(sha2: bool, tls: bool) -> ByteBuffer {
     let greeting = bytes(96)
     put(greeting, 10)
-    nul(greeting, "8.4.0-keel-fixture")
+    nul(greeting, "8.4.0-kovar-fixture")
     integer(greeting, 1, 4)
     nul(greeting, "tck-seed")
     integer(greeting, if tls { 0x8a0b } else { 0x820b }, 2)
@@ -323,7 +323,7 @@ fn one_row(stream: TcpStream, name: String, value: String, kind: u8, sequence: i
 
 fn sentinel_peer(stream: TcpStream) -> Result[void, NetErr] {
     try command(stream, 3, SENTINEL)
-    let _end = try one_row(stream, "sentinel", "keel_sync_ok", 253, 1, false)
+    let _end = try one_row(stream, "sentinel", "kovar_sync_ok", 253, 1, false)
     return Ok(void)
 }
 
@@ -589,7 +589,7 @@ fn serve_peer(ready: Channel, mode: i64) -> Result[void, NetErr] {
     return Ok(void)
 }
 
-fn keel_vthread_entry(mode: i64, arg: i64) -> void {
+fn kovar_vthread_entry(mode: i64, arg: i64) -> void {
     let ready = Channel.from_task_arg(arg) orelse {
         fixture_fail("borrow peer channel")
         return
@@ -615,7 +615,7 @@ struct Audit {
 }
 
 fn audit() -> Audit {
-    return unsafe { Audit { bytes: keel_rt_audit_live_bytes(), handles: keel_rt_audit_live_handles() } }
+    return unsafe { Audit { bytes: kovar_rt_audit_live_bytes(), handles: kovar_rt_audit_live_handles() } }
 }
 
 fn balanced(before: Audit) -> void {
@@ -637,7 +637,7 @@ fn sentinel(client: MysqlClient) -> Result[void, MysqlError] {
     // Avoid allocating Strings here so an OOM sweep includes only operations
     // with a fallible allocation contract.
     let cell = rows.get_bytes(0, 0) orelse { return Err(test_error("missing sentinel")) }
-    let expected = "keel_sync_ok"
+    let expected = "kovar_sync_ok"
     require("same-socket sentinel length", cell.len() == expected.len)
     let mut i = 0
     while i < expected.len {
@@ -860,10 +860,10 @@ fn sweep(mgr: TaskMgr, ready: Channel) -> void {
     while point < 2048 {
         let port = launch(mgr, ready, 5)
         let before = audit()
-        unsafe { keel_rt_audit_oom_arm(point) }
+        unsafe { kovar_rt_audit_oom_arm(point) }
         let outcome = sweep_operations(port, params, blob)
-        unsafe { keel_rt_audit_oom_disarm() }
-        let hit = unsafe { keel_rt_audit_oom_hits() }
+        unsafe { kovar_rt_audit_oom_disarm() }
+        let hit = unsafe { kovar_rt_audit_oom_hits() }
         join_peer(mgr)
         balanced(before)
         outcome catch |error| {
@@ -887,8 +887,8 @@ fn require_closed[T](outcome: Result[T, MysqlError], label: String) -> void {
 }
 
 fn stale_statement(mgr: TaskMgr, ready: Channel) -> Result[void, MysqlError] {
-    unsafe { keel_mem_set_sanitize(true) }
-    defer { unsafe { keel_mem_set_sanitize(false) } }
+    unsafe { kovar_mem_set_sanitize(true) }
+    defer { unsafe { kovar_mem_set_sanitize(false) } }
     let first_port = launch(mgr, ready, 6)
     let mut first = try MysqlClient.connect("127.0.0.1", first_port, config(true, true))
     defer { first.close() catch |_| {} }
@@ -1244,14 +1244,14 @@ fn tls_abort_command(client: MysqlClient) -> Result[void, MysqlError] {
         let start = monotonic_now_ns()
         // Allocate the query, packet header, and first chunk. Fail when the
         // sender tries to allocate the next chunk after making wire progress.
-        unsafe { keel_rt_audit_oom_arm(6) }
+        unsafe { kovar_rt_audit_oom_arm(6) }
         let outcome = client.exec(sql)
-        unsafe { keel_rt_audit_oom_disarm() }
+        unsafe { kovar_rt_audit_oom_disarm() }
         let elapsed = monotonic_now_ns() - start
         outcome catch |error| {
             defer error.destroy()
             require("mid-command TLS OOM is reported", error.kind == MysqlErrorKind.OutOfMemory &&
-                (unsafe { keel_rt_audit_oom_hits() }) == 1)
+                (unsafe { kovar_rt_audit_oom_hits() }) == 1)
             require("fatal TLS cleanup is immediate", elapsed < 1000000000 && !client.is_open())
             return Ok(void)
         }
