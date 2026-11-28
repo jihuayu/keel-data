@@ -7,6 +7,14 @@ import std.text.{byte_address}
 import std.net.{NetErr}
 import std.tls.{TlsErr}
 
+pub enum MysqlCompression {
+    None,
+    Zlib,
+    Zstd,
+    // Prefer zstd, then zlib, then the uncompressed protocol.
+    Auto,
+}
+
 pub struct MysqlConfig {
     pub user: String,
     pub password: String,
@@ -14,6 +22,13 @@ pub struct MysqlConfig {
     pub client_found_rows: bool,
     pub multi_statements: bool,
     pub max_packet_bytes: i64,
+    // A key retrieved without TLS is supplied by the unauthenticated peer.
+    pub allow_public_key_retrieval: bool = false,
+    pub server_public_key_pem: String = "",
+    // An explicit algorithm requires server support.
+    pub compression: MysqlCompression = MysqlCompression.None,
+    // Requested server compression level when zstd is negotiated (1..22).
+    pub zstd_level: i64 = 3,
 }
 
 impl MysqlConfig {
@@ -23,6 +38,11 @@ impl MysqlConfig {
             multi_statements: false, max_packet_bytes: 67108864,
         }
     }
+}
+
+fn mysql_zstd_level(level: i64) -> Result[void, MysqlError] {
+    if level < 1 || level > 22 { return Err(mysql_protocol("MySQL zstd compression level must be between 1 and 22")) }
+    return Ok(void)
 }
 
 pub enum MysqlErrorKind {
@@ -111,6 +131,7 @@ fn mysql_error(kind: MysqlErrorKind, message: String) -> MysqlError {
     return MysqlError.create(kind, message)
 }
 
+fn mysql_auth_error(message: String) -> MysqlError { return mysql_error(MysqlErrorKind.Authentication, message) }
 fn mysql_protocol(message: String) -> MysqlError { return mysql_error(MysqlErrorKind.Protocol, message) }
 fn mysql_limit() -> MysqlError { return mysql_error(MysqlErrorKind.FrameTooLarge, "MySQL packet or result exceeds its limit") }
 fn mysql_memory() -> MysqlError { return mysql_error(MysqlErrorKind.OutOfMemory, "MySQL allocation failed") }

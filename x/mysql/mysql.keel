@@ -5,6 +5,7 @@ package x.mysql
 import types
 import wire
 import auth
+import rsa
 import client
 import stmt
 import session
@@ -14,3 +15,5 @@ import stream
 import dsn
 import pool
 import scan
+import zlib
+import zstd

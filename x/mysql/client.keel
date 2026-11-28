@@ -328,6 +328,7 @@ impl MysqlConn {
         let arena = self.arena
         self.discard_stream()
         self.discard_statements()
+        self.reader.drop_compressed()
         self.session.set(MysqlSession {
             wire: None, status: 0, statements: None, stmt_clock: 0, stream: None, stream_generation: 0,
             time_zone_offset: None,
@@ -400,13 +401,18 @@ impl MysqlConn {
         }
         try mysql_login_body(out, greeting, config, capabilities, wire.is_tls())
         try self.reader.send(wire, out)
-        let status = try mysql_auth_finish(self.reader, wire, greeting.plugin, config.password)
+        let status = try mysql_auth_finish(self.reader, wire, greeting, config)
+        if (capabilities & MYSQL_ZSTD_COMPRESSION) != 0 {
+            self.reader.enable_compression(MysqlCompression.Zstd)
+        } else if (capabilities & MYSQL_COMPRESS) != 0 {
+            self.reader.enable_compression(MysqlCompression.Zlib)
+        }
         self.status(status)
         return Ok(void)
     }
 
     fn command(self, wire: MysqlWire, out: ByteBuffer) -> Result[void, MysqlError] {
-        self.reader.sequence.set(0)
+        try self.reader.reset()
         return self.reader.send(wire, out)
     }
 
