@@ -208,28 +208,31 @@ struct MysqlColumn {
 }
 
 // Destroy the owner once, after the last use of borrowed strings or buffers.
+// TIMESTAMP scans use the session offset captured with this result.
 pub struct MysqlRows {
     columns: MysqlList[MysqlColumn],
     cells: MysqlList[Option[MysqlValue]],
     count: i64,
+    time_zone_offset: i32,
     result: MysqlExecResult,
 }
 
 impl MysqlRows {
-    fn create(count: i64) -> Result[MysqlRows, MysqlError] {
+    fn create(count: i64, time_zone_offset: i32) -> Result[MysqlRows, MysqlError] {
         let columns = try MysqlList[MysqlColumn].create(count)
         let cells = MysqlList[Option[MysqlValue]].create(0) catch |error| {
             columns.destroy()
             return Err(error)
         }
         return Ok(MysqlRows {
-            columns: columns, cells: cells, count: 0,
+            columns: columns, cells: cells, count: 0, time_zone_offset: time_zone_offset,
             result: MysqlExecResult { affected_rows: 0, last_insert_id: 0 },
         })
     }
 
     pub fn row_count(self) -> i64 { return self.count }
     pub fn col_count(self) -> i64 { return self.columns.len() }
+    pub fn time_zone_offset(self) -> i32 { return self.time_zone_offset }
 
     pub fn col_name(self, index: i64) -> Option[String] {
         let column = self.columns.get(index) orelse { return None }

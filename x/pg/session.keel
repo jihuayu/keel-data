@@ -14,6 +14,7 @@ import std.mem.{ArenaMgr, ArenaRef, UnsafeCell}
 import std.net.{TcpStream, NetErr}
 import std.tls.{TlsClientConfig, TlsStream, TlsErr}
 import std.task.{monotonic_now_ns}
+import std.text.{starts_with}
 
 struct PgSetting {
     name: PgOwnedText,
@@ -373,6 +374,11 @@ impl PgConn {
         self.store_setting(name, body, end + 1, stop) catch |error| {
             name.destroy()
             return Err(error)
+        }
+        let index = self.setting_index("DateStyle") orelse { return Ok(void) }
+        let setting = self.settings.get(index) orelse { return Err(pg_protocol("missing DateStyle parameter")) }
+        if !starts_with(setting.value.text, "ISO") {
+            return Err(pg_protocol("PostgreSQL DateStyle must be ISO"))
         }
         return Ok(void)
     }

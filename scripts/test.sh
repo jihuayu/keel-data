@@ -28,6 +28,10 @@ export KEEL_CACHE_DIR="$scratch/cache"
 export KEEL_LOCAL_CACHE_DIR="$scratch/local-cache"
 export KEEL_GLOBAL_CACHE_DIR="$scratch/global-cache"
 
+printf 'Building x/sql with build.keel\n'
+"$keelc_bin" build x/sql -o "$scratch/libsql.a"
+printf 'PASS x/sql native build\n'
+
 printf 'Building x/sqlite with build.keel\n'
 "$keelc_bin" build x/sqlite -o "$scratch/libsqlite.a"
 printf 'PASS x/sqlite native build\n'
@@ -44,7 +48,7 @@ run_fixture x_sqlite_prod_demo
 run_fixture x_sql_pool_demo
 run_fixture x_sql_hook_demo
 run_fixture x_obs_demo
-
+run_fixture x_sql_types_demo
 run_fixture x_driver_pools_demo
 run_fixture std_data_demo
 run_fixture x_pg_prod_demo
@@ -67,4 +71,4 @@ assert_no_matches() {
 printf '\n'
 assert_no_matches 'std.internal'
 assert_no_matches 'keel/runtime/'
-printf '\nPASS native build, 13 fixtures, and 2 source scans\n'
+printf '\nPASS 2 native builds, 13 fixtures, and 2 source scans\n'

@@ -82,6 +82,10 @@ fn pg_bound(out: ByteBuffer, sql: String, name: String, params: PgBindings) -> R
 }
 
 fn pg_pipeline_query(out: ByteBuffer, sql: String, name: String, params: PgBindings) -> Result[void, PgError] {
+    return pg_pipeline_with_format(out, sql, name, params, false)
+}
+
+fn pg_pipeline_with_format(out: ByteBuffer, sql: String, name: String, params: PgBindings, binary: bool) -> Result[void, PgError] {
     if params.len() > 65535 { return Err(pg_limit()) }
     if name == "" { try pg_parse(out, "", sql) }
     let bind = try pg_start(out, 66)
@@ -94,7 +98,9 @@ fn pg_pipeline_query(out: ByteBuffer, sql: String, name: String, params: PgBindi
         try params.encode(out, i)
         i += 1
     }
-    try pg_uint(out, 0, 2) // Text results.
+    // No formats means all text. One format applies to every result column.
+    try pg_uint(out, if binary { 1 } else { 0 }, 2)
+    if binary { try pg_uint(out, 1, 2) }
     try pg_finish(out, bind)
 
     try pg_target(out, 68, 80, "") // Describe portal.

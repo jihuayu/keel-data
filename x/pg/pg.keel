@@ -19,3 +19,4 @@ import notify
 import copy
 import dsn
 import pool
+import scan

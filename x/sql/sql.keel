@@ -3,11 +3,15 @@
 package x.sql
 
 import db_pool
+import decimal
 import dsn
 import hook
 import pool
 import pool_slots
 import retry
+import scanner
+import temporal
+import uuid
 
 import std.text.{byte_at}
 

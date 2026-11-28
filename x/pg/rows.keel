@@ -13,13 +13,33 @@ import std.encoding.{ByteString}
 struct PgColumn {
     name: PgOwnedText,
     oid: u32,
+    binary: bool,
+}
+
+enum PgCell {
+    Text(PgOwnedText),
+    Bytes(ByteBuffer),
+    Bytea(PgOwnedText, Option[ByteBuffer]),
+}
+
+impl PgCell {
+    fn destroy(self) -> void {
+        match self {
+            PgCell.Text(text) => { text.destroy() },
+            PgCell.Bytes(bytes) => { bytes.destroy() },
+            PgCell.Bytea(text, decoded) => {
+                text.destroy()
+                if let Some(bytes) = decoded { bytes.destroy() }
+            },
+        }
+    }
 }
 
 // PgRow and returned strings borrow this result. Destroy the owner after
 // their last use. get_bytes returns a separate buffer owned by its caller.
 pub struct PgRows {
     columns: Vec[PgColumn],
-    cells: Vec[Option[PgOwnedText]],
+    cells: Vec[Option[PgCell]],
     count: i64,
     tag: Option[PgOwnedText],
 }
@@ -32,7 +52,7 @@ pub struct PgRow {
 impl PgRows {
     fn create() -> Result[PgRows, PgError] {
         let columns = try pg_vec[PgColumn](0)
-        let cells = pg_vec[Option[PgOwnedText]](0) catch |error| {
+        let cells = pg_vec[Option[PgCell]](0) catch |error| {
             columns.destroy()
             return Err(error)
         }
@@ -88,7 +108,7 @@ impl PgRows {
         return PgRow { rows: self, index: index }
     }
 
-    fn cell(self, row: i64, col: i64) -> Option[Option[PgOwnedText]] {
+    fn cell(self, row: i64, col: i64) -> Option[Option[PgCell]] {
         if row < 0 || row >= self.count || col < 0 || col >= self.col_count() { return None }
         return self.cells.get(row * self.col_count() + col)
     }
@@ -97,7 +117,10 @@ impl PgRows {
 
     pub fn get_str(self, row: i64, col: i64) -> Option[String] {
         let value = (self.cell(row, col) orelse None) orelse { return None }
-        return Some(value.text)
+        return match value {
+            PgCell.Text(text) | PgCell.Bytea(text, _) => Some(text.text),
+            PgCell.Bytes(_) => None,
+        }
     }
 
     pub fn get_bytes(self, row: i64, col: i64) -> Option[ByteBuffer] {
@@ -209,10 +232,12 @@ fn pg_describe(input: ByteBuffer, columns: Option[Vec[PgColumn]]) -> Result[void
         let end = try pg_cstring_end(input, pos)
         let oid = try pg_uint_at(input, end + 7, 4)
         let format = try pg_uint_at(input, end + 17, 2)
-        if format != 0 { return Err(pg_protocol("expected text column format")) }
+        if format > 1 || (columns == None && format != 0) {
+            return Err(pg_protocol("invalid column format"))
+        }
         if let Some(values) = columns {
             let name = try pg_owned_text(input, pos, end)
-            pg_push(values, PgColumn { name: name, oid: oid }) catch |error| {
+            pg_push(values, PgColumn { name: name, oid: oid, binary: format == 1 }) catch |error| {
                 name.destroy()
                 return Err(error)
             }
@@ -237,7 +262,8 @@ fn pg_data_row(input: ByteBuffer, rows: PgRows) -> Result[void, PgError] {
             try pg_push(rows.cells, None)
         } else {
             if length < 0 || length > input.len() - pos { return Err(pg_protocol("invalid DataRow column length")) }
-            let value = try pg_owned_text(input, pos, pos + length)
+            let column = rows.columns.get(i) orelse { return Err(pg_protocol("missing PostgreSQL column")) }
+            let value = try pg_scan_cell(column, input, pos, pos + length)
             pg_push(rows.cells, Some(value)) catch |error| {
                 value.destroy()
                 return Err(error)
