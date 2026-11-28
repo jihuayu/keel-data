@@ -2,9 +2,11 @@
 
 import x.sql.{Decimal, DecimalErr, DecimalRounding, Date, Time, Timestamp, TemporalErr, Uuid, UuidErr, SqlScanner, SqlRow, SqlRowView, SqlValue, ScanErr, Null}
 import x.sqlite.{SqliteDb}
+import x.mysql.{MysqlClient, MysqlConfig, MysqlParam, MysqlRows}
 import x.pg.{PgClient, PgConfig, PgParam, PgRows}
 import std.bytes.{ByteBuffer, Bytes}
 import std.collections.{Vec}
+import std.encoding.{hex_decode}
 import std.net.{NetErr, TcpListener, TcpStream}
 import std.task.{TaskMgr, monotonic_now_ns}
 import std.text.{repeat}
@@ -504,6 +506,198 @@ fn check_pg() -> Result[void, ScanErr] {
     return Ok(void)
 }
 
+fn mysql_mock_packet(out: ByteBuffer, sequence: u8, body: ByteBuffer) -> void {
+    wire_word(out, body.len() as u64, 3, true)
+    wire_byte(out, sequence)
+    wire_append(out, body)
+}
+
+fn mysql_mock_read(peer: TcpStream, sequence: u8) -> Result[ByteBuffer, NetErr] {
+    let header = try wire_read(peer, 4)
+    defer header.destroy()
+    if header.at(3) != Some(sequence) { return Err(NetErr.IoFailed) }
+    return wire_read(peer, wire_read_word(header, 3, true))
+}
+
+fn mysql_mock_command(peer: TcpStream, opcode: u8) -> Result[void, NetErr] {
+    let body = try mysql_mock_read(peer, 0)
+    defer body.destroy()
+    if body.at(0) != Some(opcode) { return Err(NetErr.IoFailed) }
+    return Ok(void)
+}
+
+fn mysql_mock_hex(out: ByteBuffer, text: String) -> void {
+    let bytes = hex_decode(text) catch |_| { assert_msg(false, "MySQL fixture hex"); return }
+    for i in 0..bytes.len() { wire_byte(out, bytes.at(i) orelse 0) }
+}
+
+fn mysql_mock_field(out: ByteBuffer, value: String) -> void {
+    wire_byte(out, value.len as u8)
+    wire_text(out, value)
+}
+
+fn mysql_mock_columns(out: ByteBuffer, first_sequence: u8) -> void {
+    let body = wire_bytes()
+    defer body.destroy()
+    let names = ["amount", "day", "clock", "instant", "civil", "id", "missing", "flag", "count", "ratio", "text", "invalid", "id_text"]
+    let types = [246, 10, 11, 7, 12, 254, 246, 1, 8, 5, 253, 10, 253]
+    for i in 0..13 {
+        body.clear()
+        wire_word(body, 0, 4, true)
+        mysql_mock_field(body, names[i])
+        wire_byte(body, 0); wire_byte(body, 12)
+        wire_word(body, if i == 5 { 63 } else { 45 }, 2, true)
+        wire_word(body, 80, 4, true)
+        wire_byte(body, types[i] as u8)
+        wire_word(body, 0, 2, true)
+        wire_byte(body, if i == 0 || i == 2 || i == 3 || i == 4 { 6 } else { 0 })
+        wire_word(body, 0, 2, true)
+        mysql_mock_packet(out, first_sequence + i as u8, body)
+    }
+    body.clear()
+    mysql_mock_hex(body, "fe00000200")
+    mysql_mock_packet(out, first_sequence + 13, body)
+}
+
+fn mysql_mock_binary_field(out: ByteBuffer, index: i64) -> void {
+    match index {
+        0 => { mysql_mock_field(out, "-12345678901234567890123456789.123456") },
+        1 => { mysql_mock_hex(out, "04d007021d") },
+        2 => {
+            mysql_mock_hex(out, "0c00000000000c2238")
+            wire_word(out, 123456, 4, true)
+        },
+        3 => {
+            mysql_mock_hex(out, "0be807021d170102")
+            wire_word(out, 123456, 4, true)
+        },
+        4 => {
+            mysql_mock_hex(out, "0be8070301000000")
+            wire_word(out, 1, 4, true)
+        },
+        5 => { mysql_mock_hex(out, "1000112233445566778899aabbccddeeff") },
+        7 => { wire_byte(out, 1) },
+        8 => { wire_word(out, 0x8000000000000000, 8, true) },
+        9 => { wire_word(out, 0x4004000000000000, 8, true) },
+        10 => { mysql_mock_field(out, "hello") },
+        11 => { wire_byte(out, 0) },
+        12 => { mysql_mock_field(out, "00112233445566778899aabbccddeeff") },
+        _ => { assert(false) },
+    }
+}
+
+fn mysql_mock_reply(peer: TcpStream, binary: bool) -> Result[void, NetErr] {
+    let out = wire_bytes()
+    let body = wire_bytes()
+    defer out.destroy()
+    defer body.destroy()
+    wire_byte(body, 13)
+    mysql_mock_packet(out, 1, body)
+    mysql_mock_columns(out, 2)
+    body.clear()
+    if binary { mysql_mock_hex(body, "000001") } // header and the NULL bitmap for column 6
+    let texts = ["-12345678901234567890123456789.123456", "2000-02-29", "12:34:56.123456",
+        "2024-02-29 23:01:02.123456", "2024-03-01 00:00:00.000001", "", "", "1",
+        "-9223372036854775808", "2.5", "hello", "0000-00-00", "00112233445566778899aabbccddeeff"]
+    for i in 0..13 {
+        if i == 6 {
+            if !binary { wire_byte(body, 251) }
+        } else if binary {
+            mysql_mock_binary_field(body, i)
+        } else if i == 5 {
+            mysql_mock_hex(body, "1000112233445566778899aabbccddeeff")
+        } else {
+            mysql_mock_field(body, texts[i])
+        }
+    }
+    mysql_mock_packet(out, 16, body)
+    body.clear()
+    mysql_mock_hex(body, "fe00000200")
+    mysql_mock_packet(out, 17, body)
+    return wire_send(peer, out)
+}
+
+fn mysql_mock(peer: TcpStream) -> Result[void, NetErr] {
+    let out = wire_bytes()
+    let body = wire_bytes()
+    defer out.destroy()
+    defer body.destroy()
+    mysql_mock_hex(body, "0a")
+    wire_text(body, "8.4.0")
+    mysql_mock_hex(body, "0001000000")
+    wire_text(body, "12345678")
+    mysql_mock_hex(body, "00098a2d02002f001500000000000000000000")
+    wire_text(body, "abcdefghijkl"); wire_byte(body, 0)
+    wire_text(body, "mysql_native_password"); wire_byte(body, 0)
+    mysql_mock_packet(out, 0, body)
+    try wire_send(peer, out)
+    let login = try mysql_mock_read(peer, 1)
+    defer login.destroy()
+    out.clear(); body.clear()
+    mysql_mock_hex(body, "00000002000000")
+    mysql_mock_packet(out, 2, body)
+    try wire_send(peer, out)
+
+    try mysql_mock_command(peer, 3)
+    try mysql_mock_reply(peer, false)
+    try mysql_mock_command(peer, 22)
+    out.clear(); body.clear()
+    mysql_mock_hex(body, "00010000000d000000000000")
+    mysql_mock_packet(out, 1, body)
+    mysql_mock_columns(out, 2)
+    try wire_send(peer, out)
+    try mysql_mock_command(peer, 23)
+    try mysql_mock_reply(peer, true)
+    return mysql_mock_command(peer, 25)
+}
+
+fn check_mysql_rows(rows: MysqlRows) -> Result[void, ScanErr] {
+    assert(rows.row_count() == 1)
+    let row = rows.sql_row(0) orelse { return Err(ScanErr.IndexOutOfBounds) }
+    assert(row.column_count() == 13 && row.column_index("id") == Some(5))
+    assert((try row.get_decimal(0)).eq(decimal("-12345678901234567890123456789.123456")))
+    assert((try row.get_date(1)).to_string() == "2000-02-29")
+    assert((try row.get_time(2)).to_string() == "12:34:56.123456")
+    assert((try row.get_timestamp(3)).to_string() == "2024-02-29T23:01:02.123456Z")
+    assert((try row.get_timestamp(4)).to_string() == "2024-03-01T00:00:00.000001Z")
+    let id = try row.get_uuid(5)
+    assert(id.to_string() == "00112233-4455-6677-8899-aabbccddeeff" && (try row.get_uuid(12)).eq(id))
+    assert((try row.get_null_decimal(6)).is_null() && (try row.get_null_decimal(0)).valid())
+    assert(try row.get_bool(7) && try row.get_i64(8) == -9223372036854775807 - 1)
+    assert(try row.get_f64(9) == 2.5 && try row.get_string(10) == "hello")
+    assert(match row.get_date(11) { Err(ScanErr.Temporal(TemporalErr.InvalidDate)) => true, _ => false })
+    assert(match row.get_decimal(9) { Err(ScanErr.TypeMismatch) => true, _ => false })
+    assert(match row.get_uuid(13) { Err(ScanErr.IndexOutOfBounds) => true, _ => false })
+    return Ok(void)
+}
+
+fn check_mysql() -> Result[void, ScanErr] {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| { return Err(ScanErr.DriverError) }
+    defer listener.close()
+    let mgr = TaskMgr.isolated(1, 1)
+    defer mgr.destroy()
+    mgr.spawn(move || {
+        let mut peer = listener.accept() catch |_| { assert_msg(false, "accept MySQL"); return }
+        defer peer.close()
+        mysql_mock(peer) catch |_| { assert_msg(false, "MySQL wire fixture") }
+    }) catch |_| { return Err(ScanErr.DriverError) }
+    let mut client = MysqlClient.connect("127.0.0.1", listener.port, MysqlConfig.create("test", "test", ""))
+        catch |error| { error.destroy(); return Err(ScanErr.DriverError) }
+    let text = client.query("SELECT text_values") catch |error| { error.destroy(); return Err(ScanErr.DriverError) }
+    defer text.destroy()
+    try check_mysql_rows(text)
+    let mut stmt = client.prepare("SELECT binary_values") catch |error| { error.destroy(); return Err(ScanErr.DriverError) }
+    let params = Vec[MysqlParam].with_capacity(0)
+    defer params.destroy()
+    let binary = stmt.query(params) catch |error| { error.destroy(); return Err(ScanErr.DriverError) }
+    defer binary.destroy()
+    try check_mysql_rows(binary)
+    stmt.close() catch |error| { error.destroy(); return Err(ScanErr.DriverError) }
+    client.close() catch |error| { error.destroy(); return Err(ScanErr.DriverError) }
+    assert(mgr.join(monotonic_now_ns() + 5000000000))
+    return Ok(void)
+}
+
 fn main() -> i32 {
     check_decimal() catch |_| { assert_msg(false, "decimal fixture") }
     check_temporal() catch |_| { assert_msg(false, "temporal fixture") }
@@ -511,5 +705,6 @@ fn main() -> i32 {
     check_scanner() catch |_| { assert_msg(false, "scanner fixture") }
     check_sqlite() catch |_| { assert_msg(false, "SQLite scanner fixture") }
     check_pg() catch |_| { assert_msg(false, "PostgreSQL scanner fixture") }
+    check_mysql() catch |_| { assert_msg(false, "MySQL scanner fixture") }
     return 0
 }
