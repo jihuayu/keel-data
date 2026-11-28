@@ -149,8 +149,11 @@ impl AsyncProducer {
             return Err(protocol("invalid Kafka produce destination"))
         }
         let size = record_wire_size(record, 0)
-        if size > kafka_max_frame() - 61 { return Err(limit()) }
+        if self.batch_frame_cost(record.topic, 61 + size) > self.produce_frame_budget() { return Err(limit()) }
         let reserved = size + 2 * byte_len(record.topic) + 272 + record.headers.len() * 32
+        if reserved > self.config.buffer_memory_bytes {
+            return Err(protocol("Kafka record exceeds the producer buffer capacity"))
+        }
         self.admission.lock()
         defer self.admission.unlock()
         if let Some(transaction) = self.transaction { try transaction.active() }
@@ -189,7 +192,9 @@ impl AsyncProducer {
             let mut batch = entries.iter_get(index)
             if batch.topic != record.value.topic || batch.partition != record.value.partition { continue }
             let next_size = record_wire_size(record.value, batch.records.items.len())
-            if !batch.ready(monotonic_now_ns(), false) && next_size <= self.config.batch_size_bytes - batch.size {
+            let combined = batch.size + next_size
+            if !batch.ready(monotonic_now_ns(), false) && combined <= self.config.batch_size_bytes &&
+               self.batch_frame_cost(batch.topic, combined) <= self.produce_frame_budget() {
                 try batch.records.push(record)
                 batch.size += next_size
                 batch.reserved += reserved
@@ -208,6 +213,30 @@ impl AsyncProducer {
         batch.sealed = batch.size >= self.config.batch_size_bytes
         self.queue.push(batch) catch |error| { batch.destroy(); return Err(error) }
         return Ok(void)
+    }
+
+    fn produce_frame_budget(self) -> i64 {
+        let transactional_id_bytes = match self.transaction {
+            Some(transaction) => byte_len(transaction.id),
+            None => 0,
+        }
+        // Request header and length prefix, then the transactional ID, acks,
+        // timeout and topic count in the non-flexible Produce body.
+        return kafka_max_frame() - 16 - byte_len(self.pool.client_id) - 12 - transactional_id_bytes
+    }
+
+    fn batch_frame_cost(self, topic: String, batch_size: i64) -> i64 {
+        let records_size = batch_size - 61
+        let payload_bound = match self.config.compression {
+            KafkaCompression.None => records_size,
+            // Xerial header and up to ten framing bytes per literal block.
+            KafkaCompression.Snappy => records_size + 16 + ((records_size + 32767) / 32768) * 10,
+            // Covers gzip's output buffer and the LZ4 and Zstandard frame bounds.
+            _ => records_size + records_size / 16 + 256,
+        }
+        // Charge each batch for a topic header as well as its partition
+        // header. Batches for the same topic can share the topic header.
+        return 14 + byte_len(topic) + 61 + payload_bound
     }
 
     // Admissions resume after all records accepted before this call settle.
@@ -354,15 +383,21 @@ impl AsyncProducer {
         let entries = self.queue.items
         let picked = try OwnedVec[KafkaQueuedBatch].create(0)
         let mut index = 0
-        let mut bytes = 0
+        let mut remaining = self.produce_frame_budget()
         while index < entries.len() {
             let batch = entries.iter_get(index)
             let state = self.state.get()
-            let first = batch.topic == target.topic && batch.partition == target.partition
-            let cost = batch.size * 2 + byte_len(batch.topic) + 16
-            if self.partition_busy(batch) || (!first && (!batch.ready(monotonic_now_ns(), state.drain != None) ||
-               leader < 0 || leader != leader_in_metadata(metadata, batch.topic, batch.partition) ||
-               cost > kafka_max_frame() - 1024 - bytes)) {
+            let first = picked.items.is_empty()
+            if self.partition_busy(batch) ||
+               (first && (batch.topic != target.topic || batch.partition != target.partition)) ||
+               (!first && (!batch.ready(monotonic_now_ns(), state.drain != None) ||
+               leader < 0 || leader != leader_in_metadata(metadata, batch.topic, batch.partition))) {
+                index += 1
+                continue
+            }
+            let cost = self.batch_frame_cost(batch.topic, batch.size)
+            if cost > remaining {
+                if first { picked.items.destroy(); return Err(limit()) }
                 index += 1
                 continue
             }
@@ -374,7 +409,7 @@ impl AsyncProducer {
             let _removed = entries.remove(index)
             self.active.items.push(batch)
             picked.items.push(batch)
-            bytes += cost
+            remaining -= cost
         }
         let mut state = self.state.get()
         state.jobs += 1

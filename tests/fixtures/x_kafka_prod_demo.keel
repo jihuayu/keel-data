@@ -1077,15 +1077,21 @@ fn produce_records(producer: AsyncProducer, mock: KafkaProdMock) -> Result[void,
     let headers = Vec[KafkaHeader].create()
     defer headers.destroy()
     let record = KafkaProduceRecord { topic: "events", partition: 0, key: None, value: Some(value), headers: headers }
+    try check_produce_frame_limit(producer, record)
     let first = try producer.send(record)
     defer first.destroy()
     let large = Bytes.owned_with_capacity(512) catch |_| { return Err(KafkaError { kind: KafkaErrorKind.OutOfMemory, code: 0, message: "test allocation" }) }
     defer large.destroy()
-    for index in 0..512 { large.push_byte(1) catch |_| { require(false, "build oversized input") } }
+    large.set_len(512)
     let mut oversize = record
     oversize.value = Some(large)
     match producer.send(oversize) {
-        Ok(future) => { future.destroy(); require(false, "buffer backpressure") },
+        Ok(future) => { future.destroy(); require(false, "single record exceeds the total buffer capacity") },
+        Err(error) => { require(error.kind == KafkaErrorKind.Protocol, "permanently oversized record returns a nonretryable error") },
+    }
+    large.set_len(350)
+    match producer.send(oversize) {
+        Ok(future) => { future.destroy(); require(false, "pending record fills the buffer") },
         Err(error) => { require(error.kind == KafkaErrorKind.Busy, "buffer full returns Busy") },
     }
     let second = try producer.send(record)
@@ -1104,6 +1110,22 @@ fn produce_records(producer: AsyncProducer, mock: KafkaProdMock) -> Result[void,
     try expect_delivery(flushed, 103)
     let abandoned = try producer.send(record)
     abandoned.destroy()
+    return Ok(void)
+}
+
+fn check_produce_frame_limit(producer: AsyncProducer, sample: KafkaProduceRecord) -> Result[void, KafkaError] {
+    let size = 67108864 - 80
+    let value = Bytes.owned_with_capacity(size) catch |_| {
+        return Err(KafkaError { kind: KafkaErrorKind.OutOfMemory, code: 0, message: "allocate frame limit test record" })
+    }
+    defer value.destroy()
+    value.set_len(size)
+    let mut record = sample
+    record.value = Some(value)
+    match producer.send(record) {
+        Ok(future) => { future.destroy(); require(false, "Produce frame overhead must be accounted for at admission") },
+        Err(error) => { require(error.kind == KafkaErrorKind.FrameTooLarge, "payload leaves too little room for Produce framing") },
+    }
     return Ok(void)
 }
 
