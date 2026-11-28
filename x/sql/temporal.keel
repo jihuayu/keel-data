@@ -241,6 +241,44 @@ fn temporal_leap_second(seconds: i64) -> bool {
     return false
 }
 
+fn timestamp_parse_expanded(text: String) -> Result[Timestamp, TemporalErr] {
+    let mut split = 0
+    while split < text.len {
+        let ch = byte_at(text, split)
+        if ch == 84 || ch == 116 { break }
+        split += 1
+    }
+    if split == text.len { return Err(TemporalErr.InvalidSyntax) }
+    let date = Date.parse(byte_slice(text, 0, split)) catch |error| { return Err(error) }
+    let leap_second = split + 8 < text.len && byte_at(text, split + 7) == 54 && byte_at(text, split + 8) == 48
+    let ordinary = if leap_second {
+        byte_slice(text, 0, split + 7) ++ "59" ++ byte_slice(text, split + 9, text.len)
+    } else {
+        text
+    }
+    // Keep strict RFC 3339 validation for the time, fraction, and offset.
+    // The surrogate year has the same leap status so February 29 stays valid.
+    let surrogate = if Date.is_leap_year(date.year()) { 2000 } else { 2001 }
+    let normalized = temporal_pad(surrogate, 4) ++ "-" ++ temporal_pad(date.month(), 2) ++ "-" ++
+        temporal_pad(date.day(), 2) ++ byte_slice(ordinary, split, ordinary.len)
+    let civil = DateTime.parse_rfc3339(normalized) catch |error| {
+        return Err(match error {
+            TimeErr.InvalidDate => TemporalErr.InvalidDate,
+            TimeErr.InvalidTime => TemporalErr.InvalidTime,
+            TimeErr.InvalidOffset => TemporalErr.InvalidOffset,
+            _ => TemporalErr.InvalidSyntax,
+        })
+    }
+    let offset: Option[i32] = if ends_with(text, "-00:00") { None } else { Some(civil.offset_minutes as i32 * 60) }
+    let clock = try Time.create(civil.hour, civil.minute, civil.second, civil.nanosecond)
+    let stamp = try Timestamp.from_date_time(date, clock, offset)
+    if leap_second && !temporal_leap_second(stamp.epoch_seconds) { return Err(TemporalErr.InvalidTime) }
+    return Ok(Timestamp {
+        epoch_seconds: stamp.epoch_seconds, nanosecond: stamp.nanosecond,
+        offset_seconds: stamp.offset_seconds, leap_second: leap_second,
+    })
+}
+
 fn temporal_offset(offset: i32) -> bool {
     return offset > -86400 && offset < 86400 && offset % 60 == 0
 }
@@ -271,6 +309,9 @@ impl Timestamp {
     }
 
     pub fn parse(text: String) -> Result[Timestamp, TemporalErr] {
+        if text.len > 0 && (byte_at(text, 0) == 43 || byte_at(text, 0) == 45) {
+            return timestamp_parse_expanded(text)
+        }
         // Reuse the ordinary RFC 3339 parser and validate :60 at the
         // resulting UTC instant, after applying the local offset.
         let leap_second = byte_at(text, 17) == 54 && byte_at(text, 18) == 48

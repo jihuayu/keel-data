@@ -137,6 +137,19 @@ fn check_temporal() -> Result[void, TemporalErr] {
     let latest = try Timestamp.from_unix_seconds(maximum).with_offset(1439 * 60)
     assert((try Timestamp.from_date_time(earliest.date(), earliest.time(), earliest.offset_seconds())).eq(earliest))
     assert((try Timestamp.from_date_time(latest.date(), latest.time(), latest.offset_seconds())).eq(latest))
+
+    let year_10000 = Timestamp.from_unix_seconds(253402300800)
+    assert(year_10000.to_string() == "+10000-01-01T00:00:00Z")
+    assert((try Timestamp.parse(year_10000.to_string())).eq(year_10000))
+    let expanded = try Timestamp.parse("+10000-02-29T23:59:59.123456789+08:00")
+    assert(expanded.to_string() == "+10000-02-29T23:59:59.123456789+08:00")
+    assert((try Timestamp.parse(expanded.to_string())).eq(expanded))
+    let negative = try Timestamp.parse("-0001-12-31T23:59:59.999999999-05:30")
+    assert(negative.date().year() == -1)
+    assert(negative.to_string() == "-0001-12-31T23:59:59.999999999-05:30")
+    assert((try Timestamp.parse(negative.to_string())).eq(negative))
+    assert(match Timestamp.parse("+10000-02-30T00:00:00Z") { Err(TemporalErr.InvalidDate) => true, _ => false })
+    assert(match Timestamp.parse("-0001-01-01 00:00:00Z") { Err(TemporalErr.InvalidSyntax) => true, _ => false })
     return Ok(void)
 }
 
