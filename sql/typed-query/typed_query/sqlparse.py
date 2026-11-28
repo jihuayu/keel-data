@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import re
-from typing import Any, Iterable
+from typing import Iterable
 
 from ._json import ContractError, require
 
@@ -48,6 +48,7 @@ class SqlAnalysis:
     bindings: tuple[tuple[str, str] | None, ...]
     insert_table: str | None = None
     insert_columns: tuple[str, ...] = ()
+    limit_parameter: int | None = None
 
 
 RESERVED = frozenset(
@@ -74,6 +75,8 @@ RESERVED = frozenset(
         "first",
         "from",
         "full",
+        "group",
+        "having",
         "group",
         "having",
         "ilike",
@@ -299,11 +302,15 @@ def _is_keyword(token: Token, *names: str) -> bool:
     return token.kind == "ident" and not token.quoted and token.normalized in names
 
 
+def _is_operator(token: Token, *values: str) -> bool:
+    return token.kind == "operator" and token.value in values
+
+
 def _strip_terminator(tokens: list[Token]) -> list[Token]:
     while tokens and tokens[-1].kind == "operator" and tokens[-1].value == ";":
         tokens = tokens[:-1]
     require(
-        all(token.value != ";" for token in tokens),
+        not any(_is_operator(token, ";") for token in tokens),
         "SQL: multiple statements are not permitted",
     )
     return tokens
@@ -321,9 +328,9 @@ def _top_level_keyword(
         token = tokens[index]
         if depth == 0 and token.kind == "ident" and not token.quoted and token.normalized in words:
             return index
-        if token.value == "(":
+        if _is_operator(token, "("):
             depth += 1
-        elif token.value == ")":
+        elif _is_operator(token, ")"):
             depth -= 1
             require(depth >= 0, "SQL: unmatched closing parenthesis")
     require(depth == 0, "SQL: unmatched opening parenthesis")
@@ -335,13 +342,13 @@ def _split_ranges(tokens: list[Token], start: int, end: int) -> list[tuple[int, 
     depth = 0
     item_start = start
     for index in range(start, end):
-        value = tokens[index].value
-        if value == "(":
+        token = tokens[index]
+        if _is_operator(token, "("):
             depth += 1
-        elif value == ")":
+        elif _is_operator(token, ")"):
             depth -= 1
             require(depth >= 0, "SQL: unmatched closing parenthesis")
-        elif value == "," and depth == 0:
+        elif depth == 0 and _is_operator(token, ","):
             require(index > item_start, "SQL: empty list item")
             ranges.append((item_start, index))
             item_start = index + 1
@@ -355,7 +362,7 @@ def _parse_name(tokens: list[Token], cursor: int) -> tuple[list[str], int]:
     require(cursor < len(tokens) and tokens[cursor].kind == "ident", f"SQL: expected identifier at token {cursor}")
     parts = [tokens[cursor].normalized]
     cursor += 1
-    while cursor + 1 < len(tokens) and tokens[cursor].value == "." and tokens[cursor + 1].kind == "ident":
+    while cursor + 1 < len(tokens) and _is_operator(tokens[cursor], ".") and tokens[cursor + 1].kind == "ident":
         parts.append(tokens[cursor + 1].normalized)
         cursor += 2
     require(len(parts) <= 3, f"SQL: qualified name has too many components: {'.'.join(parts)}")
@@ -394,7 +401,7 @@ def _join_start(tokens: list[Token], cursor: int) -> bool:
     if cursor >= len(tokens):
         return False
     token = tokens[cursor]
-    if token.value == ",":
+    if _is_operator(token, ","):
         return True
     return _is_keyword(token, "join", "left", "right", "full", "inner", "cross")
 
@@ -422,24 +429,29 @@ def _parse_from(
     start: int,
     end: int,
     dialect: str,
-) -> tuple[tuple[Relation, ...], set[int]]:
+) -> tuple[tuple[Relation, ...], set[int], list[tuple[int, int, tuple[Relation, ...]]]]:
     cursor = start
     skip: set[int] = set()
     relations: list[Relation] = []
+    predicates: list[tuple[int, int, tuple[Relation, ...]]] = []
     first, cursor = _parse_relation(tokens, cursor, outer=False, skip=skip)
     relations.append(first)
     while cursor < end:
+        condition_start = cursor
         depth = 0
         while cursor < end:
             if depth == 0 and _join_start(tokens, cursor):
                 break
-            if tokens[cursor].value == "(":
+            if _is_operator(tokens[cursor], "("):
                 depth += 1
-            elif tokens[cursor].value == ")":
+            elif _is_operator(tokens[cursor], ")"):
                 depth -= 1
                 require(depth >= 0, "SQL: unmatched closing parenthesis in FROM")
             cursor += 1
         require(depth == 0, "SQL: unmatched parenthesis in FROM")
+        if _is_keyword(tokens[condition_start], "on"):
+            predicates.append((condition_start + 1, cursor, tuple(relations)))
+            skip.update(range(condition_start, cursor))
         if cursor >= end:
             break
         if tokens[cursor].value == ",":
@@ -474,7 +486,7 @@ def _parse_from(
     for relation in relations:
         require(relation.alias not in aliases, f"SQL: duplicate table alias {relation.alias}")
         aliases.add(relation.alias)
-    return tuple(relations), skip
+    return tuple(relations), skip, predicates
 
 
 def _resolve_relation(
@@ -510,7 +522,8 @@ def _resolve_column_parts(
             or parts[0] in columns_by_table[relation.table]
         ]
         if unique_unqualified:
-            require(len(matches) == 1, f"{path}: unqualified column is missing or ambiguous")
+            require(matches, f"{path}: unknown column {parts[0]!r}")
+            require(len(matches) == 1, f"{path}: unqualified column {parts[0]!r} is ambiguous")
             return matches[0]
         require(len(relations) == 1, f"{path}: unqualified column in a multi-table query")
         relation = relations[0]
@@ -556,125 +569,126 @@ def _column_ref(
     )
 
 
-_COMPARISONS = frozenset({"=", "!=", "<>", "<", "<=", ">", ">="})
-_WORD_COMPARISONS = frozenset({"like", "ilike"})
+_COMPARISONS = ("=", "!=", "<>", "<", "<=", ">", ">=")
+_Operand = Token | tuple[str, str] | None
 
 
-def _parts_before(tokens: list[Token], end: int) -> list[str] | None:
-    index = end - 1
-    if index < 0 or tokens[index].kind != "ident":
-        return None
-    parts = [tokens[index].normalized]
-    index -= 1
-    while index >= 1 and tokens[index].value == "." and tokens[index - 1].kind == "ident":
-        parts.insert(0, tokens[index - 1].normalized)
-        index -= 2
-    return parts if len(parts) <= 3 else None
+class _Predicate:
+    """Parse scalar predicates and collect their input columns and bindings."""
 
+    def __init__(
+        self,
+        tokens: list[Token],
+        relations: tuple[Relation, ...],
+        columns_by_table: dict[str, set[str]],
+        dialect: str,
+        clause: str,
+    ) -> None:
+        self.tokens = tokens
+        self.relations = relations
+        self.columns_by_table = columns_by_table
+        self.dialect = dialect
+        self.path = f"SQL {clause}"
+        self.cursor = 0
+        self.refs: set[tuple[str, str]] = set()
+        self.bindings: dict[int, tuple[str, str]] = {}
 
-def _parts_after(tokens: list[Token], start: int) -> list[str] | None:
-    index = start
-    if index >= len(tokens) or tokens[index].kind != "ident":
-        return None
-    parts = [tokens[index].normalized]
-    index += 1
-    while index + 1 < len(tokens) and tokens[index].value == "." and tokens[index + 1].kind == "ident":
-        parts.append(tokens[index + 1].normalized)
-        index += 2
-    return parts if len(parts) <= 3 else None
+    def _keyword(self, *names: str) -> bool:
+        if self.cursor < len(self.tokens) and _is_keyword(self.tokens[self.cursor], *names):
+            self.cursor += 1
+            return True
+        return False
 
+    def _operator(self, *values: str) -> bool:
+        if self.cursor < len(self.tokens) and _is_operator(self.tokens[self.cursor], *values):
+            self.cursor += 1
+            return True
+        return False
 
-def _in_list_parts(tokens: list[Token], closing_index: int) -> list[str] | None:
-    index = closing_index
-    depth = 0
-    while index >= 0:
-        value = tokens[index].value
-        if value == ")":
-            depth += 1
-        elif value == "(":
-            if depth == 0:
-                in_index = index - 1
-                if in_index >= 0 and _is_keyword(tokens[in_index], "in"):
-                    start = in_index
-                    if in_index >= 1 and _is_keyword(tokens[in_index - 1], "not"):
-                        start -= 1
-                    return _parts_before(tokens, start)
-                return None
-            depth -= 1
-        index -= 1
-    return None
+    def _operand(self) -> _Operand:
+        require(self.cursor < len(self.tokens), f"{self.path}: expected predicate operand")
+        signed = self._operator("+", "-")
+        require(self.cursor < len(self.tokens), f"{self.path}: expected predicate operand")
+        token = self.tokens[self.cursor]
+        if token.kind == "number":
+            require(
+                re.fullmatch(r"[0-9]+(?:\.[0-9]*)?", token.value) is not None,
+                f"{self.path}: invalid numeric literal",
+            )
+            self.cursor += 1
+            return None
+        require(not signed, f"{self.path}: expected numeric literal after sign")
+        if token.kind in {"placeholder", "string"}:
+            self.cursor += 1
+            return token if token.kind == "placeholder" else None
+        if self._keyword("null", "true", "false"):
+            return None
+        require(
+            token.kind == "ident" and (token.quoted or token.normalized not in RESERVED),
+            f"{self.path}: expected predicate operand",
+        )
+        parts, self.cursor = _parse_name(self.tokens, self.cursor)
+        relation, column = _resolve_column_parts(
+            parts, self.relations, self.columns_by_table, self.path, unique_unqualified=True,
+        )
+        ref = (relation.table, column)
+        self.refs.add(ref)
+        return ref
 
+    def _bind(self, left: _Operand, right: _Operand) -> None:
+        if isinstance(left, tuple) and isinstance(right, Token):
+            parameter, ref = right, left
+        elif isinstance(left, Token) and isinstance(right, tuple):
+            parameter, ref = left, right
+        else:
+            return
+        previous = self.bindings.setdefault(parameter.start, ref)
+        require(previous == ref, f"{self.path}: parameter compares against different columns")
 
-def _binding_for_placeholder(
-    tokens: list[Token],
-    index: int,
-    relations: tuple[Relation, ...],
-    columns_by_table: dict[str, set[str]],
-) -> tuple[str, str] | None:
-    previous = index - 1
-    if previous >= 0:
-        token = tokens[previous]
-        if token.value in _COMPARISONS or (
-            token.kind == "ident" and not token.quoted and token.normalized in _WORD_COMPARISONS
-        ):
-            operator_index = previous
-            if (
-                token.kind == "ident"
-                and operator_index >= 1
-                and _is_keyword(tokens[operator_index - 1], "not")
-            ):
-                operator_index -= 1
-            parts = _parts_before(tokens, operator_index)
-            if parts is not None:
-                relation, column = _resolve_column_parts(
-                    parts,
-                    relations,
-                    columns_by_table,
-                    "SQL parameter binding",
-                    unique_unqualified=True,
-                )
-                return relation.table, column
-        if token.value in {"(", ","}:
-            parts = _in_list_parts(tokens, previous)
-            if parts is not None:
-                relation, column = _resolve_column_parts(
-                    parts,
-                    relations,
-                    columns_by_table,
-                    "SQL parameter binding",
-                    unique_unqualified=True,
-                )
-                return relation.table, column
+    def _comparison(self) -> None:
+        boolean_literal = self.cursor < len(self.tokens) and _is_keyword(
+            self.tokens[self.cursor], "true", "false",
+        )
+        left = self._operand()
+        if self._operator(*_COMPARISONS):
+            self._bind(left, self._operand())
+            return
+        if self._keyword("is"):
+            self._keyword("not")
+            require(self._keyword("null", "true", "false"), f"{self.path}: invalid IS predicate")
+            return
 
-    following = index + 1
-    if following < len(tokens):
-        token = tokens[following]
-        if token.value in _COMPARISONS or (
-            token.kind == "ident" and not token.quoted and token.normalized in _WORD_COMPARISONS
-        ):
-            parts = _parts_after(tokens, following + 1)
-            if parts is not None:
-                relation, column = _resolve_column_parts(
-                    parts,
-                    relations,
-                    columns_by_table,
-                    "SQL parameter binding",
-                    unique_unqualified=True,
-                )
-                return relation.table, column
-    return None
+        negated = self._keyword("not")
+        if self._keyword("in"):
+            require(self._operator("("), f"{self.path}: expected IN list")
+            self._bind(left, self._operand())
+            while self._operator(","):
+                self._bind(left, self._operand())
+            require(self._operator(")"), f"{self.path}: expected closing parenthesis after IN list")
+        elif self._keyword("between"):
+            self._bind(left, self._operand())
+            require(self._keyword("and"), f"{self.path}: expected AND in BETWEEN predicate")
+            self._bind(left, self._operand())
+        elif self._keyword("like") or (self.dialect == "postgresql" and self._keyword("ilike")):
+            self._bind(left, self._operand())
+        else:
+            require(boolean_literal and not negated, f"{self.path}: expected predicate comparison")
 
-
-def _select_bindings(
-    tokens: list[Token],
-    relations: tuple[Relation, ...],
-    columns_by_table: dict[str, set[str]],
-) -> tuple[tuple[str, str] | None, ...]:
-    return tuple(
-        _binding_for_placeholder(tokens, index, relations, columns_by_table)
-        for index, token in enumerate(tokens)
-        if token.kind == "placeholder"
-    )
+    def parse(self) -> None:
+        depth = 0
+        while True:
+            while self._keyword("not") or self._operator("("):
+                if _is_operator(self.tokens[self.cursor - 1], "("):
+                    depth += 1
+            self._comparison()
+            while depth and self._operator(")"):
+                depth -= 1
+            if not self._keyword("and", "or"):
+                break
+        require(
+            depth == 0 and self.cursor == len(self.tokens),
+            f"{self.path}: unexpected text after predicate",
+        )
 
 
 def _parse_projections(
@@ -743,9 +757,9 @@ def _collect_refs(
     relations: tuple[Relation, ...],
     columns_by_table: dict[str, set[str]],
     output_names: set[str],
-    projection_refs: set[tuple[str, str]],
+    order_by: range,
 ) -> set[tuple[str, str]]:
-    refs = set(projection_refs)
+    refs: set[tuple[str, str]] = set()
     alias_by_name: dict[str, Relation] = {}
     for relation in relations:
         alias_by_name[relation.alias] = relation
@@ -777,7 +791,7 @@ def _collect_refs(
             continue
         if index + 1 < len(tokens) and tokens[index + 1].value == "(":
             continue
-        if token.normalized in output_names or token.normalized in alias_by_name:
+        if index in order_by and token.normalized in output_names:
             continue
         matches: list[tuple[str, str]] = []
         for relation in relations:
@@ -815,24 +829,10 @@ def _analyze_select(
         projection_start += 1
     require(projection_start < from_index, "SQL: SELECT requires an explicit projection")
 
-    clause = _top_level_keyword(
-        tokens,
-        {
-            "where",
-            "group",
-            "having",
-            "order",
-            "limit",
-            "offset",
-            "union",
-            "except",
-            "intersect",
-            "returning",
-        },
-        from_index + 1,
-    )
-    from_end = len(tokens) if clause is None else clause
-    relations, relation_skip = _parse_from(tokens, from_index + 1, from_end, dialect)
+    clause_names = {"where", "group", "having", "order", "limit", "offset", "returning"}
+    clause_start = _top_level_keyword(tokens, clause_names, from_index + 1)
+    from_end = len(tokens) if clause_start is None else clause_start
+    relations, relation_skip, join_predicates = _parse_from(tokens, from_index + 1, from_end, dialect)
     projections = _parse_projections(
         tokens,
         projection_start,
@@ -840,21 +840,49 @@ def _analyze_select(
         relations,
         columns_by_table,
     )
-    projection_refs = {
+    refs = {
         (projection.source_table, projection.source_column) for projection in projections
     }
     output_names = {projection.output_name for projection in projections}
     skip = set(range(projection_start, from_index)) | relation_skip
-    refs = _collect_refs(
-        tokens,
-        skip,
-        relations,
-        columns_by_table,
-        output_names,
-        projection_refs,
-    )
+    predicates = [
+        _Predicate(tokens[start:end], scope, columns_by_table, dialect, "JOIN ON")
+        for start, end, scope in join_predicates
+    ]
+    order_by = range(0)
+    limit_token = None
+    seen_clauses: set[str] = set()
+    while clause_start is not None:
+        name = tokens[clause_start].normalized
+        require(name not in seen_clauses, f"SQL: duplicate {name.upper()} clause")
+        seen_clauses.add(name)
+        start = clause_start + 1
+        clause_start = _top_level_keyword(tokens, clause_names, start)
+        end = len(tokens) if clause_start is None else clause_start
+        if name in {"where", "having"}:
+            predicates.append(_Predicate(tokens[start:end], relations, columns_by_table, dialect, name.upper()))
+            skip.update(range(start - 1, end))
+        elif name == "order":
+            order_by = range(start, end)
+        elif name == "limit":
+            require(end - start == 1, "SQL LIMIT: expected a row count")
+            token = tokens[start]
+            if token.kind == "placeholder":
+                limit_token = token
+            else:
+                require(
+                    (token.kind == "number" and re.fullmatch(r"[0-9]+", token.value) is not None)
+                    or (dialect == "postgresql" and _is_keyword(token, "all")),
+                    "SQL LIMIT: expected an integer row count",
+                )
+
+    parameter_refs: dict[int, tuple[str, str]] = {}
+    for predicate in predicates:
+        predicate.parse()
+        refs.update(predicate.refs)
+        parameter_refs.update(predicate.bindings)
+    refs.update(_collect_refs(tokens, skip, relations, columns_by_table, output_names, order_by))
     placeholders = tuple(token for token in tokens if token.kind == "placeholder")
-    bindings = _select_bindings(tokens, relations, columns_by_table)
     return SqlAnalysis(
         dialect=dialect,
         sql=sql,
@@ -864,7 +892,8 @@ def _analyze_select(
         refs=frozenset(refs),
         outer_tables=frozenset(relation.table for relation in relations if relation.outer),
         placeholders=placeholders,
-        bindings=bindings,
+        bindings=tuple(parameter_refs.get(token.start) for token in placeholders),
+        limit_parameter=placeholders.index(limit_token) if limit_token is not None else None,
     )
 
 
@@ -880,15 +909,15 @@ def _analyze_insert(
     parts, cursor = _parse_name(tokens, cursor)
     table = parts[-1]
     require(
-        cursor < len(tokens) and tokens[cursor].value == "(",
+        cursor < len(tokens) and _is_operator(tokens[cursor], "("),
         "SQL: INSERT requires an explicit target column list",
     )
     closing = None
     depth = 0
     for index in range(cursor, len(tokens)):
-        if tokens[index].value == "(":
+        if _is_operator(tokens[index], "("):
             depth += 1
-        elif tokens[index].value == ")":
+        elif _is_operator(tokens[index], ")"):
             depth -= 1
             if depth == 0:
                 closing = index
@@ -906,14 +935,17 @@ def _analyze_insert(
     )
     cursor += 1
     value_bindings: dict[int, tuple[str, str]] = {}
-    while cursor < len(tokens):
-        require(tokens[cursor].value == "(", "SQL: expected INSERT values tuple")
+    while True:
+        require(
+            cursor < len(tokens) and _is_operator(tokens[cursor], "("),
+            "SQL: expected INSERT values tuple",
+        )
         depth = 0
         closing = None
         for index in range(cursor, len(tokens)):
-            if tokens[index].value == "(":
+            if _is_operator(tokens[index], "("):
                 depth += 1
-            elif tokens[index].value == ")":
+            elif _is_operator(tokens[index], ")"):
                 depth -= 1
                 if depth == 0:
                     closing = index
@@ -925,7 +957,7 @@ def _analyze_insert(
             if end - start == 1 and tokens[start].kind == "placeholder":
                 value_bindings[tokens[start].start] = (table, columns[value_index])
         cursor = closing + 1
-        if cursor < len(tokens) and tokens[cursor].value == ",":
+        if cursor < len(tokens) and _is_operator(tokens[cursor], ","):
             cursor += 1
             continue
         break

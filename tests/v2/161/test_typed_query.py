@@ -8,7 +8,10 @@ from decimal import Decimal
 import json
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 
 
@@ -26,6 +29,8 @@ from typed_query import (
     apply_mutation,
     canonical_json,
     check_drift,
+    decode,
+    encode,
     load_dialect_matrix,
     load_drift_cases,
     load_json,
@@ -331,7 +336,7 @@ class TypedQueryContractTests(unittest.TestCase):
             {"a": 1, "z": "é"},
         )
         self.assert_contract_error(
-            lambda: self.matrix.encode("sqlite", json_type, '{"x":NaN}'),
+            lambda: self.matrix.encode("sqlite", json_type, '{"x":NaN}', serialized_json=True),
             "constant",
         )
         self.assert_contract_error(
@@ -347,6 +352,27 @@ class TypedQueryContractTests(unittest.TestCase):
             self.matrix.decode("postgresql", {"kind": "date"}, "2024-02-29"),
             date(2024, 2, 29),
         )
+
+    def test_json_strings_round_trip_and_serialized_documents_are_explicit(self):
+        json_type = sample_type("json")
+        for dialect in self.matrix.dialects:
+            for scalar in ("true", "null", "123", "[1]", '{"a":1}', "桨", ""):
+                with self.subTest(dialect=dialect, scalar=scalar):
+                    source = json.dumps(scalar, ensure_ascii=False)
+                    decoded = decode(dialect, json_type, source, matrix=self.matrix)
+                    self.assertEqual(decoded, scalar)
+                    self.assertEqual(encode(dialect, json_type, decoded, matrix=self.matrix), source)
+            self.assertEqual(
+                encode(
+                    dialect, json_type, b' { "z": 1, "a": 2 } ',
+                    serialized_json=True, matrix=self.matrix,
+                ),
+                '{"a":2,"z":1}',
+            )
+            self.assertEqual(
+                self.matrix.encode(dialect, json_type, "null", serialized_json=True),
+                "null",
+            )
 
     def test_every_portable_type_round_trips_across_dialects(self):
         values = {
@@ -535,6 +561,69 @@ class TypedQueryContractTests(unittest.TestCase):
             "declared columns",
         )
 
+    def test_where_input_column_hidden_by_result_alias_is_tracked_for_drift(self):
+        value = copy.deepcopy(self.raw_queries)
+        query = self.query_by_id(value, "accounts.lookup")
+        self.adapt_sql(
+            query,
+            "SELECT id, email, display_name AS metadata, balance, created_at "
+            "FROM accounts WHERE email = $1 AND metadata IS NULL",
+        )
+        query["result"][2]["name"] = "metadata"
+        error = self.assert_contract_error(
+            lambda: validate_query_matrix(value, self.snapshots, self.matrix),
+            "declared columns",
+        )
+        self.assertIn("('accounts', 'metadata')", str(error))
+
+        query["reads"].append({"table": "accounts", "column": "metadata"})
+        validated = validate_query_matrix(value, self.snapshots, self.matrix)
+        case = next(
+            item for item in self.drift_fixture["cases"]
+            if item["id"] == "safe-drop-unreferenced-column"
+        )
+        base = self.snapshots["postgresql"]
+        candidate = mutated_snapshot(base, case["mutations"])
+        result = check_drift(base, candidate, validated, self.matrix)
+        self.assertEqual(result["decision"], "reject")
+        self.assertEqual(result["affected_queries"], ["accounts.lookup"])
+        self.assertEqual(result["reasons"], [{
+            "query": "accounts.lookup",
+            "code": "column_missing",
+            "table": "accounts",
+            "column": "metadata",
+        }])
+
+    def test_predicate_grammar_requires_a_complete_where_or_join_condition(self):
+        value = copy.deepcopy(self.raw_queries)
+        query = self.query_by_id(value, "accounts.lookup")
+        prefix = "SELECT id, email, display_name, balance, created_at FROM accounts WHERE "
+        for predicate in ("", "email = $1 AND", "email = $1 OR NOT", "email = $1 AND email =",
+                          "email = $1 email IS NULL", "email IN ($1,)"):
+            with self.subTest(predicate=predicate):
+                self.adapt_sql(query, prefix + predicate)
+                self.assert_contract_error(
+                    lambda: validate_query_matrix(value, self.snapshots, self.matrix),
+                    "SQL WHERE",
+                )
+
+        query["result"][2]["name"] = "public_name"
+        self.adapt_sql(
+            query,
+            prefix.replace("display_name", "display_name AS public_name")
+            + "(email IN ($1, 'sample') AND NOT (display_name IS NULL OR display_name LIKE '(')) "
+            "ORDER BY public_name",
+        )
+        validate_query_matrix(value, self.snapshots, self.matrix)
+
+        joined_query = self.query_by_id(value, "accounts.orders")
+        sql = joined_query["dialects"]["postgresql"]["sql"]
+        self.adapt_sql(joined_query, sql.replace("a.id WHERE", "a.id AND WHERE"))
+        self.assert_contract_error(
+            lambda: validate_query_matrix(value, self.snapshots, self.matrix),
+            "SQL JOIN ON",
+        )
+
     def test_outer_join_nullability_widens_nonnull_base_columns(self):
         def make_result_nullable_false(value):
             query = self.query_by_id(value, "accounts.orders")
@@ -696,6 +785,18 @@ class TypedQueryContractTests(unittest.TestCase):
             "type differs",
         )
 
+    def test_limit_parameter_must_be_a_non_nullable_integer(self):
+        value = copy.deepcopy(self.raw_queries)
+        page_size = self.query_by_id(value, "orders.page")["parameters"][1]
+        for kind, nullable in (("bytes", False), ("integer", True)):
+            with self.subTest(kind=kind, nullable=nullable):
+                page_size["type"] = sample_type(kind)
+                page_size["nullable"] = nullable
+                self.assert_contract_error(
+                    lambda: validate_query_matrix(value, self.snapshots, self.matrix),
+                    "LIMIT parameter page_size",
+                )
+
     def test_insert_requires_an_explicit_target_column_list(self):
         def remove_columns(value):
             spec = self.query_by_id(value, "audit.record")["dialects"]["postgresql"]
@@ -713,6 +814,22 @@ class TypedQueryContractTests(unittest.TestCase):
             ),
             "target column list",
         )
+
+    def test_each_insert_values_separator_requires_a_complete_tuple(self):
+        value = copy.deepcopy(self.raw_queries)
+        query = self.query_by_id(value, "audit.record")
+        sql = query["dialects"]["postgresql"]["sql"]
+        second_tuple = "(1, '275c71fa-a501-4a53-aa0f-a66c1b774127', 'created', NULL, '2024-01-01')"
+        self.adapt_sql(query, sql + ", " + second_tuple)
+        validate_query_matrix(value, self.snapshots, self.matrix)
+
+        for suffix in (",", ",;", ", " + second_tuple + ","):
+            with self.subTest(suffix=suffix):
+                self.adapt_sql(query, sql + suffix)
+                self.assert_contract_error(
+                    lambda: validate_query_matrix(value, self.snapshots, self.matrix),
+                    "expected INSERT values tuple",
+                )
 
     def test_drift_accepts_unreferenced_changes_and_rejects_database_identity(self):
         base = self.snapshots["postgresql"]
@@ -814,6 +931,31 @@ class TypedQueryContractTests(unittest.TestCase):
         self.assertEqual(summary["queries"], 4)
         self.assertEqual(summary["drift_cases"], 12)
         self.assertEqual(summary["drift_decisions"], {"accept": 4, "reject": 8})
+
+    def test_cli_returns_json_for_malformed_query_enums(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            shutil.copytree(SQL, root / "sql")
+            shutil.copyfile(CONTRACT / "VERSION", root / "VERSION")
+            query_file = root / "sql" / "fixtures" / "typed-query-matrix.json"
+            for field, invalid in (("nullability", []), ("statement_kind", []), ("result_mode", {})):
+                with self.subTest(field=field):
+                    value = copy.deepcopy(self.raw_queries)
+                    query = self.query_by_id(value, "accounts.lookup")
+                    target = query["result"][0] if field == "nullability" else query
+                    target[field] = invalid
+                    query_file.write_text(json.dumps(value), encoding="utf-8")
+                    result = subprocess.run(
+                        [sys.executable, str(PACKAGE / "verify.py"), "--json", "--contracts", str(root)],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertEqual(result.stderr, "")
+                    response = json.loads(result.stdout)
+                    self.assertIs(response["ok"], False)
+                    self.assertIn(field, response["error"])
 
     def test_mutation_helper_is_deterministic_and_does_not_modify_base(self):
         base = self.snapshots["postgresql"]

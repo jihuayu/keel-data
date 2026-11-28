@@ -360,9 +360,14 @@ class DialectMatrix:
         value: Any,
         *,
         nullable: bool = False,
+        serialized_json: bool = False,
     ) -> Any:
+        binding = self.binding(dialect, portable_type)
+        if serialized_json:
+            require(binding.codec == "json_text", "serialized_json requires a portable JSON type")
+            return canonical_json(parse_json(value)).decode("utf-8")
         return _codec_value(
-            self.binding(dialect, portable_type),
+            binding,
             portable_type,
             value,
             decode=False,
@@ -447,6 +452,7 @@ def encode(
     value: Any,
     *,
     nullable: bool = False,
+    serialized_json: bool = False,
     matrix: DialectMatrix | None = None,
 ) -> Any:
     return (matrix or load_default_dialect_matrix()).encode(
@@ -454,6 +460,7 @@ def encode(
         portable_type,
         value,
         nullable=nullable,
+        serialized_json=serialized_json,
     )
 
 
@@ -605,8 +612,7 @@ def _codec_value(
             if decode:
                 require(isinstance(value, (str, bytes)), "JSON codec requires JSON text")
                 return parse_json(value)
-            raw = parse_json(value) if isinstance(value, str) else value
-            return canonical_json(raw).decode("utf-8")
+            return canonical_json(value).decode("utf-8")
         raise ContractError(f"{binding.dialect}: unsupported codec {codec!r}")
     except ContractError:
         raise

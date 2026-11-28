@@ -82,8 +82,9 @@ def _results(value: Any) -> tuple[dict[str, Any], ...]:
         names.add(name)
         portable_kind(column["type"])
         require(type(column["nullable"]) is bool, f"{path}.nullable: expected boolean")
+        nullability = column["nullability"]
         require(
-            column["nullability"] in {"column", "outer_join"},
+            isinstance(nullability, str) and nullability in {"column", "outer_join"},
             f"{path}.nullability: expected column or outer_join",
         )
         source = column["source"]
@@ -163,7 +164,7 @@ def _validate_parameter_bindings(
         len(analysis.bindings) == len(parameters),
         f"{path}: parameter binding count differs",
     )
-    for parameter, inferred in zip(parameters, analysis.bindings):
+    for index, (parameter, inferred) in enumerate(zip(parameters, analysis.bindings)):
         declared = (
             (parameter["binds_to"]["table"], parameter["binds_to"]["column"])
             if "binds_to" in parameter
@@ -180,6 +181,11 @@ def _validate_parameter_bindings(
                 inferred is None,
                 f"{path}: parameter {parameter['name']} unexpectedly binds to "
                 f"{'.'.join(inferred) if inferred else 'an unresolved expression'} in SQL",
+            )
+        if index == analysis.limit_parameter:
+            require(
+                parameter["type"]["kind"] == "integer" and not parameter["nullable"],
+                f"{path}: LIMIT parameter {parameter['name']} must be a non-nullable signed 64-bit integer",
             )
 
 
@@ -258,8 +264,16 @@ def _validate_one(
         isinstance(query_id, str) and QUERY_ID.fullmatch(query_id) is not None,
         f"query: invalid id {query_id!r}",
     )
-    require(query["statement_kind"] in {"select", "insert"}, f"SQL {query_id}: invalid statement_kind")
-    require(query["result_mode"] in {"rows", "rows_affected"}, f"SQL {query_id}: invalid result_mode")
+    statement_kind = query["statement_kind"]
+    result_mode = query["result_mode"]
+    require(
+        isinstance(statement_kind, str) and statement_kind in {"select", "insert"},
+        f"SQL {query_id}: invalid statement_kind",
+    )
+    require(
+        isinstance(result_mode, str) and result_mode in {"rows", "rows_affected"},
+        f"SQL {query_id}: invalid result_mode",
+    )
     _parameters(query["parameters"])
     _results(query["result"])
     _ref_array(query["reads"], f"SQL {query_id}.reads")

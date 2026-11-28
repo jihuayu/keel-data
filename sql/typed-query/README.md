@@ -60,3 +60,8 @@ candidates use the stricter-digest but looser shape path so a referenced-column
 removal is reported as `column_missing` instead of failing early on the ordinal
 gap it creates. `check_drift` still verifies the base snapshot fully and both
 snapshot digests.
+
+The JSON codec encodes Python strings as JSON string scalars. To bind an
+already serialized JSON document, pass its text or UTF-8 bytes to `encode`
+with `serialized_json=True`. This also supports the JSON document `null`.
+With the default options, Python `None` denotes SQL NULL for nullable values.
