@@ -137,6 +137,8 @@ fn check_temporal() -> Result[void, TemporalErr] {
     let latest = try Timestamp.from_unix_seconds(maximum).with_offset(1439 * 60)
     assert((try Timestamp.from_date_time(earliest.date(), earliest.time(), earliest.offset_seconds())).eq(earliest))
     assert((try Timestamp.from_date_time(latest.date(), latest.time(), latest.offset_seconds())).eq(latest))
+    assert((try Timestamp.parse(earliest.to_string())).eq(earliest))
+    assert((try Timestamp.parse(latest.to_string())).eq(latest))
 
     let year_10000 = Timestamp.from_unix_seconds(253402300800)
     assert(year_10000.to_string() == "+10000-01-01T00:00:00Z")
