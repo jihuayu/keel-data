@@ -360,7 +360,7 @@ impl MigrateBackend for SqliteMigrateBackend {
 
     pub fn acquire_lock(self, lock_key: String, timeout_ms: i64) -> Result[void, MigrateErr] {
         if !migrate_lock_timeout_valid(timeout_ms) { return Err(MigrateErr.LockFailed("invalid lock timeout")) }
-        if self.guard.get() != None { return Err(MigrateErr.LockFailed("SQLite migration lock is already held")) }
+        if let Some(_) = self.guard.get() { return Err(MigrateErr.LockFailed("SQLite migration lock is already held")) }
         let auto = self.db.autocommit() catch |error| { return Err(MigrateErr.LockFailed(error.message)) }
         if !auto { return Err(MigrateErr.LockFailed("SQLite migration requires an idle session")) }
         let path = try self.get_lock_path()
