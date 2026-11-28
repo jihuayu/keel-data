@@ -11,6 +11,7 @@ import group
 import broker_pool
 import accumulator
 import producer
+import txn
 
 import std.bytes.{ByteBuffer}
 import std.collections.{Vec}

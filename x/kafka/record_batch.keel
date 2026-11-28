@@ -51,6 +51,11 @@ fn write_records(out: ByteBuffer, records: Vec[KafkaProduceRecord]) -> Result[vo
 // Input records borrow their buffers. The result owns the encoded batch.
 pub fn encode_kafka_batch(records: Vec[KafkaProduceRecord], codec: KafkaCompression,
                           producer: KafkaProducerId, sequence: i32, timestamp: i64) -> Result[ByteBuffer, KafkaError] {
+    return encode_batch_with_attributes(records, codec, producer, sequence, timestamp, 0)
+}
+
+fn encode_batch_with_attributes(records: Vec[KafkaProduceRecord], codec: KafkaCompression, producer: KafkaProducerId,
+                                sequence: i32, timestamp: i64, attributes: i64) -> Result[ByteBuffer, KafkaError] {
     if records.is_empty() || records.len() > 2147483647 { return Err(protocol("invalid Kafka batch record count")) }
     let raw = try buffer(0)
     defer raw.destroy()
@@ -58,7 +63,7 @@ pub fn encode_kafka_batch(records: Vec[KafkaProduceRecord], codec: KafkaCompress
     let payload = try kafka_compress(codec, raw)
     defer payload.destroy()
     let out = try buffer(61 + payload.len())
-    write_batch(out, payload, records.len(), codec, producer, sequence, timestamp) catch |error| {
+    write_batch(out, payload, records.len(), codec, producer, sequence, timestamp, attributes) catch |error| {
         out.destroy()
         return Err(error)
     }
@@ -66,13 +71,13 @@ pub fn encode_kafka_batch(records: Vec[KafkaProduceRecord], codec: KafkaCompress
 }
 
 fn write_batch(out: ByteBuffer, payload: ByteBuffer, count: i64, codec: KafkaCompression,
-               producer: KafkaProducerId, sequence: i32, timestamp: i64) -> Result[void, KafkaError] {
+               producer: KafkaProducerId, sequence: i32, timestamp: i64, attributes: i64) -> Result[void, KafkaError] {
     try integer(out, 0, 8)
     try integer(out, 49 + payload.len(), 4)
     try integer(out, -1, 4)
     try put(out, 2)
     try integer(out, 0, 4)
-    try integer(out, compression_code(codec), 2)
+    try integer(out, compression_code(codec) | attributes, 2)
     try integer(out, count - 1, 4)
     try integer(out, timestamp, 8)
     try integer(out, timestamp, 8)

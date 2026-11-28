@@ -99,6 +99,13 @@ struct KafkaProdMockState {
     next_sequence: i64,
     batches: i64,
     reroutes: i64,
+    txn_sequence: i64,
+    txn_touches: i64,
+    txn_commits: i64,
+    txn_aborts: i64,
+    offset_adds: i64,
+    offset_commits: i64,
+    enlisted: bool,
 }
 
 fn mock_send(stream: TcpStream, correlation: i64, body: ByteBuffer, flexible: bool) -> Result[void, NetErr] {
@@ -130,11 +137,16 @@ fn mock_request(stream: TcpStream) -> Result[ByteBuffer, NetErr] {
 fn mock_versions(out: ByteBuffer, version: i64) -> void {
     require(version == 3, "flexible ApiVersions")
     number(out, 0, 2)
-    number(out, 7, 1)
+    number(out, 12, 1)
     mock_api(out, 0, 3)
     mock_api(out, 3, 1)
+    mock_api(out, 10, 1)
     mock_api(out, 18, 3)
     mock_api(out, 22, 0)
+    mock_api(out, 24, 0)
+    mock_api(out, 25, 0)
+    mock_api(out, 26, 0)
+    mock_api(out, 28, 3)
     mock_api(out, 60, 0)
     mock_api(out, 61, 0)
     number(out, 0, 4)
@@ -176,21 +188,129 @@ fn mock_metadata(mock: KafkaProdMock, out: ByteBuffer, version: i64) -> void {
     number(out, 2, 4)
 }
 
-fn mock_init(out: ByteBuffer, req: ByteBuffer, start: i64, version: i64) -> void {
-    require(version == 0 && word(req, start, 2) == 65535, "InitProducerId with null transactional ID")
+fn mock_find(mock: KafkaProdMock, out: ByteBuffer, req: ByteBuffer, start: i64, version: i64) -> void {
+    require(version == 1, "typed FindCoordinator")
+    let length = word(req, start, 2)
+    let kind = word(req, start + 2 + length, 1)
+    if kind == 1 { require(length == 6 && word(req, start + 2, 1) == 116, "transaction coordinator lookup") }
+    else { require(kind == 0 && length == 8, "group coordinator lookup") }
     number(out, 0, 4)
     number(out, 0, 2)
-    number(out, 671, 8)
+    number(out, -1, 2)
+    number(out, if kind == 1 { 2 } else { 1 }, 4)
+    text(out, "127.0.0.1")
+    number(out, if kind == 1 { mock.second.port } else { mock.first.port }, 4)
+}
+
+fn mock_init(out: ByteBuffer, req: ByteBuffer, start: i64, version: i64, broker: i64) -> void {
+    require(version == 0, "InitProducerId v0")
+    let length = word(req, start, 2)
+    if length != 65535 {
+        require(length == 6 && broker == 2 && word(req, start + 8, 4) == 4500, "transactional InitProducerId at coordinator")
+    }
+    number(out, 0, 4)
+    number(out, 0, 2)
+    number(out, if length == 65535 { 671 } else { 672 }, 8)
     number(out, 3, 2)
 }
 
+fn mock_txn_identity(req: ByteBuffer, start: i64, broker: i64) -> void {
+    require(broker == 2 && word(req, start, 2) == 6 && word(req, start + 2, 1) == 116 &&
+            word(req, start + 8, 8) == 672 && word(req, start + 16, 2) == 3, "transaction coordinator ID, PID, and epoch")
+}
+
+fn mock_txn_partition(mock: KafkaProdMock, out: ByteBuffer, req: ByteBuffer, start: i64, broker: i64) -> void {
+    mock_txn_identity(req, start, broker)
+    require(word(req, start + 18, 4) == 1 && word(req, start + 22, 2) == 6 &&
+            word(req, start + 30, 4) == 1 && word(req, start + 34, 4) == 0, "transaction registers events partition 0")
+    let _registered = mock.state.update(|prev| {
+        let mut s = prev
+        require(!s.enlisted, "AddPartitionsToTxn once per partition per transaction")
+        s.enlisted = true
+        s.txn_touches += 1
+        s
+    })
+    number(out, 0, 4)
+    number(out, 1, 4)
+    text(out, "events")
+    number(out, 1, 4)
+    number(out, 0, 4)
+    number(out, 0, 2)
+}
+
+fn mock_txn_offsets(mock: KafkaProdMock, out: ByteBuffer, req: ByteBuffer, start: i64, broker: i64) -> void {
+    mock_txn_identity(req, start, broker)
+    require(word(req, start + 18, 2) == 8, "AddOffsetsToTxn group ID")
+    let _added = mock.state.update(|prev| { let mut s = prev; s.offset_adds += 1; s })
+    number(out, 0, 4)
+    number(out, 0, 2)
+}
+
+fn mock_txn_commit_offsets(mock: KafkaProdMock, out: ByteBuffer, req: ByteBuffer, start: i64, broker: i64) -> void {
+    require(broker == 1 && word(req, start, 1) == 7 && word(req, start + 7, 1) == 9, "TxnOffsetCommit on group coordinator")
+    require(word(req, start + 16, 8) == 672 && word(req, start + 24, 2) == 3 &&
+            word(req, start + 26, 4) == 8 && word(req, start + 30, 1) == 7, "transactional commit generation and member identity")
+    require(word(req, start + 39, 1) == 6 + 1 && word(req, start + 47, 4) == 0 &&
+            word(req, start + 51, 8) == 121 && word(req, start + 59, 4) == 4, "transactional offset and leader epoch")
+    let _committed = mock.state.update(|prev| {
+        let mut s = prev
+        require(s.offset_adds == s.offset_commits + 1, "offsets registered before TxnOffsetCommit")
+        s.offset_commits += 1
+        s
+    })
+    number(out, 0, 4)
+    number(out, 2, 1)
+    number(out, 7, 1)
+    out.append_str("events") catch |_| { require(false, "write compact topic") }
+    number(out, 2, 1)
+    number(out, 0, 4)
+    number(out, 0, 2)
+    number(out, 0, 1)
+    number(out, 0, 1)
+    number(out, 0, 1)
+}
+
+fn mock_end_txn(mock: KafkaProdMock, out: ByteBuffer, req: ByteBuffer, start: i64, broker: i64) -> void {
+    mock_txn_identity(req, start, broker)
+    let commit = word(req, start + 18, 1) == 1
+    let _ended = mock.state.update(|prev| {
+        let mut s = prev
+        require(s.enlisted, "EndTxn after transactional Produce")
+        if commit {
+            require(s.offset_commits == 1 && s.txn_sequence == 2, "commit after offsets and both records")
+            s.txn_commits += 1
+        } else {
+            require(s.txn_commits == 1 && s.txn_sequence == 3, "abort a subsequent transaction")
+            s.txn_aborts += 1
+        }
+        s.enlisted = false
+        s
+    })
+    number(out, 0, 4)
+    number(out, 0, 2)
+}
+
 fn mock_produce(mock: KafkaProdMock, broker: i64, out: ByteBuffer, req: ByteBuffer, start: i64, version: i64) -> bool {
-    require(version == 3 && word(req, start, 2) == 65535 && word(req, start + 2, 2) == 65535, "idempotent Produce acks")
-    require(word(req, start + 8, 4) == 1 && word(req, start + 12, 2) == 6, "one Produce topic")
-    require(word(req, start + 20, 4) == 1 && word(req, start + 24, 4) == 0, "one Produce partition")
-    require(word(req, start + 32 + 43, 8) == 671 && word(req, start + 32 + 51, 2) == 3, "RecordBatch PID and epoch")
-    let sequence = word(req, start + 32 + 53, 4)
-    let count = word(req, start + 32 + 57, 4)
+    let id_length = word(req, start, 2)
+    let txn = id_length != 65535
+    let at = if txn { start + id_length } else { start }
+    require(version == 3 && word(req, at + 2, 2) == 65535, "idempotent Produce acks")
+    require(word(req, at + 8, 4) == 1 && word(req, at + 12, 2) == 6, "one Produce topic")
+    require(word(req, at + 20, 4) == 1 && word(req, at + 24, 4) == 0, "one Produce partition")
+    require(word(req, at + 32 + 43, 8) == (if txn { 672 } else { 671 }) && word(req, at + 32 + 51, 2) == 3, "RecordBatch PID and epoch")
+    let sequence = word(req, at + 32 + 53, 4)
+    let count = word(req, at + 32 + 57, 4)
+    if txn {
+        require(id_length == 6 && broker == 1 && word(req, at + 32 + 21, 2) & 16 != 0, "transactional Produce flags")
+        let _written = mock.state.update(|prev| {
+            let mut s = prev
+            require(s.enlisted && sequence == s.txn_sequence, "enlist before transactional Produce")
+            s.txn_sequence += count
+            s
+        })
+        mock_produce_ack(out, 0, 200 + sequence)
+        return true
+    }
     let prior = mock.state.get()
     let code = if broker != 1 { 6 } else if sequence < prior.next_sequence { 46 } else { 0 }
     let _next = mock.state.update(|prev| {
@@ -208,15 +328,19 @@ fn mock_produce(mock: KafkaProdMock, broker: i64, out: ByteBuffer, req: ByteBuff
         s
     })
     if code == 0 && sequence == 2 { return false }
+    mock_produce_ack(out, code, if code == 0 { 100 + sequence } else { -1 })
+    return true
+}
+
+fn mock_produce_ack(out: ByteBuffer, code: i64, offset: i64) -> void {
     number(out, 1, 4)
     text(out, "events")
     number(out, 1, 4)
     number(out, 0, 4)
     number(out, code, 2)
-    number(out, if code == 0 { 100 + sequence } else { -1 }, 8)
+    number(out, offset, 8)
     number(out, -1, 8)
     number(out, 0, 4)
-    return true
 }
 
 fn mock_connection(mock: KafkaProdMock, mut stream: TcpStream, broker: i64) -> Result[void, NetErr] {
@@ -229,13 +353,19 @@ fn mock_connection(mock: KafkaProdMock, mut stream: TcpStream, broker: i64) -> R
         let key = word(request, 0, 2)
         let version = word(request, 2, 2)
         let correlation = word(request, 4, 4)
-        let start = 10 + word(request, 8, 2) + (if key == 18 && version == 3 { 1 } else { 0 })
+        let compact = (key == 18 || key == 28) && version == 3
+        let start = 10 + word(request, 8, 2) + (if compact { 1 } else { 0 })
         let out = owned("")
         defer out.destroy()
         match key {
             18 => { mock_versions(out, version) },
             3 => { mock_metadata(mock, out, version) },
-            22 => { mock_init(out, request, start, version) },
+            10 => { mock_find(mock, out, request, start, version) },
+            22 => { mock_init(out, request, start, version, broker) },
+            24 => { mock_txn_partition(mock, out, request, start, broker) },
+            25 => { mock_txn_offsets(mock, out, request, start, broker) },
+            26 => { mock_end_txn(mock, out, request, start, broker) },
+            28 => { mock_txn_commit_offsets(mock, out, request, start, broker) },
             0 => { if !mock_produce(mock, broker, out, request, start, version) { return Ok(void) } },
             60 => {
                 require(broker == 2, "multiplex request routed by broker ID")
@@ -261,7 +391,7 @@ fn mock_connection(mock: KafkaProdMock, mut stream: TcpStream, broker: i64) -> R
             },
             _ => { require(false, "unexpected Kafka production mock API") },
         }
-        try mock_send(stream, correlation, out, false)
+        try mock_send(stream, correlation, out, key == 28)
     }
     return Ok(void)
 }
@@ -379,6 +509,54 @@ fn produce_records(producer: AsyncProducer, mock: KafkaProdMock) -> Result[void,
     return Ok(void)
 }
 
+fn exercise_transactions(mock: KafkaProdMock) -> Result[void, KafkaError] {
+    let mut cfg = KafkaPoolConfig.create()
+    defer cfg.destroy()
+    cfg.client.request_timeout_ms = 1000
+    let pool = try KafkaBrokerPool.connect("127.0.0.1", mock.first.port, cfg)
+    defer pool.close()
+    let mut config = AsyncProducerConfig.create()
+    config.transactional_id = "txn-id"
+    config.transaction_timeout_ms = 4500
+    config.linger_ms = 1000
+    let producer = try AsyncProducer.start(pool, config)
+    let result = transaction_records(producer)
+    producer.close() catch |error| { require(false, error.message) }
+    return result
+}
+
+fn transaction_records(producer: AsyncProducer) -> Result[void, KafkaError] {
+    let value = owned("transaction value")
+    defer value.destroy()
+    let headers = Vec[KafkaHeader].create()
+    defer headers.destroy()
+    let offsets = Vec[KafkaTxnOffset].create()
+    defer offsets.destroy()
+    offsets.push(KafkaTxnOffset { topic: "events", partition: 0, offset: 121, leader_epoch: 4 })
+    let record = KafkaProduceRecord { topic: "events", partition: 0, key: None, value: Some(value), headers: headers }
+    match producer.send(record) {
+        Ok(future) => { future.destroy(); require(false, "transactional send outside transaction") },
+        Err(error) => { require(error.kind == KafkaErrorKind.Protocol, "transaction must be opened") },
+    }
+    try producer.begin_transaction()
+    let first = try producer.send(record)
+    defer first.destroy()
+    try producer.flush()
+    try expect_delivery(first, 200)
+    let second = try producer.send(record)
+    defer second.destroy()
+    let group = KafkaTxnGroupMetadata { group_id: "consumer", generation_id: 8, member_id: "member", instance_id: None }
+    try producer.send_offsets_to_transaction(group, offsets)
+    try producer.commit_transaction()
+    try expect_delivery(second, 201)
+    try producer.begin_transaction()
+    let third = try producer.send(record)
+    defer third.destroy()
+    try producer.abort_transaction()
+    try expect_delivery(third, 202)
+    return Ok(void)
+}
+
 fn stop_listener(listener: TcpListener) -> void {
     let mut wake = TcpStream.connect("127.0.0.1", listener.port) catch |_| {
         require(false, "wake mock accept loop")
@@ -397,6 +575,7 @@ fn main() -> i64 {
     let state = Mutex[KafkaProdMockState].create(KafkaProdMockState {
         stopping: false, disconnects: 0, metadata_requests: 0, leader: 2,
         next_sequence: 0, producer_requests: 0, batches: 0, reroutes: 0,
+        txn_sequence: 0, txn_touches: 0, txn_commits: 0, txn_aborts: 0, offset_adds: 0, offset_commits: 0, enlisted: false,
     })
     let mock = KafkaProdMock { first: first, second: second, clients: clients, state: state }
     servers.spawn(move || { mock_accept(mock, first, 1) }) catch |_| { require(false, "start broker 1") }
@@ -404,6 +583,8 @@ fn main() -> i64 {
     exercise_pool(mock) catch |error| { println(error.message); require(false, "broker pool scenario") }
     exercise_producer(mock) catch |error| { println(error.message); require(false, "async producer scenario") }
     require(state.get().next_sequence == 5 && state.get().producer_requests == 6, "close drained all records with bounded retries")
+    exercise_transactions(mock) catch |error| { require(false, error.message) }
+    require(state.get().txn_commits == 1 && state.get().txn_aborts == 1 && state.get().txn_touches == 2, "EOS commit and abort completed")
     let _stopped = state.update(|prev| { let mut s = prev; s.stopping = true; s })
     stop_listener(first)
     stop_listener(second)

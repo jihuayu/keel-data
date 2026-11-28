@@ -8,6 +8,7 @@ import client
 import broker_pool
 import accumulator
 import record_batch
+import txn
 
 import std.bytes.{ByteBuffer}
 import std.collections.{Vec}
@@ -25,6 +26,8 @@ pub struct AsyncProducerConfig {
     pub acks: i16,
     pub retries: i64,
     pub idempotent: bool,
+    pub transactional_id: String,
+    pub transaction_timeout_ms: i64,
 }
 
 impl AsyncProducerConfig {
@@ -32,6 +35,7 @@ impl AsyncProducerConfig {
         return AsyncProducerConfig {
             linger_ms: 5, batch_size_bytes: 16384, buffer_memory_bytes: 33554432,
             max_in_flight: 5, compression: KafkaCompression.None, acks: -1, retries: 3, idempotent: true,
+            transactional_id: "", transaction_timeout_ms: 60000,
         }
     }
 }
@@ -41,6 +45,7 @@ pub struct AsyncProducer {
     pool: KafkaBrokerPool,
     config: AsyncProducerConfig,
     identity: KafkaProducerId,
+    transaction: Option[KafkaTransaction],
     queue: OwnedVec[KafkaQueuedBatch],
     active: OwnedVec[KafkaQueuedBatch],
     sequences: OwnedVec[PartitionSequence],
@@ -91,16 +96,16 @@ impl AsyncProducer {
     pub fn start(pool: KafkaBrokerPool, config: AsyncProducerConfig) -> Result[AsyncProducer, KafkaError] {
         if config.linger_ms < 0 || config.linger_ms > 2147483647 || config.batch_size_bytes < 61 ||
            config.batch_size_bytes > kafka_max_frame() || config.buffer_memory_bytes <= 0 ||
-           config.max_in_flight < 1 || config.max_in_flight > 1024 || config.retries < 0 ||
+           config.max_in_flight < 1 || config.max_in_flight > 1024 || config.retries < 0 || config.retries > 2147483647 ||
+           (config.transactional_id != "" && (!config.idempotent || byte_len(config.transactional_id) > 32767 ||
+            config.transaction_timeout_ms <= 0 || config.transaction_timeout_ms > 2147483647)) ||
            (config.acks != -1 && config.acks != 0 && config.acks != 1) ||
            (config.idempotent && (config.acks != -1 || config.max_in_flight > 5)) {
             return Err(protocol("invalid Kafka async producer configuration"))
         }
-        let identity = if config.idempotent {
-            try pool_discover(pool, KafkaInitIdentity {
-                transactional_id: "", timeout_ms: pool.request_timeout_ms,
-            }, init_producer_on)
-        } else { KafkaProducerId { id: -1, epoch: -1 } }
+        let init = try initialize_async_producer(pool, config)
+        let mut transferred = false
+        defer { if !transferred { if let Some(transaction) = init.transaction { transaction.destroy() } } }
         let queue = try OwnedVec[KafkaQueuedBatch].create(0)
         let active = OwnedVec[KafkaQueuedBatch].create(0) catch |error| { queue.items.destroy(); return Err(error) }
         let sequences = OwnedVec[PartitionSequence].create(0) catch |error| {
@@ -117,10 +122,12 @@ impl AsyncProducer {
             return Err(error)
         }
         let producer = AsyncProducer {
-            pool: pool, config: config, identity: identity, queue: queue, active: active, sequences: sequences,
+            pool: pool, config: config, identity: init.identity, transaction: init.transaction,
+            queue: queue, active: active, sequences: sequences,
             state: state, gate: CoMutex.create(), admission: CoMutex.create(),
             workers: TaskMgr.isolated(2, 0),
         }
+        transferred = true
         producer.workers.spawn(move || { producer.sender() }) catch |_| {
             producer.destroy()
             return Err(memory())
@@ -139,6 +146,7 @@ impl AsyncProducer {
         let reserved = size + 2 * byte_len(record.topic) + 272 + record.headers.len() * 32
         self.admission.lock()
         defer self.admission.unlock()
+        if let Some(transaction) = self.transaction { try transaction.active() }
         self.gate.lock()
         defer self.gate.unlock()
         let mut state = self.state.get()
@@ -207,11 +215,16 @@ impl AsyncProducer {
     pub fn close(self) -> Result[void, KafkaError] {
         let admission = self.admission
         admission.lock()
-        let result = self.drain(true)
+        let mut failure: Option[KafkaError] = None
+        self.drain(true) catch |error| { failure = Some(error) }
         let _joined = self.workers.join(0)
+        if let Some(transaction) = self.transaction {
+            transaction.end(self, false, true) catch |error| { if failure == None { failure = Some(error) } }
+        }
         admission.unlock()
         self.destroy()
-        return result
+        if let Some(error) = failure { return Err(error) }
+        return Ok(void)
     }
 
     fn destroy(self) -> void {
@@ -222,6 +235,7 @@ impl AsyncProducer {
         let active = self.active.items
         let sequences = self.sequences.items
         let state = self.state
+        if let Some(transaction) = self.transaction { transaction.destroy() }
         workers.destroy()
         destroy_sequences(sequences)
         queue.destroy()
@@ -416,7 +430,14 @@ impl AsyncProducer {
         let values = try OwnedVec[KafkaProduceRecord].create(batch.records.items.len())
         defer values.items.destroy()
         for index in 0..batch.records.items.len() { values.items.push(batch.records.items.iter_get(index).value) }
-        let data = try encode_kafka_batch(values.items, self.config.compression, self.identity, sequence, unix_now_ms())
+        let attributes = if self.transaction != None { 16 } else { 0 }
+        let data = try encode_batch_with_attributes(values.items, self.config.compression, self.identity, sequence, unix_now_ms(), attributes)
+        if let Some(transaction) = self.transaction {
+            transaction.enlist(self, batch.topic, batch.partition) catch |error| {
+                data.destroy()
+                return Err(error)
+            }
+        }
         return Ok(KafkaPreparedProduce { queued: batch, data: data, sequence: sequence, ack: None })
     }
 
@@ -467,6 +488,9 @@ impl AsyncProducer {
     }
 
     fn finish_batch(self, batch: KafkaQueuedBatch, offset: i64, error: Option[KafkaError], sequence: i32) -> void {
+        if let Some(failure) = error {
+            if let Some(transaction) = self.transaction { transaction.fail(failure) }
+        }
         self.gate.lock()
         defer self.gate.unlock()
         for index in 0..self.active.items.len() {
@@ -590,7 +614,8 @@ fn send_producer_request(producer: AsyncProducer, batches: Vec[KafkaPreparedProd
     let version = try peer.version(producer.pool, 0, minimum, 8)
     let body = try buffer(0)
     defer body.destroy()
-    try null_string(body, false)
+    if let Some(transaction) = producer.transaction { try string(body, transaction.id, false) }
+    else { try null_string(body, false) }
     try integer(body, producer.config.acks as i64, 2)
     try integer(body, producer.pool.request_timeout_ms, 4)
     try write_producer_topics(body, batches)

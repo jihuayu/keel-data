@@ -5,6 +5,7 @@ package x.kafka
 import types
 import wire
 import client
+import broker_pool
 
 import std.bytes.{ByteBuffer}
 import std.collections.{Vec}
@@ -120,27 +121,11 @@ impl KafkaSession {
     fn find_coordinator_impl(self, group: String) -> Result[KafkaBroker, KafkaError] {
         let version = try self.version(10, 0, 3)
         let compact = version >= 3
-        let body = try buffer(32)
+        let body = try coordinator_body(group, 0, version)
         defer body.destroy()
-        try string(body, group, compact)
-        if version >= 1 { try put(body, 0) }
-        try empty_tags(body, compact)
         let reply = try self.exchange(10, version, compact, body)
         defer reply.destroy()
-        let r = try kafka_response_body(reply, compact)
-        defer r.destroy()
-        if version >= 1 { try r.skip(4) }
-        let status = try r.i16()
-        if version >= 1 { try r.skip_string(compact, true) }
-        let id = try r.i32()
-        let length = try r.size(compact, 2)
-        let start = try r.take(length)
-        let port = (try r.i32()) as i64
-        try r.tags(compact)
-        try r.finish()
-        try check_broker(status)
-        if length == 0 || port < 1 || port > 65535 { return Err(protocol("invalid Kafka group coordinator")) }
-        return Ok(KafkaBroker { id: id, host: try text_at(reply, start, start + length), port: port })
+        return decode_coordinator(reply, version)
     }
 }
 
@@ -620,4 +605,58 @@ fn topic_partitions(metadata: KafkaMetadata, topic: String) -> Result[Vec[i32], 
     }
     partitions.items.sort_by(|a, b| a < b)
     return Ok(partitions.items)
+}
+
+
+fn coordinator_body(key: String, kind: u8, version: i16) -> Result[ByteBuffer, KafkaError] {
+    let body = try buffer(32)
+    write_coordinator_key(body, key, kind, version) catch |error| { body.destroy(); return Err(error) }
+    return Ok(body)
+}
+
+fn write_coordinator_key(body: ByteBuffer, key: String, kind: u8, version: i16) -> Result[void, KafkaError] {
+    let compact = version >= 3
+    try string(body, key, compact)
+    if version >= 1 { try put(body, kind) }
+    return empty_tags(body, compact)
+}
+
+fn decode_coordinator(reply: ByteBuffer, version: i16) -> Result[KafkaBroker, KafkaError] {
+    let compact = version >= 3
+    let r = try kafka_response_body(reply, compact)
+    defer r.destroy()
+    if version >= 1 { try r.skip(4) }
+    let status = try r.i16()
+    if version >= 1 { try r.skip_string(compact, true) }
+    let id = try r.i32()
+    let length = try r.size(compact, 2)
+    let start = try r.take(length)
+    let port = (try r.i32()) as i64
+    try r.tags(compact)
+    try r.finish()
+    try check_broker(status)
+    if length == 0 || port < 1 || port > 65535 { return Err(protocol("invalid Kafka coordinator")) }
+    return Ok(KafkaBroker { id: id, host: try text_at(reply, start, start + length), port: port })
+}
+
+struct KafkaCoordinatorLookup {
+    key: String,
+    kind: u8,
+}
+
+fn find_pool_coordinator(pool: KafkaBrokerPool, key: String, kind: u8) -> Result[KafkaPoolPeer, KafkaError] {
+    let address = try pool_discover(pool, KafkaCoordinatorLookup { key: key, kind: kind }, discover_pool_coordinator)
+    defer address.destroy()
+    return pool.peer(address)
+}
+
+fn discover_pool_coordinator(peer: KafkaPoolPeer, pool: KafkaBrokerPool,
+                             lookup: KafkaCoordinatorLookup) -> Result[KafkaBroker, KafkaError] {
+    let minimum = if lookup.kind == 0 { 0 as i16 } else { 1 as i16 }
+    let version = try peer.version(pool, 10, minimum, 3)
+    let body = try coordinator_body(lookup.key, lookup.kind, version)
+    defer body.destroy()
+    let reply = try peer.request(pool, 10, version, version >= 3, body)
+    defer reply.destroy()
+    return decode_coordinator(reply, version)
 }
