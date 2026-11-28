@@ -1,8 +1,8 @@
-.keel-cache/
-.keel-out/
-.keel-run-*/
-.keel-test.*/
-.keel-sqlite-*/
-.keel-driver-pools-*/
+.kovar-cache/
+.kovar-out/
+.kovar-run-*/
+.kovar-test.*/
+.kovar-sqlite-*/
+.kovar-driver-pools-*/
 *.o
 *.a

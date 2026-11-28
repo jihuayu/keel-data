@@ -1,45 +1,45 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-compiler=${KEELC:-keelc}
-if ! keelc_bin=$(command -v -- "$compiler") || [[ ! -x "$keelc_bin" ]]; then
-    printf 'Cannot find executable Keel compiler %s\n' "$compiler" >&2
+compiler=${KOVAR_BIN:-kovar}
+if ! kovar_bin=$(command -v -- "$compiler") || [[ ! -x "$kovar_bin" ]]; then
+    printf 'Cannot find executable Kovar compiler %s\n' "$compiler" >&2
     exit 1
 fi
-case "$keelc_bin" in
+case "$kovar_bin" in
     /*) ;;
-    *) keelc_bin="$PWD/$keelc_bin" ;;
+    *) kovar_bin="$PWD/$kovar_bin" ;;
 esac
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-scratch=$(mktemp -d "$repo/.keel-test.XXXXXX")
+scratch=$(mktemp -d "$repo/.kovar-test.XXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 
-# Keel places native objects next to the project manifest. Give this run a
+# Kovar places native objects next to the project manifest. Give this run a
 # fresh copy of the sources so it starts cold and can clean up its own cache.
 mkdir "$scratch/project" "$scratch/tmp"
 (
     cd -- "$repo"
-    tar -c --exclude=.keel-cache -f - keel.mod x tests/fixtures
+    tar -c --exclude=.kovar-cache -f - kovar.mod x tests/fixtures
 ) | tar -x -f - -C "$scratch/project"
 cd -- "$scratch/project"
 export TMPDIR="$scratch/tmp"
-export KEEL_CACHE_DIR="$scratch/cache"
-export KEEL_LOCAL_CACHE_DIR="$scratch/local-cache"
-export KEEL_GLOBAL_CACHE_DIR="$scratch/global-cache"
+export KOVAR_CACHE_DIR="$scratch/cache"
+export KOVAR_LOCAL_CACHE_DIR="$scratch/local-cache"
+export KOVAR_GLOBAL_CACHE_DIR="$scratch/global-cache"
 
-printf 'Building x/sql with build.keel\n'
-"$keelc_bin" build x/sql -o "$scratch/libsql.a"
+printf 'Building x/sql with build.kova\n'
+"$kovar_bin" build x/sql -o "$scratch/libsql.a"
 printf 'PASS x/sql native build\n'
 
-printf 'Building x/sqlite with build.keel\n'
-"$keelc_bin" build x/sqlite -o "$scratch/libsqlite.a"
+printf 'Building x/sqlite with build.kova\n'
+"$kovar_bin" build x/sqlite -o "$scratch/libsqlite.a"
 printf 'PASS x/sqlite native build\n'
 
 run_fixture() {
     local name=$1
     printf '\nRunning %s\n' "$name"
-    "$keelc_bin" run "tests/fixtures/$name.keel"
+    "$kovar_bin" run "tests/fixtures/$name.kova"
     printf 'PASS %s\n' "$name"
 }
 
@@ -76,5 +76,5 @@ assert_no_matches() {
 
 printf '\n'
 assert_no_matches 'std.internal'
-assert_no_matches 'keel/runtime/'
+assert_no_matches 'kovar/runtime/'
 printf '\nPASS 2 native builds, 20 fixtures, and 2 source scans\n'
