@@ -9,7 +9,7 @@ import client
 import std.bytes.{ByteBuffer}
 import std.collections.{Vec}
 import std.sync.{Channel, CoMutex, Completion, Semaphore}
-import std.task.{TaskMgr, TaskScope, monotonic_now_ns, with_cancel_shield}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns, with_cancel_shield, worker_index}
 
 pub struct KafkaPoolConfig {
     pub client: KafkaConfig,
@@ -331,8 +331,7 @@ impl KafkaPoolPeer {
         connection.next_id.set(correlation)
         try connection.register(KafkaPendingReply { correlation: correlation, completion: done, result: result })
         let wire = connection.wire
-        let timeout = pool.request_timeout_ms
-        let status = with_cancel_shield(timeout, || { wire.write_all(frame) })
+        let status = broker_io(pool, || { wire.write_all(frame) })
         status catch |error| {
             connection.fail(error)
             connection.scope.cancel()
@@ -367,21 +366,59 @@ impl KafkaPoolPeer {
     }
 
     fn open(self, pool: KafkaBrokerPool, generation: i64) -> Result[KafkaMultiplex, KafkaError] {
-        let timeout = pool.request_timeout_ms
         let broker = self.broker
         let client_id = pool.client_id
-        let wire = try with_cancel_shield(timeout, || { KafkaWire.connect(broker.host, broker.port, None) })
-        let versions = with_cancel_shield(timeout, || { pooled_versions(wire, client_id, 3) }) catch |error| {
-            wire.close()
-            return Err(error)
-        }
-        let connection = start_multiplex(wire, versions, pool, generation) catch |error| {
+        let opened = try broker_io(pool, || { dial_kafka_broker(broker, client_id) })
+        let connection = start_multiplex(opened.wire, opened.versions, pool, generation) catch |error| {
+            let versions = opened.versions
             versions.destroy()
-            wire.close()
+            opened.wire.close()
             return Err(error)
         }
         return Ok(connection)
     }
+}
+
+struct KafkaOpenedBroker {
+    wire: KafkaWire,
+    versions: Vec[KafkaApiVersion],
+}
+
+struct KafkaBrokerIoOutcome[T] {
+    result: Result[T, KafkaError],
+}
+
+fn dial_kafka_broker(broker: KafkaBroker, client_id: String) -> Result[KafkaOpenedBroker, KafkaError] {
+    let wire = try KafkaWire.connect(broker.host, broker.port, None)
+    let versions = pooled_versions(wire, client_id, 3) catch |error| { wire.close(); return Err(error) }
+    return Ok(KafkaOpenedBroker { wire: wire, versions: versions })
+}
+
+fn broker_io[T](pool: KafkaBrokerPool, operation: fn() -> Result[T, KafkaError]) -> Result[T, KafkaError] {
+    let timeout = pool.request_timeout_ms
+    if worker_index() >= 0 { return timed_broker_io(timeout, operation) }
+    // Socket calls inherit deadlines from a Keel task. Enter one when a
+    // synchronous caller has no scheduler worker of its own.
+    let result = try OwnedSlot[KafkaBrokerIoOutcome[T]].create(KafkaBrokerIoOutcome[T] { result: Err(disconnected()) })
+    defer result.destroy()
+    let done = Completion.try_create() orelse { return Err(memory()) }
+    defer done.destroy()
+    pool.manager.spawn(move || {
+        result.set(KafkaBrokerIoOutcome[T] { result: timed_broker_io(timeout, operation) })
+        done.complete()
+    }) catch |_| { return Err(memory()) }
+    done.wait() catch |_| { return Err(closed()) }
+    return result.get().result
+}
+
+fn timed_broker_io[T](timeout: i64, operation: fn() -> Result[T, KafkaError]) -> Result[T, KafkaError] {
+    let deadline = monotonic_now_ns() + timeout * 1000000
+    return Ok(with_cancel_shield(timeout, operation) catch |error| {
+        if retry_transport(error) && monotonic_now_ns() >= deadline {
+            return Err(kafka_error(KafkaErrorKind.Timeout, "Kafka broker I/O timed out"))
+        }
+        return Err(error)
+    })
 }
 
 fn pooled_versions(wire: KafkaWire, client_id: String, version: i16) -> Result[Vec[KafkaApiVersion], KafkaError] {
@@ -539,8 +576,7 @@ impl KafkaPoolPeer {
         defer frame.destroy()
         connection.next_id.set(correlation)
         let wire = connection.wire
-        let timeout = pool.request_timeout_ms
-        with_cancel_shield(timeout, || { wire.write_all(frame) }) catch |error| {
+        broker_io(pool, || { wire.write_all(frame) }) catch |error| {
             connection.fail(error)
             connection.scope.cancel()
             return Err(error)

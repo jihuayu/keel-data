@@ -5,7 +5,7 @@ import std.bytes.{Bytes, ByteBuffer}
 import std.collections.{Vec}
 import std.net.{TcpListener, TcpStream, NetErr}
 import std.sync.{Completion, Mutex}
-import std.task.{TaskMgr, monotonic_now_ns}
+import std.task.{TaskMgr, monotonic_now_ns, with_cancel_shield}
 import std.text.scan.{byte_len}
 
 extern "c" fn keel_rt_audit_live_bytes() -> i64
@@ -94,6 +94,7 @@ struct KafkaProdMock {
 struct KafkaProdMockState {
     stopping: bool,
     disconnects: i64,
+    stalls: i64,
     metadata_requests: i64,
     leader: i64,
     producer_requests: i64,
@@ -155,7 +156,7 @@ fn mock_request(stream: TcpStream) -> Result[ByteBuffer, NetErr] {
 fn mock_versions(out: ByteBuffer, version: i64) -> void {
     require(version == 3, "flexible ApiVersions")
     number(out, 0, 2)
-    number(out, 25, 1)
+    number(out, 26, 1)
     mock_api(out, 0, 3)
     mock_api(out, 1, 4)
     mock_api(out, 2, 5)
@@ -180,6 +181,7 @@ fn mock_versions(out: ByteBuffer, version: i64) -> void {
     mock_api(out, 44, 1)
     mock_api(out, 60, 0)
     mock_api(out, 61, 0)
+    mock_api(out, 62, 0)
     number(out, 0, 4)
     number(out, 0, 1)
 }
@@ -710,6 +712,11 @@ fn mock_connection(mock: KafkaProdMock, mut stream: TcpStream, broker: i64) -> R
                 if state.disconnects == 1 { return Ok(void) }
                 number(out, 99, 4)
             },
+            62 => {
+                require(broker == 2, "stalled requests reach broker 2")
+                let _stalled = mock.state.update(|prev| { let mut s = prev; s.stalls += 1; s })
+                continue
+            },
             _ => { require(false, "unexpected Kafka production mock API") },
         }
         try mock_send(stream, correlation, out, key == 28 || key == 44)
@@ -746,9 +753,10 @@ fn check_echo(pool: KafkaBrokerPool, value: i64) -> void {
 fn exercise_pool(mock: KafkaProdMock) -> Result[void, KafkaError] {
     let mut config = KafkaPoolConfig.create()
     defer config.destroy()
-    config.client.request_timeout_ms = 1000
+    config.client.request_timeout_ms = 200
     config.max_in_flight_requests_per_connection = 2
     config.metadata_max_age_ms = 50
+    let before = mock.state.get().metadata_requests
     let pool = try KafkaBrokerPool.connect("127.0.0.1", mock.first.port, config)
     defer pool.close()
     require(try pool.leader_id("events", 0) == 2, "Metadata points to broker 2")
@@ -767,7 +775,65 @@ fn exercise_pool(mock: KafkaProdMock) -> Result[void, KafkaError] {
     let reply = try pool.request(2, 61, 0, false, body)
     defer reply.destroy()
     require(word(reply, 4, 4) == 99, "broker reconnected after the drop")
+    wait_for_mock(mock.state, |state| state.metadata_requests >= before + 2, "metadata refreshed periodically")
+    try exercise_request_timeout(pool, body, mock.state)
     return Ok(void)
+}
+
+fn exercise_request_timeout(pool: KafkaBrokerPool, body: ByteBuffer,
+                            state: Mutex[KafkaProdMockState]) -> Result[void, KafkaError] {
+    let callers = TaskMgr.isolated(2, 2)
+    callers.spawn(move || { expect_request_timeout(pool, body) }) catch |_| { require(false, "first stalled request") }
+    callers.spawn(move || { expect_request_timeout(pool, body) }) catch |_| { require(false, "second stalled request") }
+    require(callers.join(monotonic_now_ns() + 2000000000), "all stalled requests completed")
+    callers.destroy()
+    require(state.get().stalls == 2, "both stalled requests reached the same connection")
+    let reply = try pool.request(2, 61, 0, false, body)
+    defer reply.destroy()
+    require(word(reply, 4, 4) == 99, "timed-out generation was retired")
+    return Ok(void)
+}
+
+fn expect_request_timeout(pool: KafkaBrokerPool, body: ByteBuffer) -> void {
+    match pool.request(2, 62, 0, false, body) {
+        Ok(reply) => { reply.destroy(); require(false, "unexpected stalled request reply") },
+        Err(error) => { require(error.kind == KafkaErrorKind.Timeout, "pending requests got a timeout on failed generation") },
+    }
+}
+
+fn exercise_bootstrap_timeout() -> Result[void, KafkaError] {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| {
+        return Err(KafkaError { code: 0, kind: KafkaErrorKind.Protocol, message: "bind stalled bootstrap" })
+    }
+    defer listener.close()
+    let peer = TaskMgr.isolated(1, 1)
+    peer.spawn(move || { stall_bootstrap(listener) }) catch |_| { require(false, "spawn stalled bootstrap") }
+    let mut config = KafkaPoolConfig.create()
+    defer config.destroy()
+    config.client.request_timeout_ms = 100
+    let start = monotonic_now_ns()
+    match KafkaBrokerPool.connect("127.0.0.1", listener.port, config) {
+        Ok(pool) => { pool.close(); require(false, "unresponsive bootstrap succeeded") },
+        Err(error) => {
+            require(error.kind == KafkaErrorKind.Timeout && monotonic_now_ns() - start < 500000000,
+                    "bootstrap handshake obeyed the deadline")
+        },
+    }
+    require(peer.join(monotonic_now_ns() + 1000000000), "stalled bootstrap handler exited")
+    peer.destroy()
+    return Ok(void)
+}
+
+fn stall_bootstrap(listener: TcpListener) -> void {
+    let mut stream = listener.accept() catch |_| { return }
+    defer stream.close()
+    let request = mock_request(stream) catch |_| { return }
+    request.destroy()
+    // Keep the socket open until the connection attempt closes it. The guard
+    // keeps this fixture bounded if the client misses its own deadline.
+    let tcp = stream
+    let tail = with_cancel_shield(800, || { tcp.recv_owned_bytes(1) }) catch |_| { return }
+    tail.destroy()
 }
 
 fn expect_delivery(future: ProduceFuture, offset: i64) -> Result[void, KafkaError] {
@@ -1091,7 +1157,7 @@ fn main() -> i64 {
     let clients = TaskMgr.isolated(2, 0)
     let servers = TaskMgr.isolated(2, 2)
     let state = Mutex[KafkaProdMockState].create(KafkaProdMockState {
-        stopping: false, disconnects: 0, metadata_requests: 0, leader: 2,
+        stopping: false, disconnects: 0, stalls: 0, metadata_requests: 0, leader: 2,
         next_sequence: 0, producer_requests: 0, batches: 0, reroutes: 0,
         txn_sequence: 0, txn_touches: 0, txn_commits: 0, txn_aborts: 0, offset_adds: 0, offset_commits: 0, enlisted: false,
         joins: 0, syncs: 0, heartbeats: 0, leaves: 0, fetching_zero: 0, fetching_one: 0, assigned: 0, revoked: 0,
@@ -1102,7 +1168,8 @@ fn main() -> i64 {
     let mock = KafkaProdMock { first: first, second: second, clients: clients, state: state, complete_rejoin: complete_rejoin }
     servers.spawn(move || { mock_accept(mock, first, 1) }) catch |_| { require(false, "start broker 1") }
     servers.spawn(move || { mock_accept(mock, second, 2) }) catch |_| { require(false, "start broker 2") }
-    exercise_pool(mock) catch |error| { println(error.message); require(false, "broker pool scenario") }
+    exercise_pool(mock) catch |error| { require(false, error.message) }
+    exercise_bootstrap_timeout() catch |error| { require(false, error.message) }
     exercise_producer(mock) catch |error| { println(error.message); require(false, "async producer scenario") }
     require(state.get().next_sequence == 5 && state.get().producer_requests == 6, "close drained all records with bounded retries")
     exercise_transactions(mock) catch |error| { require(false, error.message) }
