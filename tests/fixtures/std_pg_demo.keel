@@ -97,6 +97,8 @@ fn expect_startup(stream: TcpStream, user: String) -> Result[void, NetErr] {
     cstring(expected, "keel")
     cstring(expected, "client_encoding")
     cstring(expected, "UTF8")
+    cstring(expected, "DateStyle")
+    cstring(expected, "ISO")
     put(expected, 0)
     let header = try read_exact(stream, 4)
     defer header.destroy()

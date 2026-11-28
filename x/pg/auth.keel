@@ -25,6 +25,8 @@ fn pg_startup(wire: PgWire, config: PgConfig) -> Result[void, PgError] {
     try pg_cstring(out, config.application_name)
     try pg_cstring(out, "client_encoding")
     try pg_cstring(out, "UTF8")
+    try pg_cstring(out, "DateStyle")
+    try pg_cstring(out, "ISO")
     try pg_put(out, 0)
     try pg_finish(out, 0)
     return wire.write_all(out)

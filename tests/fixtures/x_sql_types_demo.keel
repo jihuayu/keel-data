@@ -3,7 +3,7 @@
 import x.sql.{Decimal, DecimalErr, DecimalRounding, Date, Time, Timestamp, TemporalErr, Uuid, UuidErr, SqlScanner, SqlRow, SqlRowView, SqlValue, ScanErr, Null}
 import x.sqlite.{SqliteDb}
 import x.mysql.{MysqlClient, MysqlConfig, MysqlParam, MysqlRows}
-import x.pg.{PgClient, PgConfig, PgParam, PgRows}
+import x.pg.{PgClient, PgConfig, PgErrorKind, PgParam, PgRows}
 import std.bytes.{ByteBuffer, Bytes}
 import std.collections.{Vec}
 import std.encoding.{hex_decode}
@@ -455,12 +455,28 @@ fn pg_mock(peer: TcpStream) -> Result[void, NetErr] {
     let startup = try wire_read(peer, wire_read_word(length, 4, false) - 4)
     defer startup.destroy()
     assert(wire_read_word(startup, 4, false) == 196608)
+    let expected = wire_bytes()
+    defer expected.destroy()
+    wire_word(expected, 196608, 4, false)
+    wire_text(expected, "user"); wire_byte(expected, 0); wire_text(expected, "test"); wire_byte(expected, 0)
+    wire_text(expected, "database"); wire_byte(expected, 0); wire_text(expected, "test"); wire_byte(expected, 0)
+    wire_text(expected, "application_name"); wire_byte(expected, 0); wire_text(expected, "keel"); wire_byte(expected, 0)
+    wire_text(expected, "client_encoding"); wire_byte(expected, 0); wire_text(expected, "UTF8"); wire_byte(expected, 0)
+    wire_text(expected, "DateStyle"); wire_byte(expected, 0); wire_text(expected, "ISO"); wire_byte(expected, 0)
+    wire_byte(expected, 0)
+    assert(startup.eq(expected))
     let out = wire_bytes()
     let body = wire_bytes()
     defer out.destroy()
     defer body.destroy()
     wire_word(body, 0, 4, false)
     pg_frame(out, 82, body)
+    body.clear()
+    wire_text(body, "DateStyle")
+    wire_byte(body, 0)
+    wire_text(body, "ISO, MDY")
+    wire_byte(body, 0)
+    pg_frame(out, 83, body)
     body.clear()
     wire_byte(body, 73)
     pg_frame(out, 90, body)
@@ -476,6 +492,52 @@ fn pg_mock(peer: TcpStream) -> Result[void, NetErr] {
     try pg_expect(peer, 83)
     try pg_mock_reply(peer, true)
     return pg_expect(peer, 88)
+}
+
+fn pg_bad_datestyle_mock(peer: TcpStream) -> Result[void, NetErr] {
+    let length = try wire_read(peer, 4)
+    defer length.destroy()
+    let startup = try wire_read(peer, wire_read_word(length, 4, false) - 4)
+    defer startup.destroy()
+    assert(wire_read_word(startup, 4, false) == 196608)
+    let out = wire_bytes()
+    let body = wire_bytes()
+    defer out.destroy()
+    defer body.destroy()
+    wire_word(body, 0, 4, false)
+    pg_frame(out, 82, body)
+    body.clear()
+    wire_text(body, "DateStyle")
+    wire_byte(body, 0)
+    wire_text(body, "SQL, DMY")
+    wire_byte(body, 0)
+    pg_frame(out, 83, body)
+    body.clear()
+    wire_byte(body, 73)
+    pg_frame(out, 90, body)
+    return wire_send(peer, out)
+}
+
+fn check_pg_datestyle() -> Result[void, ScanErr] {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| { return Err(ScanErr.DriverError) }
+    defer listener.close()
+    let mgr = TaskMgr.isolated(1, 1)
+    defer mgr.destroy()
+    mgr.spawn(move || {
+        let mut peer = listener.accept() catch |_| { assert_msg(false, "accept PG DateStyle"); return }
+        defer peer.close()
+        pg_bad_datestyle_mock(peer) catch |_| { assert_msg(false, "PG DateStyle fixture") }
+    }) catch |_| { return Err(ScanErr.DriverError) }
+    let rejected = match PgClient.connect("127.0.0.1", listener.port, PgConfig.create("test", "test", "")) {
+        Err(error) => error.kind == PgErrorKind.Protocol && error.message == "PostgreSQL DateStyle must be ISO",
+        Ok(client) => {
+            client.close() catch |_| {}
+            false
+        },
+    }
+    assert(rejected)
+    assert(mgr.join(monotonic_now_ns() + 5000000000))
+    return Ok(void)
 }
 
 fn check_pg_rows(rows: PgRows, binary: bool) -> Result[void, ScanErr] {
@@ -515,6 +577,7 @@ fn check_pg() -> Result[void, ScanErr] {
     }) catch |_| { return Err(ScanErr.DriverError) }
     let client = PgClient.connect("127.0.0.1", listener.port, PgConfig.create("test", "test", ""))
         catch |_| { return Err(ScanErr.DriverError) }
+    assert(client.parameter("DateStyle") == Some("ISO, MDY"))
     let text = client.query("SELECT text_values") catch |_| { return Err(ScanErr.DriverError) }
     defer text.destroy()
     try check_pg_rows(text, false)
@@ -727,6 +790,7 @@ fn main() -> i32 {
     check_scanner() catch |_| { assert_msg(false, "scanner fixture") }
     check_sqlite() catch |_| { assert_msg(false, "SQLite scanner fixture") }
     check_pg() catch |_| { assert_msg(false, "PostgreSQL scanner fixture") }
+    check_pg_datestyle() catch |_| { assert_msg(false, "PostgreSQL DateStyle fixture") }
     check_mysql() catch |_| { assert_msg(false, "MySQL scanner fixture") }
     return 0
 }
