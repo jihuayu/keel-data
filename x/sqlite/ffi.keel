@@ -15,11 +15,11 @@ extern "c" fn keel_sqlite_get_autocommit(db: i64) -> i32
 extern "c" fn keel_sqlite_reset_session(db: i64) -> i32
 extern "c" fn keel_sqlite_interrupt(db: i64) -> i32
 @repr(.c)
-struct SqliteCheckpointFrames {
+struct SqliteWalFrames {
     log_frames: i32,
     checkpointed_frames: i32,
 }
-extern "c" fn keel_sqlite_wal_checkpoint(db: i64, mode: i32, frames: *mut SqliteCheckpointFrames) -> i32
+extern "c" fn keel_sqlite_wal_checkpoint(db: i64, mode: i32, frames: *mut SqliteWalFrames) -> i32
 extern "c" fn keel_sqlite_backup_to(db: i64, dest_path: String) -> i32
 extern "c" fn keel_sqlite_changes(db: i64) -> i64
 extern "c" fn keel_sqlite_total_changes(db: i64) -> i64
