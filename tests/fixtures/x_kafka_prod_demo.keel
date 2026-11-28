@@ -1302,7 +1302,7 @@ fn exercise_admin(mock: KafkaProdMock) -> Result[void, KafkaError] {
     defer pool.close()
     let admin = KafkaAdmin.create(pool)
     try admin_topics(admin)
-    try admin_config_changes(admin)
+    try admin_config_changes(admin, mock)
     try admin_groups(admin)
     try admin_offsets(admin)
     let state = mock.state.get()
@@ -1335,7 +1335,7 @@ fn admin_topics(admin: KafkaAdmin) -> Result[void, KafkaError] {
     return Ok(void)
 }
 
-fn admin_config_changes(admin: KafkaAdmin) -> Result[void, KafkaError] {
+fn admin_config_changes(admin: KafkaAdmin, mock: KafkaProdMock) -> Result[void, KafkaError] {
     let changes = Vec[KafkaConfigChange].create()
     defer changes.destroy()
     let resources = Vec[KafkaAdminConfigResource].create()
@@ -1349,11 +1349,29 @@ fn admin_config_changes(admin: KafkaAdmin) -> Result[void, KafkaError] {
     resources.clear()
     changes.push(KafkaConfigChange { name: "log.cleaner.threads", value: None, operation: KafkaConfigOperation.Delete })
     resources.push(KafkaAdminConfigResource { resource_type: 4, name: "2", changes: changes })
+    let invalid = Vec[KafkaConfigChange].create()
+    defer invalid.destroy()
+    invalid.push(KafkaConfigChange { name: "retention.ms", value: Some("5000"), operation: KafkaConfigOperation.Delete })
+    let before = mock.state.get().config_updates
+    resources.push(KafkaAdminConfigResource { resource_type: 2, name: "fresh", changes: invalid })
+    expect_config_preflight_failure(admin, resources, mock, before)
+    let _replaced = resources.set(1, KafkaAdminConfigResource { resource_type: 4, name: "invalid-broker", changes: changes })
+    expect_config_preflight_failure(admin, resources, mock, before)
+    let _removed = resources.pop()
     let modified = try admin.alter_configs(resources, true, false)
     defer modified.destroy()
     require(modified.items.len() == 1 && modified.items.iter_get(0).name == "2" &&
             modified.items.iter_get(0).error_code == 0, "IncrementalAlterConfigs succeeded")
     return Ok(void)
+}
+
+fn expect_config_preflight_failure(admin: KafkaAdmin, resources: Vec[KafkaAdminConfigResource],
+                                   mock: KafkaProdMock, before: i64) -> void {
+    match admin.alter_configs(resources, true, false) {
+        Ok(results) => { results.destroy(); require(false, "invalid config changes must fail locally") },
+        Err(error) => { require(error.kind == KafkaErrorKind.Protocol, "config preflight reports the invalid input") },
+    }
+    require(mock.state.get().config_updates == before, "config preflight sends no mutations for a partially invalid list")
 }
 
 fn admin_groups(admin: KafkaAdmin) -> Result[void, KafkaError] {

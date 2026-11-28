@@ -250,6 +250,9 @@ impl KafkaAdmin {
 
     pub fn alter_configs(self, resources: Vec[KafkaAdminConfigResource], incremental: bool,
                          validate_only: bool) -> Result[KafkaAdminConfigResults, KafkaError] {
+        for index in 0..resources.len() {
+            try validate_config_change(resources.iter_get(index), incremental, byte_len(self.pool.client_id))
+        }
         let results = try OwnedVec[KafkaAdminConfigResult].create(resources.len())
         let mut transferred = false
         defer { if !transferred { destroy_config_results(results.items) } }
@@ -273,10 +276,7 @@ impl KafkaAdmin {
     }
 
     fn config_peer(self, input: KafkaAdminConfigResource) -> Result[KafkaPoolPeer, KafkaError] {
-        if (input.resource_type == 4 && input.name != "") || input.resource_type == 8 {
-            let id = decimal(input.name, 2147483647) orelse { return Err(protocol("Kafka broker resource needs a numeric ID")) }
-            return self.pool.broker(id as i32)
-        }
+        if let Some(id) = try config_broker_id(input) { return self.pool.broker(id) }
         return self.controller_peer()
     }
 
@@ -470,6 +470,46 @@ fn destroy_admin_topic_results(results: Vec[KafkaAdminTopicResult]) -> void {
     results.destroy()
 }
 
+fn config_broker_id(input: KafkaAdminConfigResource) -> Result[Option[i32], KafkaError] {
+    if (input.resource_type == 4 && input.name != "") || input.resource_type == 8 {
+        let id = decimal(input.name, 2147483647) orelse { return Err(protocol("Kafka broker resource needs a numeric ID")) }
+        return Ok(Some(id as i32))
+    }
+    return Ok(None)
+}
+
+fn validate_config_change(input: KafkaAdminConfigResource, incremental: bool, client_id_bytes: i64) -> Result[void, KafkaError] {
+    let _broker = try config_broker_id(input)
+    let name = byte_len(input.name)
+    let count = input.changes.len()
+    if name > 32767 || count > kafka_max_frame() { return Err(limit()) }
+    // Bound the header and body in both encodings before negotiating versions.
+    let mut legacy_size = 28 + client_id_bytes + name
+    let mut compact_size = 22 + client_id_bytes + name + compact_config_prefix(name + 1) + compact_config_prefix(count + 1)
+    let operation_bytes = if incremental { 1 } else { 0 }
+    for index in 0..input.changes.len() {
+        let change = input.changes.iter_get(index)
+        if change.name == "" || (!incremental && change.operation != KafkaConfigOperation.Set) ||
+           (incremental && (change.operation == KafkaConfigOperation.Delete) != (change.value == None)) {
+            return Err(protocol("invalid Kafka config operation"))
+        }
+        let key = byte_len(change.name)
+        let value = match change.value { Some(text) => byte_len(text), None => 0 }
+        if key > 32767 || value > 32767 { return Err(limit()) }
+        legacy_size += 4 + operation_bytes + key + value
+        compact_size += 1 + operation_bytes + key + value + compact_config_prefix(key + 1) + compact_config_prefix(value + 1)
+        if legacy_size > kafka_max_frame() || compact_size > kafka_max_frame() { return Err(limit()) }
+    }
+    return Ok(void)
+}
+
+fn compact_config_prefix(value: i64) -> i64 {
+    if value < 128 { return 1 }
+    if value < 16384 { return 2 }
+    if value < 2097152 { return 3 }
+    return 4
+}
+
 fn write_config_change(out: ByteBuffer, input: KafkaAdminConfigResource, incremental: bool,
                        validate_only: bool, compact: bool) -> Result[void, KafkaError] {
     try array_size(out, 1, compact)
@@ -478,10 +518,6 @@ fn write_config_change(out: ByteBuffer, input: KafkaAdminConfigResource, increme
     try array_size(out, input.changes.len(), compact)
     for index in 0..input.changes.len() {
         let change = input.changes.iter_get(index)
-        if change.name == "" || (!incremental && change.operation != KafkaConfigOperation.Set) ||
-           (incremental && (change.operation == KafkaConfigOperation.Delete) != (change.value == None)) {
-            return Err(protocol("invalid Kafka config operation"))
-        }
         try string(out, change.name, compact)
         if incremental {
             let operation: u8 = match change.operation {
