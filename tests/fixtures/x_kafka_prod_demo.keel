@@ -5,7 +5,7 @@ import std.bytes.{Bytes, ByteBuffer}
 import std.collections.{Vec}
 import std.net.{TcpListener, TcpStream, NetErr}
 import std.sync.{Completion, Mutex}
-import std.task.{TaskMgr, monotonic_now_ns, with_cancel_shield}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns, with_cancel_shield}
 import std.text.scan.{byte_len}
 
 extern "c" fn keel_rt_audit_live_bytes() -> i64
@@ -97,6 +97,7 @@ struct KafkaProdMockState {
     stopping: bool,
     disconnects: i64,
     stalls: i64,
+    broker_two_connections: i64,
     metadata_requests: i64,
     hold_refresh: bool,
     refresh_waiting: bool,
@@ -162,7 +163,7 @@ fn mock_request(stream: TcpStream) -> Result[ByteBuffer, NetErr] {
 fn mock_versions(out: ByteBuffer, version: i64) -> void {
     require(version == 3, "flexible ApiVersions")
     number(out, 0, 2)
-    number(out, 26, 1)
+    number(out, 27, 1)
     mock_api(out, 0, 3)
     mock_api(out, 1, 4)
     mock_api(out, 2, 5)
@@ -188,6 +189,7 @@ fn mock_versions(out: ByteBuffer, version: i64) -> void {
     mock_api(out, 60, 0)
     mock_api(out, 61, 0)
     mock_api(out, 62, 0)
+    mock_api(out, 63, 0)
     number(out, 0, 4)
     number(out, 0, 1)
 }
@@ -824,6 +826,7 @@ fn mock_connection(mock: KafkaProdMock, mut stream: TcpStream, broker: i64) -> R
                 let _stalled = mock.state.update(|prev| { let mut s = prev; s.stalls += 1; s })
                 continue
             },
+            63 => { number(out, broker, 4) },
             _ => { require(false, "unexpected Kafka production mock API") },
         }
         try mock_send(stream, correlation, out, key == 28 || key == 44)
@@ -838,6 +841,9 @@ fn mock_accept(mock: KafkaProdMock, listener: TcpListener, broker: i64) -> void 
             let mut peer = stream
             peer.close()
             return
+        }
+        if broker == 2 {
+            let _counted = mock.state.update(|prev| { let mut s = prev; s.broker_two_connections += 1; s })
         }
         mock.clients.spawn(move || { mock_connection(mock, stream, broker) catch |_| {} }) catch |_| {
             require(false, "mock connection task admitted")
@@ -867,6 +873,7 @@ fn exercise_pool(mock: KafkaProdMock) -> Result[void, KafkaError] {
     let pool = try KafkaBrokerPool.connect("127.0.0.1", mock.first.port, config)
     defer pool.close()
     require(try pool.leader_id("events", 0) == 2, "Metadata points to broker 2")
+    try exercise_reader_lifetime(pool, mock)
     let callers = TaskMgr.isolated(2, 2)
     callers.spawn(move || { check_echo(pool, 7) }) catch |_| { require(false, "first concurrent request") }
     callers.spawn(move || { check_echo(pool, 42) }) catch |_| { require(false, "second concurrent request") }
@@ -885,6 +892,28 @@ fn exercise_pool(mock: KafkaProdMock) -> Result[void, KafkaError] {
     wait_for_mock(mock.state, |state| state.metadata_requests >= before + 2, "metadata refreshed periodically")
     try exercise_cached_routing(pool, body, mock)
     try exercise_request_timeout(pool, body, mock.state)
+    return Ok(void)
+}
+
+fn exercise_reader_lifetime(pool: KafkaBrokerPool, mock: KafkaProdMock) -> Result[void, KafkaError] {
+    let callers = TaskMgr.isolated(1, 1)
+    defer callers.destroy()
+    let scope = TaskScope.create(callers, monotonic_now_ns() + 300000000)
+    let body = owned("")
+    defer body.destroy()
+    scope.spawn(move || {
+        let reply = pool.request(2, 63, 0, false, body) catch |error| { require(false, error.message); return }
+        reply.destroy()
+    }) catch |_| { require(false, "open broker from a bounded caller scope") }
+    require(scope.join() == 0, "bounded caller completed its request")
+    let opened = mock.state.get().broker_two_connections
+    scope.cancel()
+    scope.destroy()
+    test_pause(350)
+    let reply = try pool.request(2, 63, 0, false, body)
+    defer reply.destroy()
+    require(word(reply, 4, 4) == 2 && mock.state.get().broker_two_connections == opened,
+            "pool reused the connection after the opening caller scope ended")
     return Ok(void)
 }
 
@@ -1378,7 +1407,7 @@ fn main() -> i64 {
     let clients = TaskMgr.isolated(2, 0)
     let servers = TaskMgr.isolated(2, 2)
     let state = Mutex[KafkaProdMockState].create(KafkaProdMockState {
-        stopping: false, disconnects: 0, stalls: 0, metadata_requests: 0, leader: 2,
+        stopping: false, disconnects: 0, stalls: 0, broker_two_connections: 0, metadata_requests: 0, leader: 2,
         hold_refresh: false, refresh_waiting: false,
         next_sequence: 0, producer_requests: 0, batches: 0, reroutes: 0,
         txn_sequence: 0, txn_touches: 0, txn_commits: 0, txn_aborts: 0, offset_adds: 0, offset_commits: 0, enlisted: false,

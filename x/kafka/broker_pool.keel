@@ -464,7 +464,9 @@ fn start_multiplex(wire: KafkaWire, versions: Vec[KafkaApiVersion], pool: KafkaB
     let connection = KafkaMultiplex {
         wire: wire, versions: versions, generation: generation, next_id: next_id,
         pending: pending, failed: failed, lock: CoMutex.create(), ready: Channel.create(pool.max_in_flight),
-        scope: TaskScope.create(pool.manager, 0),
+        // Scope creation consults ambient cancellation. Mask it while creating
+        // this scope so its lifetime belongs to the connection.
+        scope: with_cancel_shield(0, || { TaskScope.create(pool.manager, 0) }),
     }
     connection.scope.spawn(move || { connection.read_replies() }) catch |_| {
         connection.destroy_state()
@@ -526,6 +528,7 @@ impl KafkaMultiplex {
     }
 
     fn read_replies(self) -> void {
+        defer self.fail(disconnected())
         while let Ok(_) = self.ready.recv() {
             if self.failure() != None { return }
             let frame = self.wire.response_frame() catch |error| { self.fail(error); return }
