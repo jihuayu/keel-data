@@ -114,6 +114,15 @@ fn check_temporal() -> Result[void, TemporalErr] {
     assert(match Timestamp.parse("2024-01-01T00:00:00.1234567890Z") { Err(TemporalErr.InvalidSyntax) => true, _ => false })
     assert(match Timestamp.parse("2023-02-29T00:00:00Z") { Err(TemporalErr.InvalidDate) => true, _ => false })
 
+    let leap_second = try Timestamp.parse("2017-01-01T07:59:60.123456789+08:00")
+    assert(leap_second.is_leap_second() && leap_second.time().second() == 59)
+    assert(leap_second.to_utc().to_string() == "2016-12-31T23:59:60.123456789Z")
+    assert((try leap_second.with_offset(-19800)).to_string() == "2016-12-31T18:29:60.123456789-05:30")
+    assert(leap_second.cmp(try Timestamp.parse("2016-12-31T23:59:59.999999999Z")) > 0)
+    assert(leap_second.cmp(try Timestamp.parse("2017-01-01T00:00:00Z")) < 0)
+    assert(leap_second.to_unix_seconds() == 1483228799)
+    assert(match Timestamp.parse("2017-12-31T23:59:60Z") { Err(TemporalErr.InvalidTime) => true, _ => false })
+
     let before = Timestamp.from_unix_nanos(-1)
     assert(before.to_unix_seconds() == -1 && before.nanosecond() == 999999999)
     assert(before.to_string() == "1969-12-31T23:59:59.999999999Z")
