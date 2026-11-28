@@ -162,18 +162,37 @@ impl AmqpWire {
         return self.last_read_ns + self.heartbeat_secs * 2000000000
     }
 
-    fn read_buffered_byte(mut self) -> Result[bool, AmqpError] {
-        let chunk = try amqp_buffer(1)
+    fn read_available(mut self) -> Result[void, AmqpError] {
+        let mut input = self.buffered_input orelse { return Err(AmqpError.Protocol("missing AMQP read buffer")) }
+        if self.buffered_offset > 0 {
+            let unread = input.slice_owned(self.buffered_offset, input.len())
+                catch |e| { return Err(AmqpError.Bytes(e)) }
+            input.destroy()
+            input = unread
+            self.buffered_input = Some(unread)
+            self.buffered_offset = 0
+        }
+        // Bound the read-ahead retained until the caller resumes frame parsing.
+        let limit = 65536
+        let start = input.len()
+        if start == limit { return Err(AmqpError.DeliveryLimit) }
+        let chunk = try amqp_buffer(4096)
         defer chunk.destroy()
-        let count = unsafe { recv(self.stream.fd as i32, chunk.as_mut_ptr(), 1, 0) }
-        if count < 0 { return Ok(false) }
-        if count > 1 { return Err(AmqpError.Protocol("invalid AMQP socket read length")) }
-        if count == 0 { return Err(AmqpError.Closed) }
-        chunk.set_len(count)
+        while input.len() < limit {
+            let remaining = limit - input.len()
+            let size = if remaining < 4096 { remaining } else { 4096 }
+            // TcpStream sockets are nonblocking, so this drains only ready bytes.
+            let count = unsafe { recv(self.stream.fd as i32, chunk.as_mut_ptr(), size as usize, 0) }
+            if count <= 0 {
+                if input.len() > start { break }
+                if count == 0 { return Err(AmqpError.Closed) }
+                return Err(AmqpError.HeartbeatTimeout)
+            }
+            chunk.set_len(count)
+            try amqp_append(input, chunk)
+        }
         self.last_read_ns = monotonic_now_ns()
-        let buffered_input = self.buffered_input orelse { return Err(AmqpError.Protocol("missing AMQP read buffer")) }
-        try amqp_append(buffered_input, chunk)
-        return Ok(true)
+        return Ok(void)
     }
 
     fn drain_buffered(mut self, out: ByteBuffer, size: i64) -> Result[void, AmqpError] {
@@ -196,37 +215,39 @@ impl AmqpWire {
 
     fn check_inbound_liveness(mut self) -> Result[void, AmqpError] {
         if self.heartbeat_secs == 0 || monotonic_now_ns() < self.inbound_deadline_ns() { return Ok(void) }
-        if try self.read_buffered_byte() { return Ok(void) }
-        return Err(AmqpError.HeartbeatTimeout)
+        return self.read_available()
     }
 
-    fn wait_readable(mut self) -> Result[void, AmqpError] {
-        if monotonic_now_ns() >= self.inbound_deadline_ns() {
-            if try self.read_buffered_byte() { return Ok(void) }
-            return Err(AmqpError.HeartbeatTimeout)
+    fn wait_readable(mut self) -> Result[bool, AmqpError] {
+        let deadline = self.inbound_deadline_ns()
+        if monotonic_now_ns() < deadline {
+            let reactor = unsafe { keel_default_reactor() }
+            if reactor == 0 { return Err(AmqpError.Network(NetErr.IoFailed)) }
+            let ready = unsafe {
+                keel_reactor_wait_fd(reactor, self.stream.fd, 1, keel_cancel_current(), deadline as u64)
+            }
+            if ready == 0 { return Ok(false) }
+            if ready != 9 { return Err(AmqpError.Network(NetErr.IoFailed)) }
         }
-        let reactor = unsafe { keel_default_reactor() }
-        if reactor == 0 { return Err(AmqpError.Network(NetErr.IoFailed)) }
-        let ready = unsafe {
-            keel_reactor_wait_fd(reactor, self.stream.fd, 1, keel_cancel_current(), self.inbound_deadline_ns() as u64)
-        }
-        if ready == 0 { return Ok(void) }
-        if ready == 9 { return Err(AmqpError.HeartbeatTimeout) }
-        return Err(AmqpError.Network(NetErr.IoFailed))
+        try self.read_available()
+        return Ok(true) // Readable bytes are already buffered.
     }
 
     fn heartbeat(mut self) -> Result[void, AmqpError] {
         if self.heartbeat_secs == 0 { return Ok(void) }
         try self.check_inbound_liveness()
+        return self.send_heartbeat()
+    }
+
+    fn send_heartbeat(mut self) -> Result[void, AmqpError] {
         let data = try amqp_buffer(0)
         defer data.destroy()
         return self.send_frame(8, 0, data)
     }
 
     fn maybe_heartbeat(mut self) -> Result[void, AmqpError] {
-        if self.heartbeat_secs > 0 { try self.check_inbound_liveness() }
         if self.heartbeat_secs > 0 && monotonic_now_ns() - self.last_write_ns >= self.heartbeat_secs * 500000000 {
-            return self.heartbeat()
+            return self.send_heartbeat()
         }
         return Ok(void)
     }
@@ -235,9 +256,7 @@ impl AmqpWire {
         while out.len() < size {
             try self.drain_buffered(out, size)
             if out.len() == size { return Ok(void) }
-            if self.heartbeat_secs > 0 { try self.wait_readable() }
-            try self.drain_buffered(out, size)
-            if out.len() == size { return Ok(void) }
+            if self.heartbeat_secs > 0 && (try self.wait_readable()) { continue }
             let remaining = size - out.len()
             let chunk = self.stream.recv_owned_bytes(if remaining > 65536 { 65536 } else { remaining })
                 catch |e| { return Err(AmqpError.Network(e)) }
