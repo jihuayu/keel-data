@@ -66,7 +66,7 @@ fn amqp_has_zero(text: String) -> bool {
     return false
 }
 
-fn negotiated(first: i64, second: i64) -> i64 {
+fn amqp_negotiate_limit(first: i64, second: i64) -> i64 {
     if first == 0 { return second }
     if second == 0 || first < second { return first }
     return second
@@ -173,9 +173,9 @@ impl AmqpClient {
         let offered_heartbeat = (try fields.number(2)) as i64
         try fields.done()
         if offered_frame != 0 && offered_frame < 4096 { return Err(AmqpError.Protocol("broker frame_max is below 4096")) }
-        let channel_max = negotiated(config.channel_max as i64, offered_channels)
-        let frame_max = negotiated(config.frame_max, offered_frame)
-        let heartbeat = negotiated(config.heartbeat_secs as i64, offered_heartbeat)
+        let channel_max = amqp_negotiate_limit(config.channel_max as i64, offered_channels)
+        let frame_max = amqp_negotiate_limit(config.frame_max, offered_frame)
+        let heartbeat = amqp_negotiate_limit(config.heartbeat_secs as i64, offered_heartbeat)
         let reply = try amqp_method(10, 31)
         defer reply.destroy()
         try amqp_write(reply, channel_max as u64, 2)

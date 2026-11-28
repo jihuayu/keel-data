@@ -17,7 +17,7 @@ struct NatsJson {
     pos: i64,
 }
 
-fn bad_info() -> NatsError { return NatsError.Protocol("invalid NATS INFO") }
+fn invalid_nats_info() -> NatsError { return NatsError.Protocol("invalid NATS INFO") }
 
 fn nats_hex(ch: i64) -> bool {
     return (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 70) || (ch >= 97 && ch <= 102)
@@ -38,7 +38,7 @@ impl NatsJson {
 
     fn need(mut self, ch: i64) -> Result[void, NatsError] {
         self.whitespace()
-        if self.peek() != ch { return Err(bad_info()) }
+        if self.peek() != ch { return Err(invalid_nats_info()) }
         self.pos += 1
         return Ok(void)
     }
@@ -50,26 +50,26 @@ impl NatsJson {
             let ch = self.peek()
             self.pos += 1
             if ch == 34 { return Ok(byte_slice(self.source, first, self.pos - 1)) }
-            if ch < 32 { return Err(bad_info()) }
+            if ch < 32 { return Err(invalid_nats_info()) }
             if ch == 92 {
                 let escape = self.peek()
                 self.pos += 1
                 if escape == 117 {
                     for _ in 0..4 {
-                        if !nats_hex(self.peek()) { return Err(bad_info()) }
+                        if !nats_hex(self.peek()) { return Err(invalid_nats_info()) }
                         self.pos += 1
                     }
                 } else if escape != 34 && escape != 92 && escape != 47 && escape != 98 &&
                     escape != 102 && escape != 110 && escape != 114 && escape != 116 {
-                    return Err(bad_info())
+                    return Err(invalid_nats_info())
                 }
             }
         }
-        return Err(bad_info())
+        return Err(invalid_nats_info())
     }
 
     fn digits(mut self) -> Result[void, NatsError] {
-        if !nats_digit(self.peek()) { return Err(bad_info()) }
+        if !nats_digit(self.peek()) { return Err(invalid_nats_info()) }
         while nats_digit(self.peek()) { self.pos += 1 }
         return Ok(void)
     }
@@ -88,13 +88,13 @@ impl NatsJson {
 
     fn literal(mut self, text: String) -> Result[void, NatsError] {
         let end = self.pos + byte_len(text)
-        if byte_slice(self.source, self.pos, end) != text { return Err(bad_info()) }
+        if byte_slice(self.source, self.pos, end) != text { return Err(invalid_nats_info()) }
         self.pos = end
         return Ok(void)
     }
 
     fn skip_value(mut self, depth: i64) -> Result[void, NatsError] {
-        if depth > 32 { return Err(bad_info()) }
+        if depth > 32 { return Err(invalid_nats_info()) }
         self.whitespace()
         let ch = self.peek()
         if ch == 34 { try self.string_span(); return Ok(void) }
@@ -132,12 +132,12 @@ fn parse_nats_info(source: String) -> Result[NatsInfo, NatsError] {
             let first = reader.pos
             try reader.skip_value(0)
             if key == "max_payload" {
-                let size = parse_i64(byte_slice(source, first, reader.pos)) orelse { return Err(bad_info()) }
-                if size < 1 { return Err(bad_info()) }
+                let size = parse_i64(byte_slice(source, first, reader.pos)) orelse { return Err(invalid_nats_info()) }
+                if size < 1 { return Err(invalid_nats_info()) }
                 info.max_payload = Some(size)
             } else if key == "headers" || key == "tls_required" {
                 let value = byte_slice(source, first, reader.pos)
-                if value != "true" && value != "false" { return Err(bad_info()) }
+                if value != "true" && value != "false" { return Err(invalid_nats_info()) }
                 if key == "headers" { info.headers = value == "true" } else { info.tls_required = value == "true" }
             }
             reader.whitespace()
@@ -147,7 +147,7 @@ fn parse_nats_info(source: String) -> Result[NatsInfo, NatsError] {
     }
     try reader.need(125)
     reader.whitespace()
-    if reader.pos != byte_len(source) { return Err(bad_info()) }
+    if reader.pos != byte_len(source) { return Err(invalid_nats_info()) }
     return Ok(info)
 }
 

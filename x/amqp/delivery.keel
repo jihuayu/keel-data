@@ -79,7 +79,7 @@ fn amqp_clone(bytes: ByteBuffer) -> Result[ByteBuffer, AmqpError] {
     return Ok(bytes.slice_owned(0, bytes.len()) catch |e| { return Err(AmqpError.Bytes(e)) })
 }
 
-fn read_content_header(data: ByteBuffer) -> Result[u64, AmqpError] {
+fn read_amqp_content_header(data: ByteBuffer) -> Result[u64, AmqpError] {
     let mut fields = AmqpFields { data: data, pos: 0 }
     let class_id = try fields.number(2)
     let weight = try fields.number(2)
@@ -142,7 +142,7 @@ impl AmqpClient {
         let mut incoming = channel.incoming orelse { return Err(AmqpError.Protocol("AMQP content arrived without Basic.Deliver")) }
         if frame.kind == 2 {
             if incoming.content != None { return Err(AmqpError.Protocol("duplicate AMQP content header")) }
-            let size = try read_content_header(frame.payload)
+            let size = try read_amqp_content_header(frame.payload)
             if size > self.max_message_bytes as u64 || size > (self.max_pending_bytes - self.pending_bytes) as u64 {
                 return Err(AmqpError.DeliveryLimit)
             }
