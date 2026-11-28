@@ -148,6 +148,7 @@ fn broker_exchange(stream: TlsStream, mode: i64) -> Result[void, NetErr] {
         "MSG events.one 1 3\r\nxyz\r\nPONG\r\n",
     )
 
+    if mode == 8 { try tls_send(stream, "MSG events.one 1 3\r\nx") }
     if mode == 4 {
         stream.abort()
     } else {
@@ -226,8 +227,7 @@ fn tls_url(port: i64) -> String {
     return "nats+tls://localhost:" ++ fmt_i64(port)
 }
 
-fn trusted_flow(abrupt: bool) -> Result[void, NatsTlsError] {
-    let mode = if abrupt { 4 } else { 0 }
+fn trusted_flow(mode: i64) -> Result[void, NatsTlsError] {
     let mut listener = tcp_listen_loopback() catch |_| {
         return Err(NatsTlsError.Network(NetErr.BindFailed))
     }
@@ -276,7 +276,19 @@ fn trusted_flow(abrupt: bool) -> Result[void, NatsTlsError] {
     require(message_payload.eq(expected), "TLS client queued MSG payload")
     message.destroy()
 
-    if abrupt {
+    if mode == 8 {
+        match client.next_message() {
+            Ok(message) => {
+                message.destroy()
+                require(false, "TLS close_notify produced a truncated MSG")
+            },
+            Err(NatsTlsError.Protocol(_)) => {},
+            Err(_) => { require(false, "TLS close_notify inside MSG returned the wrong error") },
+        }
+        require(client.state() == NatsTlsState.Failed && client.failed() &&
+            !client.peer_closed_cleanly(), "TLS close_notify inside MSG failure state",
+        )
+    } else if mode == 4 {
         let failed = client.wait_for_eof()
         match failed {
             Ok(_) => { require(false, "abrupt TLS EOF was reported as clean") },
@@ -438,11 +450,11 @@ fn main() -> i64 {
         require(false, "TLS backend is unavailable")
         return 1
     }
-    trusted_flow(false) catch |error| {
+    trusted_flow(0) catch |error| {
         require(false, "trusted TLS flow: " ++ error_label(error))
         return 2
     }
-    trusted_flow(true) catch |error| {
+    trusted_flow(4) catch |error| {
         require(false, "abrupt TLS shutdown: " ++ error_label(error))
         return 3
     }
@@ -479,6 +491,10 @@ fn main() -> i64 {
     stalled_greeting() catch |error| {
         require(false, "stalled greeting: " ++ error_label(error))
         return 9
+    }
+    trusted_flow(8) catch |error| {
+        require(false, "truncated MSG close_notify: " ++ error_label(error))
+        return 10
     }
     println("NATS TLS broker PASS")
     return 0

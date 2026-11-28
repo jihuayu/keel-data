@@ -102,7 +102,12 @@ impl NatsTlsWire {
 
     fn fill(mut self, out: ByteBuffer, size: i64) -> Result[void, NatsTlsError] {
         while out.len() < size {
-            let chunk = try self.available()
+            let chunk = self.available() catch |error| {
+                if error == NatsTlsError.Closed {
+                    return Err(nats_tls_protocol("truncated NATS message"))
+                }
+                return Err(error)
+            }
             let remaining = size - out.len()
             let last = if remaining < chunk.len() - self.offset { self.offset + remaining } else { chunk.len() }
             try nats_tls_copy(out, chunk, self.offset, last)
