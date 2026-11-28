@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.keel.dev/data-protocols/promrw-retry-cases.v1.schema.json",
+  "title": "Prometheus Remote Write retry and overload decisions",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "version", "cases"],
+  "properties": {
+    "schema": { "const": "keel.promrw.retry-cases.v1" },
+    "version": { "const": "0.5.0" },
+    "cases": {
+      "type": "array",
+      "minItems": 10,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "attempt",
+          "inflight",
+          "http_status",
+          "queue_full",
+          "retry_after_ms",
+          "random_fraction",
+          "expected"
+        ],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "attempt": { "type": "integer", "minimum": 1, "maximum": 6 },
+          "inflight": { "type": "integer", "minimum": 1, "maximum": 4 },
+          "http_status": { "type": ["integer", "null"], "minimum": 100, "maximum": 599 },
+          "queue_full": { "type": "boolean" },
+          "retry_after_ms": { "type": ["integer", "null"], "minimum": 0 },
+          "random_fraction": { "type": "number", "minimum": 0, "maximum": 1 },
+          "expected": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["decision", "next_inflight", "retry", "backoff_ms"],
+            "properties": {
+              "decision": {
+                "enum": [
+                  "success",
+                  "retry",
+                  "reject",
+                  "split",
+                  "fail_fast",
+                  "exhausted"
+                ]
+              },
+              "next_inflight": { "type": "integer", "minimum": 1, "maximum": 4 },
+              "retry": { "type": "boolean" },
+              "backoff_ms": { "type": ["integer", "null"], "minimum": 0 }
+            }
+          }
+        }
+      }
+    }
+  }
+}

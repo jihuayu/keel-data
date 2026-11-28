@@ -1,0 +1,206 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.keel.dev/data-protocols/otlp-signal-matrix.v1.schema.json",
+  "title": "Keel OTLP HTTP and gRPC signal matrix",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "version",
+    "entries",
+    "http",
+    "grpc",
+    "retry",
+    "partial_success"
+  ],
+  "properties": {
+    "schema": { "const": "keel.otlp.signal-matrix.v1" },
+    "version": { "const": "0.5.0" },
+    "entries": {
+      "type": "array",
+      "minItems": 9,
+      "maxItems": 9,
+      "items": { "$ref": "#/$defs/entry" }
+    },
+    "http": { "$ref": "#/$defs/httpContract" },
+    "grpc": { "$ref": "#/$defs/grpcContract" },
+    "retry": { "$ref": "#/$defs/retry" },
+    "partial_success": { "$ref": "#/$defs/partialSuccess" }
+  },
+  "$defs": {
+    "entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "transport",
+        "encoding",
+        "signal",
+        "method",
+        "path",
+        "content_type",
+        "request_type",
+        "response_type",
+        "fixture"
+      ],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "transport": { "enum": ["http", "grpc"] },
+        "encoding": { "enum": ["protobuf", "json"] },
+        "signal": { "enum": ["traces", "metrics", "logs"] },
+        "method": { "const": "POST" },
+        "path": { "type": "string", "pattern": "^/" },
+        "content_type": {
+          "enum": [
+            "application/x-protobuf",
+            "application/json",
+            "application/grpc"
+          ]
+        },
+        "request_type": { "type": "string", "pattern": "^opentelemetry\\.proto\\." },
+        "response_type": { "type": "string", "pattern": "^opentelemetry\\.proto\\." },
+        "fixture": { "type": "string", "minLength": 1 },
+        "rpc_service": { "type": "string", "pattern": "^opentelemetry\\.proto\\." },
+        "rpc_method": { "const": "Export" }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": ["transport"],
+            "properties": { "transport": { "const": "grpc" } }
+          },
+          "then": { "required": ["rpc_service", "rpc_method"] }
+        },
+        {
+          "if": {
+            "required": ["transport"],
+            "properties": { "transport": { "const": "http" } }
+          },
+          "then": {
+            "properties": {
+              "rpc_service": false,
+              "rpc_method": false
+            }
+          }
+        }
+      ]
+    },
+    "httpContract": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "method",
+        "success_statuses",
+        "retryable_statuses",
+        "non_retryable_statuses",
+        "request_headers_required",
+        "response_content_type"
+      ],
+      "properties": {
+        "method": { "const": "POST" },
+        "success_statuses": {
+          "type": "array",
+          "const": [200]
+        },
+        "retryable_statuses": {
+          "type": "array",
+          "const": [429, 502, 503, 504]
+        },
+        "non_retryable_statuses": {
+          "type": "array",
+          "const": [400, 401, 403, 404, 413]
+        },
+        "request_headers_required": {
+          "type": "array",
+          "const": ["Content-Type"]
+        },
+        "response_content_type": { "const": "matches_request_encoding" }
+      }
+    },
+    "grpcContract": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "method",
+        "content_type",
+        "encoding",
+        "success_statuses",
+        "retryable_statuses",
+        "non_retryable_statuses",
+        "timeout_header"
+      ],
+      "properties": {
+        "method": { "const": "POST" },
+        "content_type": { "const": "application/grpc" },
+        "encoding": { "const": "protobuf" },
+        "success_statuses": {
+          "type": "array",
+          "const": [0]
+        },
+        "retryable_statuses": {
+          "type": "array",
+          "const": [8, 14]
+        },
+        "non_retryable_statuses": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 0, "maximum": 16 }
+        },
+        "timeout_header": { "const": "grpc-timeout" }
+      }
+    },
+    "retry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "max_attempts",
+        "initial_backoff_ms",
+        "max_backoff_ms",
+        "multiplier",
+        "jitter",
+        "honor_retry_after"
+      ],
+      "properties": {
+        "max_attempts": { "type": "integer", "minimum": 1 },
+        "initial_backoff_ms": { "type": "integer", "minimum": 1 },
+        "max_backoff_ms": { "type": "integer", "minimum": 1 },
+        "multiplier": { "type": "number", "minimum": 1 },
+        "jitter": { "const": "full" },
+        "honor_retry_after": { "const": true }
+      }
+    },
+    "partialSuccess": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["success_statuses", "fields", "rules"],
+      "properties": {
+        "success_statuses": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["http", "grpc"],
+          "properties": {
+            "http": { "const": 200 },
+            "grpc": { "const": 0 }
+          }
+        },
+        "fields": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["traces", "metrics", "logs"],
+          "properties": {
+            "traces": { "const": "rejectedSpans" },
+            "metrics": { "const": "rejectedDataPoints" },
+            "logs": { "const": "rejectedLogRecords" }
+          }
+        },
+        "rules": {
+          "type": "array",
+          "const": [
+            "partial success remains a successful transport status",
+            "omitted or zero rejected counts are not encoded",
+            "a non-empty errorMessage accompanies every rejected count"
+          ]
+        }
+      }
+    }
+  }
+}

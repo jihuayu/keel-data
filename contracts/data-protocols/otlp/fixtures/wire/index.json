@@ -1,0 +1,36 @@
+{
+  "schema": "keel.otlp.wire-index.v1",
+  "version": "0.5.0",
+  "fixtures": [
+    {
+      "signal": "traces",
+      "file": "fixtures/wire/traces.hex",
+      "sha256": "sha256:65b9abfb00afd16a58033458d53ceb5f4ff6e0727a6a096f6da146dc013b0df5",
+      "message_type": "opentelemetry.proto.collector.trace.v1.ExportTraceServiceRequest",
+      "response_type": "opentelemetry.proto.collector.trace.v1.ExportTraceServiceResponse",
+      "top_level_field": 1,
+      "marker_kind": "span_name",
+      "marker": "GET /api/orders"
+    },
+    {
+      "signal": "metrics",
+      "file": "fixtures/wire/metrics.hex",
+      "sha256": "sha256:3851d0019f36ff0443e374458dd73951fdd0fa422c482c13391ecda498ef21a0",
+      "message_type": "opentelemetry.proto.collector.metrics.v1.ExportMetricsServiceRequest",
+      "response_type": "opentelemetry.proto.collector.metrics.v1.ExportMetricsServiceResponse",
+      "top_level_field": 1,
+      "marker_kind": "metric_name",
+      "marker": "http.server.request.duration"
+    },
+    {
+      "signal": "logs",
+      "file": "fixtures/wire/logs.hex",
+      "sha256": "sha256:3fd7683eacc7d2346f9f4ac1118b8d32049918af6a6151613c5d1c763e699098",
+      "message_type": "opentelemetry.proto.collector.logs.v1.ExportLogsServiceRequest",
+      "response_type": "opentelemetry.proto.collector.logs.v1.ExportLogsServiceResponse",
+      "top_level_field": 1,
+      "marker_kind": "log_body",
+      "marker": "order created"
+    }
+  ]
+}

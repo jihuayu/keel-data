@@ -1,0 +1,296 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.keel.dev/data-protocols/otlp-http-json.v1.schema.json",
+  "title": "Canonical OTLP/HTTP JSON request shapes",
+  "oneOf": [
+    { "$ref": "#/$defs/tracesRequest" },
+    { "$ref": "#/$defs/metricsRequest" },
+    { "$ref": "#/$defs/logsRequest" }
+  ],
+  "$defs": {
+    "uint64String": {
+      "type": "string",
+      "pattern": "^[0-9]+$"
+    },
+    "traceId": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "spanId": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{16}$"
+    },
+    "anyValue": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["stringValue"],
+          "properties": { "stringValue": { "type": "string" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["intValue"],
+          "properties": { "intValue": { "type": "string", "pattern": "^-?[0-9]+$" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["doubleValue"],
+          "properties": { "doubleValue": { "type": "number" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["boolValue"],
+          "properties": { "boolValue": { "type": "boolean" } }
+        }
+      ]
+    },
+    "keyValue": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key", "value"],
+      "properties": {
+        "key": { "type": "string", "minLength": 1 },
+        "value": { "$ref": "#/$defs/anyValue" }
+      }
+    },
+    "resource": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["attributes"],
+      "properties": {
+        "attributes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/keyValue" }
+        }
+      }
+    },
+    "scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "version"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "version": { "type": "string", "minLength": 1 }
+      }
+    },
+    "span": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "traceId",
+        "spanId",
+        "name",
+        "kind",
+        "startTimeUnixNano",
+        "endTimeUnixNano",
+        "attributes",
+        "status",
+        "flags"
+      ],
+      "properties": {
+        "traceId": { "$ref": "#/$defs/traceId" },
+        "spanId": { "$ref": "#/$defs/spanId" },
+        "name": { "type": "string", "minLength": 1 },
+        "kind": { "type": "integer", "minimum": 0, "maximum": 5 },
+        "startTimeUnixNano": { "$ref": "#/$defs/uint64String" },
+        "endTimeUnixNano": { "$ref": "#/$defs/uint64String" },
+        "attributes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/keyValue" }
+        },
+        "status": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["code"],
+          "properties": {
+            "code": { "type": "integer", "minimum": 0, "maximum": 2 },
+            "message": { "type": "string" }
+          }
+        },
+        "flags": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "tracesRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["resourceSpans"],
+      "properties": {
+        "resourceSpans": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["resource", "scopeSpans", "schemaUrl"],
+            "properties": {
+              "resource": { "$ref": "#/$defs/resource" },
+              "scopeSpans": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["scope", "spans", "schemaUrl"],
+                  "properties": {
+                    "scope": { "$ref": "#/$defs/scope" },
+                    "spans": {
+                      "type": "array",
+                      "minItems": 1,
+                      "items": { "$ref": "#/$defs/span" }
+                    },
+                    "schemaUrl": { "type": "string", "minLength": 1 }
+                  }
+                }
+              },
+              "schemaUrl": { "type": "string", "minLength": 1 }
+            }
+          }
+        }
+      }
+    },
+    "dataPoint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "attributes",
+        "startTimeUnixNano",
+        "timeUnixNano",
+        "asDouble"
+      ],
+      "properties": {
+        "attributes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/keyValue" }
+        },
+        "startTimeUnixNano": { "$ref": "#/$defs/uint64String" },
+        "timeUnixNano": { "$ref": "#/$defs/uint64String" },
+        "asDouble": { "type": "number" }
+      }
+    },
+    "metricsRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["resourceMetrics"],
+      "properties": {
+        "resourceMetrics": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["resource", "scopeMetrics", "schemaUrl"],
+            "properties": {
+              "resource": { "$ref": "#/$defs/resource" },
+              "scopeMetrics": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["scope", "metrics", "schemaUrl"],
+                  "properties": {
+                    "scope": { "$ref": "#/$defs/scope" },
+                    "metrics": {
+                      "type": "array",
+                      "minItems": 1,
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["name", "description", "unit", "gauge"],
+                        "properties": {
+                          "name": { "type": "string", "minLength": 1 },
+                          "description": { "type": "string" },
+                          "unit": { "type": "string" },
+                          "gauge": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["dataPoints"],
+                            "properties": {
+                              "dataPoints": {
+                                "type": "array",
+                                "minItems": 1,
+                                "items": { "$ref": "#/$defs/dataPoint" }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    },
+                    "schemaUrl": { "type": "string", "minLength": 1 }
+                  }
+                }
+              },
+              "schemaUrl": { "type": "string", "minLength": 1 }
+            }
+          }
+        }
+      }
+    },
+    "logsRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["resourceLogs"],
+      "properties": {
+        "resourceLogs": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["resource", "scopeLogs", "schemaUrl"],
+            "properties": {
+              "resource": { "$ref": "#/$defs/resource" },
+              "scopeLogs": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["scope", "logRecords", "schemaUrl"],
+                  "properties": {
+                    "scope": { "$ref": "#/$defs/scope" },
+                    "logRecords": {
+                      "type": "array",
+                      "minItems": 1,
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "timeUnixNano",
+                          "severityNumber",
+                          "severityText",
+                          "body",
+                          "attributes",
+                          "traceId",
+                          "spanId"
+                        ],
+                        "properties": {
+                          "timeUnixNano": { "$ref": "#/$defs/uint64String" },
+                          "severityNumber": { "type": "integer", "minimum": 0, "maximum": 24 },
+                          "severityText": { "type": "string", "minLength": 1 },
+                          "body": { "$ref": "#/$defs/anyValue" },
+                          "attributes": {
+                            "type": "array",
+                            "items": { "$ref": "#/$defs/keyValue" }
+                          },
+                          "traceId": { "$ref": "#/$defs/traceId" },
+                          "spanId": { "$ref": "#/$defs/spanId" }
+                        }
+                      }
+                    },
+                    "schemaUrl": { "type": "string", "minLength": 1 }
+                  }
+                }
+              },
+              "schemaUrl": { "type": "string", "minLength": 1 }
+            }
+          }
+        }
+      }
+    }
+  }
+}

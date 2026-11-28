@@ -1,0 +1,42 @@
+{
+  "schema": "keel.promrw.contract.v1",
+  "version": "0.5.0",
+  "remote_write_version": "0.1.0",
+  "http": {
+    "method": "POST",
+    "headers": {
+      "Content-Encoding": "snappy",
+      "Content-Type": "application/x-protobuf",
+      "X-Prometheus-Remote-Write-Version": "0.1.0"
+    },
+    "success_statuses": [200, 204],
+    "max_request_bytes": 1048576
+  },
+  "batching": {
+    "max_samples_per_send": 500,
+    "max_bytes_per_send": 1048576,
+    "label_order": "lexicographic",
+    "require_metric_name": true,
+    "reject_duplicate_labels": true
+  },
+  "retry": {
+    "max_attempts": 6,
+    "initial_backoff_ms": 100,
+    "max_backoff_ms": 30000,
+    "multiplier": 2,
+    "jitter": "full",
+    "honor_retry_after": true,
+    "retry_after_max_ms": 60000,
+    "retry_statuses": [429, 500, 502, 503, 504],
+    "no_retry_statuses": [400, 401, 403, 404, 413, 422, 501]
+  },
+  "overload": {
+    "max_inflight_requests": 4,
+    "min_inflight_requests": 1,
+    "queue_capacity_samples": 10000,
+    "queue_full_action": "fail_fast",
+    "on_429": "halve_inflight",
+    "on_503": "hold_and_retry",
+    "on_413": "split_batch"
+  }
+}

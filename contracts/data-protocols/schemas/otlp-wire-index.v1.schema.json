@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.keel.dev/data-protocols/otlp-wire-index.v1.schema.json",
+  "title": "Canonical OTLP protobuf wire fixtures",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "version", "fixtures"],
+  "properties": {
+    "schema": { "const": "keel.otlp.wire-index.v1" },
+    "version": { "const": "0.5.0" },
+    "fixtures": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "signal",
+          "file",
+          "sha256",
+          "message_type",
+          "response_type",
+          "top_level_field",
+          "marker_kind",
+          "marker"
+        ],
+        "properties": {
+          "signal": { "enum": ["traces", "metrics", "logs"] },
+          "file": { "type": "string", "pattern": "^fixtures/wire/[a-z]+\\.hex$" },
+          "sha256": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+          "message_type": { "type": "string", "pattern": "^opentelemetry\\.proto\\." },
+          "response_type": { "type": "string", "pattern": "^opentelemetry\\.proto\\." },
+          "top_level_field": { "const": 1 },
+          "marker_kind": {
+            "enum": ["span_name", "metric_name", "log_body"]
+          },
+          "marker": { "type": "string", "minLength": 1 }
+        }
+      }
+    }
+  }
+}

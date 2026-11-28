@@ -1,0 +1,68 @@
+{
+  "schema": "keel.promrw.label-cases.v1",
+  "version": "0.5.0",
+  "valid": [
+    {
+      "id": "canonical-empty-value",
+      "labels": [
+        { "name": "__name__", "value": "job:latency_seconds" },
+        { "name": "job", "value": "" },
+        { "name": "region", "value": "上海" }
+      ]
+    },
+    {
+      "id": "single-metric-name",
+      "labels": [
+        { "name": "__name__", "value": "up" }
+      ]
+    }
+  ],
+  "invalid": [
+    {
+      "id": "missing-name",
+      "labels": [
+        { "name": "job", "value": "checkout" }
+      ],
+      "reason": "missing_metric_name"
+    },
+    {
+      "id": "empty-name",
+      "labels": [
+        { "name": "__name__", "value": "" }
+      ],
+      "reason": "empty_metric_name"
+    },
+    {
+      "id": "invalid-metric-name",
+      "labels": [
+        { "name": "__name__", "value": "http requests" }
+      ],
+      "reason": "invalid_metric_name"
+    },
+    {
+      "id": "invalid-label-name",
+      "labels": [
+        { "name": "__name__", "value": "up" },
+        { "name": "http.method", "value": "GET" }
+      ],
+      "reason": "invalid_label_name"
+    },
+    {
+      "id": "duplicate-label",
+      "labels": [
+        { "name": "__name__", "value": "up" },
+        { "name": "job", "value": "a" },
+        { "name": "job", "value": "b" }
+      ],
+      "reason": "duplicate_label_name"
+    },
+    {
+      "id": "unsorted-labels",
+      "labels": [
+        { "name": "job", "value": "checkout" },
+        { "name": "__name__", "value": "up" }
+      ],
+      "reason": "labels_not_sorted"
+    }
+  ]
+}

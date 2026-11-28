@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.keel.dev/data-protocols/promrw-label-cases.v1.schema.json",
+  "title": "Prometheus Remote Write label validation cases",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "version", "valid", "invalid"],
+  "properties": {
+    "schema": { "const": "keel.promrw.label-cases.v1" },
+    "version": { "const": "0.5.0" },
+    "valid": {
+      "type": "array",
+      "minItems": 2,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "labels"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "labels": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "$ref": "#/$defs/label" }
+          }
+        }
+      }
+    },
+    "invalid": {
+      "type": "array",
+      "minItems": 5,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "labels", "reason"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "labels": {
+            "type": "array",
+            "items": { "$ref": "#/$defs/label" }
+          },
+          "reason": {
+            "enum": [
+              "missing_metric_name",
+              "empty_metric_name",
+              "invalid_metric_name",
+              "invalid_label_name",
+              "duplicate_label_name",
+              "labels_not_sorted"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "label": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "value"],
+      "properties": {
+        "name": { "type": "string" },
+        "value": { "type": "string" }
+      }
+    }
+  }
+}

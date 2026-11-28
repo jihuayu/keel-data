@@ -1,0 +1,171 @@
+{
+  "schema": "keel.promrw.retry-cases.v1",
+  "version": "0.5.0",
+  "cases": [
+    {
+      "id": "success-200",
+      "attempt": 1,
+      "inflight": 4,
+      "http_status": 200,
+      "queue_full": false,
+      "retry_after_ms": null,
+      "random_fraction": 0.5,
+      "expected": {
+        "decision": "success",
+        "next_inflight": 4,
+        "retry": false,
+        "backoff_ms": null
+      }
+    },
+    {
+      "id": "success-204",
+      "attempt": 1,
+      "inflight": 2,
+      "http_status": 204,
+      "queue_full": false,
+      "retry_after_ms": null,
+      "random_fraction": 0.25,
+      "expected": {
+        "decision": "success",
+        "next_inflight": 2,
+        "retry": false,
+        "backoff_ms": null
+      }
+    },
+    {
+      "id": "overload-429",
+      "attempt": 1,
+      "inflight": 4,
+      "http_status": 429,
+      "queue_full": false,
+      "retry_after_ms": null,
+      "random_fraction": 0.5,
+      "expected": {
+        "decision": "retry",
+        "next_inflight": 2,
+        "retry": true,
+        "backoff_ms": 50
+      }
+    },
+    {
+      "id": "server-503-full-jitter",
+      "attempt": 2,
+      "inflight": 2,
+      "http_status": 503,
+      "queue_full": false,
+      "retry_after_ms": null,
+      "random_fraction": 0.25,
+      "expected": {
+        "decision": "retry",
+        "next_inflight": 2,
+        "retry": true,
+        "backoff_ms": 50
+      }
+    },
+    {
+      "id": "retry-after",
+      "attempt": 1,
+      "inflight": 4,
+      "http_status": 429,
+      "queue_full": false,
+      "retry_after_ms": 7000,
+      "random_fraction": 0.5,
+      "expected": {
+        "decision": "retry",
+        "next_inflight": 2,
+        "retry": true,
+        "backoff_ms": 7000
+      }
+    },
+    {
+      "id": "retry-after-cap",
+      "attempt": 1,
+      "inflight": 4,
+      "http_status": 503,
+      "queue_full": false,
+      "retry_after_ms": 65000,
+      "random_fraction": 0.5,
+      "expected": {
+        "decision": "retry",
+        "next_inflight": 4,
+        "retry": true,
+        "backoff_ms": 60000
+      }
+    },
+    {
+      "id": "bad-request",
+      "attempt": 1,
+      "inflight": 4,
+      "http_status": 400,
+      "queue_full": false,
+      "retry_after_ms": null,
+      "random_fraction": 0.5,
+      "expected": {
+        "decision": "reject",
+        "next_inflight": 4,
+        "retry": false,
+        "backoff_ms": null
+      }
+    },
+    {
+      "id": "payload-too-large",
+      "attempt": 1,
+      "inflight": 4,
+      "http_status": 413,
+      "queue_full": false,
+      "retry_after_ms": null,
+      "random_fraction": 0.5,
+      "expected": {
+        "decision": "split",
+        "next_inflight": 4,
+        "retry": false,
+        "backoff_ms": null
+      }
+    },
+    {
+      "id": "queue-full",
+      "attempt": 1,
+      "inflight": 4,
+      "http_status": null,
+      "queue_full": true,
+      "retry_after_ms": null,
+      "random_fraction": 0.5,
+      "expected": {
+        "decision": "fail_fast",
+        "next_inflight": 4,
+        "retry": false,
+        "backoff_ms": null
+      }
+    },
+    {
+      "id": "max-attempts",
+      "attempt": 6,
+      "inflight": 2,
+      "http_status": 503,
+      "queue_full": false,
+      "retry_after_ms": null,
+      "random_fraction": 0.5,
+      "expected": {
+        "decision": "exhausted",
+        "next_inflight": 2,
+        "retry": false,
+        "backoff_ms": null
+      }
+    },
+    {
+      "id": "server-500-third-attempt",
+      "attempt": 3,
+      "inflight": 1,
+      "http_status": 500,
+      "queue_full": false,
+      "retry_after_ms": null,
+      "random_fraction": 1.0,
+      "expected": {
+        "decision": "retry",
+        "next_inflight": 1,
+        "retry": true,
+        "backoff_ms": 400
+      }
+    }
+  ]
+}

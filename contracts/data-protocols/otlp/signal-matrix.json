@@ -1,0 +1,161 @@
+{
+  "schema": "keel.otlp.signal-matrix.v1",
+  "version": "0.5.0",
+  "entries": [
+    {
+      "id": "http-protobuf-traces",
+      "transport": "http",
+      "encoding": "protobuf",
+      "signal": "traces",
+      "method": "POST",
+      "path": "/v1/traces",
+      "content_type": "application/x-protobuf",
+      "request_type": "opentelemetry.proto.collector.trace.v1.ExportTraceServiceRequest",
+      "response_type": "opentelemetry.proto.collector.trace.v1.ExportTraceServiceResponse",
+      "fixture": "fixtures/wire/traces.hex"
+    },
+    {
+      "id": "http-json-traces",
+      "transport": "http",
+      "encoding": "json",
+      "signal": "traces",
+      "method": "POST",
+      "path": "/v1/traces",
+      "content_type": "application/json",
+      "request_type": "opentelemetry.proto.collector.trace.v1.ExportTraceServiceRequest",
+      "response_type": "opentelemetry.proto.collector.trace.v1.ExportTraceServiceResponse",
+      "fixture": "fixtures/http-json/traces.json"
+    },
+    {
+      "id": "grpc-protobuf-traces",
+      "transport": "grpc",
+      "encoding": "protobuf",
+      "signal": "traces",
+      "method": "POST",
+      "path": "/opentelemetry.proto.collector.trace.v1.TraceService/Export",
+      "content_type": "application/grpc",
+      "request_type": "opentelemetry.proto.collector.trace.v1.ExportTraceServiceRequest",
+      "response_type": "opentelemetry.proto.collector.trace.v1.ExportTraceServiceResponse",
+      "fixture": "fixtures/wire/traces.hex",
+      "rpc_service": "opentelemetry.proto.collector.trace.v1.TraceService",
+      "rpc_method": "Export"
+    },
+    {
+      "id": "http-protobuf-metrics",
+      "transport": "http",
+      "encoding": "protobuf",
+      "signal": "metrics",
+      "method": "POST",
+      "path": "/v1/metrics",
+      "content_type": "application/x-protobuf",
+      "request_type": "opentelemetry.proto.collector.metrics.v1.ExportMetricsServiceRequest",
+      "response_type": "opentelemetry.proto.collector.metrics.v1.ExportMetricsServiceResponse",
+      "fixture": "fixtures/wire/metrics.hex"
+    },
+    {
+      "id": "http-json-metrics",
+      "transport": "http",
+      "encoding": "json",
+      "signal": "metrics",
+      "method": "POST",
+      "path": "/v1/metrics",
+      "content_type": "application/json",
+      "request_type": "opentelemetry.proto.collector.metrics.v1.ExportMetricsServiceRequest",
+      "response_type": "opentelemetry.proto.collector.metrics.v1.ExportMetricsServiceResponse",
+      "fixture": "fixtures/http-json/metrics.json"
+    },
+    {
+      "id": "grpc-protobuf-metrics",
+      "transport": "grpc",
+      "encoding": "protobuf",
+      "signal": "metrics",
+      "method": "POST",
+      "path": "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export",
+      "content_type": "application/grpc",
+      "request_type": "opentelemetry.proto.collector.metrics.v1.ExportMetricsServiceRequest",
+      "response_type": "opentelemetry.proto.collector.metrics.v1.ExportMetricsServiceResponse",
+      "fixture": "fixtures/wire/metrics.hex",
+      "rpc_service": "opentelemetry.proto.collector.metrics.v1.MetricsService",
+      "rpc_method": "Export"
+    },
+    {
+      "id": "http-protobuf-logs",
+      "transport": "http",
+      "encoding": "protobuf",
+      "signal": "logs",
+      "method": "POST",
+      "path": "/v1/logs",
+      "content_type": "application/x-protobuf",
+      "request_type": "opentelemetry.proto.collector.logs.v1.ExportLogsServiceRequest",
+      "response_type": "opentelemetry.proto.collector.logs.v1.ExportLogsServiceResponse",
+      "fixture": "fixtures/wire/logs.hex"
+    },
+    {
+      "id": "http-json-logs",
+      "transport": "http",
+      "encoding": "json",
+      "signal": "logs",
+      "method": "POST",
+      "path": "/v1/logs",
+      "content_type": "application/json",
+      "request_type": "opentelemetry.proto.collector.logs.v1.ExportLogsServiceRequest",
+      "response_type": "opentelemetry.proto.collector.logs.v1.ExportLogsServiceResponse",
+      "fixture": "fixtures/http-json/logs.json"
+    },
+    {
+      "id": "grpc-protobuf-logs",
+      "transport": "grpc",
+      "encoding": "protobuf",
+      "signal": "logs",
+      "method": "POST",
+      "path": "/opentelemetry.proto.collector.logs.v1.LogsService/Export",
+      "content_type": "application/grpc",
+      "request_type": "opentelemetry.proto.collector.logs.v1.ExportLogsServiceRequest",
+      "response_type": "opentelemetry.proto.collector.logs.v1.ExportLogsServiceResponse",
+      "fixture": "fixtures/wire/logs.hex",
+      "rpc_service": "opentelemetry.proto.collector.logs.v1.LogsService",
+      "rpc_method": "Export"
+    }
+  ],
+  "http": {
+    "method": "POST",
+    "success_statuses": [200],
+    "retryable_statuses": [429, 502, 503, 504],
+    "non_retryable_statuses": [400, 401, 403, 404, 413],
+    "request_headers_required": ["Content-Type"],
+    "response_content_type": "matches_request_encoding"
+  },
+  "grpc": {
+    "method": "POST",
+    "content_type": "application/grpc",
+    "encoding": "protobuf",
+    "success_statuses": [0],
+    "retryable_statuses": [8, 14],
+    "non_retryable_statuses": [1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 15, 16],
+    "timeout_header": "grpc-timeout"
+  },
+  "retry": {
+    "max_attempts": 5,
+    "initial_backoff_ms": 100,
+    "max_backoff_ms": 30000,
+    "multiplier": 2,
+    "jitter": "full",
+    "honor_retry_after": true
+  },
+  "partial_success": {
+    "success_statuses": {
+      "http": 200,
+      "grpc": 0
+    },
+    "fields": {
+      "traces": "rejectedSpans",
+      "metrics": "rejectedDataPoints",
+      "logs": "rejectedLogRecords"
+    },
+    "rules": [
+      "partial success remains a successful transport status",
+      "omitted or zero rejected counts are not encoded",
+      "a non-empty errorMessage accompanies every rejected count"
+    ]
+  }
+}

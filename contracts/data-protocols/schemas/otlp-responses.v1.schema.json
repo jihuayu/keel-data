@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.keel.dev/data-protocols/otlp-responses.v1.schema.json",
+  "title": "Canonical OTLP/HTTP JSON success and partial-success responses",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "version", "responses"],
+  "properties": {
+    "schema": { "const": "keel.otlp.responses.v1" },
+    "version": { "const": "0.5.0" },
+    "responses": {
+      "type": "array",
+      "minItems": 4,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "signal", "http_status", "body"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "signal": { "enum": ["traces", "metrics", "logs"] },
+          "http_status": { "const": 200 },
+          "body": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "partialSuccess": {
+                "type": "object",
+                "additionalProperties": false,
+                "minProperties": 1,
+                "properties": {
+                  "rejectedSpans": { "type": "string", "pattern": "^[0-9]+$" },
+                  "rejectedDataPoints": { "type": "string", "pattern": "^[0-9]+$" },
+                  "rejectedLogRecords": { "type": "string", "pattern": "^[0-9]+$" },
+                  "errorMessage": { "type": "string", "minLength": 1 }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

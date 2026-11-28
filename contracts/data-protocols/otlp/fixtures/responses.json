@@ -1,0 +1,45 @@
+{
+  "schema": "keel.otlp.responses.v1",
+  "version": "0.5.0",
+  "responses": [
+    {
+      "id": "traces-success",
+      "signal": "traces",
+      "http_status": 200,
+      "body": {}
+    },
+    {
+      "id": "traces-partial",
+      "signal": "traces",
+      "http_status": 200,
+      "body": {
+        "partialSuccess": {
+          "rejectedSpans": "2",
+          "errorMessage": "span queue was saturated"
+        }
+      }
+    },
+    {
+      "id": "metrics-partial",
+      "signal": "metrics",
+      "http_status": 200,
+      "body": {
+        "partialSuccess": {
+          "rejectedDataPoints": "5",
+          "errorMessage": "data point queue was saturated"
+        }
+      }
+    },
+    {
+      "id": "logs-partial",
+      "signal": "logs",
+      "http_status": 200,
+      "body": {
+        "partialSuccess": {
+          "rejectedLogRecords": "3",
+          "errorMessage": "log record queue was saturated"
+        }
+      }
+    }
+  ]
+}

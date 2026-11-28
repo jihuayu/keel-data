@@ -1,0 +1,54 @@
+{
+  "resourceMetrics": [
+    {
+      "resource": {
+        "attributes": [
+          {
+            "key": "service.name",
+            "value": { "stringValue": "checkout-api" }
+          },
+          {
+            "key": "deployment.environment",
+            "value": { "stringValue": "prod" }
+          }
+        ]
+      },
+      "scopeMetrics": [
+        {
+          "scope": {
+            "name": "keel.contracts.otlp.v1",
+            "version": "0.5.0"
+          },
+          "metrics": [
+            {
+              "name": "http.server.request.duration",
+              "description": "HTTP server request duration",
+              "unit": "s",
+              "gauge": {
+                "dataPoints": [
+                  {
+                    "attributes": [
+                      {
+                        "key": "http.request.method",
+                        "value": { "stringValue": "GET" }
+                      },
+                      {
+                        "key": "http.response.status_code",
+                        "value": { "intValue": "200" }
+                      }
+                    ],
+                    "startTimeUnixNano": "1700000000000000000",
+                    "timeUnixNano": "1700000060000000000",
+                    "asDouble": 0.123
+                  }
+                ]
+              }
+            }
+          ],
+          "schemaUrl": "https://opentelemetry.io/schemas/1.25.0"
+        }
+      ],
+      "schemaUrl": "https://opentelemetry.io/schemas/1.25.0"
+    }
+  ]
+}

@@ -1,0 +1,120 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.keel.dev/data-protocols/promrw-contract.v1.schema.json",
+  "title": "Keel Prometheus Remote Write contract",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "version",
+    "remote_write_version",
+    "http",
+    "batching",
+    "retry",
+    "overload"
+  ],
+  "properties": {
+    "schema": { "const": "keel.promrw.contract.v1" },
+    "version": { "const": "0.5.0" },
+    "remote_write_version": { "const": "0.1.0" },
+    "http": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["method", "headers", "success_statuses", "max_request_bytes"],
+      "properties": {
+        "method": { "const": "POST" },
+        "headers": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "Content-Encoding",
+            "Content-Type",
+            "X-Prometheus-Remote-Write-Version"
+          ],
+          "properties": {
+            "Content-Encoding": { "const": "snappy" },
+            "Content-Type": { "const": "application/x-protobuf" },
+            "X-Prometheus-Remote-Write-Version": { "const": "0.1.0" }
+          }
+        },
+        "success_statuses": {
+          "type": "array",
+          "const": [200, 204]
+        },
+        "max_request_bytes": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "batching": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "max_samples_per_send",
+        "max_bytes_per_send",
+        "label_order",
+        "require_metric_name",
+        "reject_duplicate_labels"
+      ],
+      "properties": {
+        "max_samples_per_send": { "type": "integer", "minimum": 1 },
+        "max_bytes_per_send": { "type": "integer", "minimum": 1 },
+        "label_order": { "const": "lexicographic" },
+        "require_metric_name": { "const": true },
+        "reject_duplicate_labels": { "const": true }
+      }
+    },
+    "retry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "max_attempts",
+        "initial_backoff_ms",
+        "max_backoff_ms",
+        "multiplier",
+        "jitter",
+        "honor_retry_after",
+        "retry_after_max_ms",
+        "retry_statuses",
+        "no_retry_statuses"
+      ],
+      "properties": {
+        "max_attempts": { "type": "integer", "minimum": 1 },
+        "initial_backoff_ms": { "type": "integer", "minimum": 1 },
+        "max_backoff_ms": { "type": "integer", "minimum": 1 },
+        "multiplier": { "type": "number", "minimum": 1 },
+        "jitter": { "const": "full" },
+        "honor_retry_after": { "const": true },
+        "retry_after_max_ms": { "type": "integer", "minimum": 1 },
+        "retry_statuses": {
+          "type": "array",
+          "const": [429, 500, 502, 503, 504]
+        },
+        "no_retry_statuses": {
+          "type": "array",
+          "const": [400, 401, 403, 404, 413, 422, 501]
+        }
+      }
+    },
+    "overload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "max_inflight_requests",
+        "min_inflight_requests",
+        "queue_capacity_samples",
+        "queue_full_action",
+        "on_429",
+        "on_503",
+        "on_413"
+      ],
+      "properties": {
+        "max_inflight_requests": { "type": "integer", "minimum": 1 },
+        "min_inflight_requests": { "type": "integer", "minimum": 1 },
+        "queue_capacity_samples": { "type": "integer", "minimum": 1 },
+        "queue_full_action": { "const": "fail_fast" },
+        "on_429": { "const": "halve_inflight" },
+        "on_503": { "const": "hold_and_retry" },
+        "on_413": { "const": "split_batch" }
+      }
+    }
+  }
+}
