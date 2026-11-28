@@ -2,9 +2,10 @@
 
 package x.migrate
 
+import std.crypto.{sha256_hex}
 import std.encoding.{hex_encode}
 import std.fmt.{fmt_i64}
-import std.text.{byte_at, byte_len, contains, replace_all}
+import std.text.{byte_at, byte_len, byte_slice, char_count, contains, find_byte_offset, replace_all, to_upper}
 
 pub enum MigrateDialect { Postgres, MySql, Sqlite }
 
@@ -27,7 +28,8 @@ impl MigrateDialect {
             i += 1
         }
         let quote = if self == MigrateDialect.MySql { "`" } else { "\"" }
-        return Ok(quote ++ table_name ++ quote)
+        let quoted = quote ++ table_name ++ quote
+        return Ok(if self == MigrateDialect.Sqlite { "main." ++ quoted } else { quoted })
     }
 
     pub fn create_table_sql(self, table_name: String) -> Result[String, MigrateErr] {
@@ -36,7 +38,7 @@ impl MigrateDialect {
             MigrateDialect.Postgres =>
                 "version BIGINT PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at BIGINT NOT NULL)",
             MigrateDialect.MySql =>
-                "version BIGINT PRIMARY KEY, name VARCHAR(255) NOT NULL, checksum VARCHAR(64) NOT NULL, applied_at BIGINT NOT NULL) ENGINE=InnoDB",
+                "version BIGINT PRIMARY KEY, name VARCHAR(255) NOT NULL, checksum VARCHAR(64) NOT NULL, applied_at BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
             MigrateDialect.Sqlite =>
                 "version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at INTEGER NOT NULL)",
         }
@@ -69,4 +71,87 @@ impl MigrateDialect {
         }
         return "'" ++ escaped ++ "'"
     }
+}
+
+// The first eight SHA-256 bytes, in network order, form the signed key.
+fn pg_migrate_lock_id(lock_key: String) -> i64 {
+    let digest = sha256_hex(lock_key)
+    let mut number: u64 = 0
+    for index in 0..16 {
+        let ch = byte_at(digest, index)
+        let nibble = if ch <= 57 { ch - 48 } else { ch - 87 }
+        number = (number << 4) | nibble as u64
+    }
+    return number as i64
+}
+
+pub fn pg_advisory_lock_sql(lock_key: String, try_only: bool) -> String {
+    let function = if try_only { "pg_try_advisory_lock" } else { "pg_advisory_lock" }
+    return "SELECT " ++ function ++ "(" ++ fmt_i64(pg_migrate_lock_id(lock_key)) ++ ")"
+}
+
+pub fn pg_advisory_unlock_sql(lock_key: String) -> String {
+    return "SELECT pg_advisory_unlock(" ++ fmt_i64(pg_migrate_lock_id(lock_key)) ++ ")"
+}
+
+fn migrate_lock_timeout_valid(timeout_ms: i64) -> bool {
+    return timeout_ms >= 0 && timeout_ms <= 2147483647
+}
+
+fn mysql_lock_name_valid(lock_key: String) -> bool {
+    let count = char_count(lock_key)
+    return count > 0 && count <= 64 && !contains(lock_key, "\0")
+}
+
+fn mysql_lock_name(lock_key: String) -> Result[String, MigrateErr] {
+    if !mysql_lock_name_valid(lock_key) {
+        return Err(MigrateErr.LockFailed("MySQL lock names must contain 1 to 64 non-NUL characters"))
+    }
+    return Ok(MigrateDialect.MySql.text_literal(lock_key))
+}
+
+// MySQL uses whole seconds. Round positive fractional seconds up.
+pub fn mysql_get_lock_sql(lock_key: String, timeout_ms: i64) -> Result[String, MigrateErr] {
+    if !migrate_lock_timeout_valid(timeout_ms) { return Err(MigrateErr.LockFailed("invalid lock timeout")) }
+    let seconds = (timeout_ms + 999) / 1000
+    return Ok("SELECT GET_LOCK(" ++ (try mysql_lock_name(lock_key)) ++ ", " ++ fmt_i64(seconds) ++ ")")
+}
+
+pub fn mysql_release_lock_sql(lock_key: String) -> Result[String, MigrateErr] {
+    return Ok("SELECT RELEASE_LOCK(" ++ (try mysql_lock_name(lock_key)) ++ ")")
+}
+
+fn mysql_migration_keyword(sql: String) -> String {
+    let mut start = 0
+    while start < byte_len(sql) {
+        let ch = byte_at(sql, start)
+        let next = byte_at(sql, start + 1)
+        if ch == 32 || (ch >= 9 && ch <= 13) {
+            start += 1
+        } else if ch == 35 || (ch == 45 && next == 45 && byte_at(sql, start + 2) <= 32) {
+            start = (find_byte_offset(sql, "\n", start) orelse { return "" }) + 1
+        } else if ch == 47 && next == 42 {
+            // MySQL and MariaDB can execute the contents of version comments.
+            let marker = byte_at(sql, start + 2)
+            if marker == 33 || marker == 77 || marker == 109 { return "" }
+            start = (find_byte_offset(sql, "*/", start + 2) orelse { return "" }) + 2
+        } else {
+            break
+        }
+    }
+    let mut end = start
+    while migrate_ident_start(byte_at(sql, end)) { end += 1 }
+    return to_upper(byte_slice(sql, start, end))
+}
+
+// MySQL schema statements implicitly commit. Use a single DML statement
+// against transactional tables for each transactional MySQL migration.
+fn validate_migration_step(dialect: MigrateDialect, step: MigrationStep) -> Result[void, MigrateErr] {
+    if dialect != MigrateDialect.MySql || !step.transactional { return Ok(void) }
+    let first = mysql_migration_keyword(step.sql)
+    if first == "INSERT" || first == "UPDATE" || first == "DELETE" || first == "REPLACE" ||
+        first == "WITH" || first == "SELECT" {
+        return Ok(void)
+    }
+    return Err(MigrateErr.InvalidMigration(step.version, "MySQL transactional steps require a DML statement; set transactional=false for DDL"))
 }

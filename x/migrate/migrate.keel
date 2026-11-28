@@ -5,23 +5,11 @@ package x.migrate
 import types
 import checksum
 import dialect
+import drivers
 
 import std.collections.{Vec}
-import std.text.{byte_len, contains, trim_ascii}
+import std.text.{char_count, contains, trim_ascii}
 import std.fmt.{fmt_i64}
-
-pub trait MigrateBackend {
-    fn dialect(self) -> MigrateDialect
-    fn exec_sql(self, sql: String) -> Result[i64, MigrateErr]
-    // Return caller-owned rows in ascending version order. An absent history
-    // table yields an empty vector. The query must not create it.
-    fn query_applied(self, table_name: String) -> Result[Vec[AppliedMigration], MigrateErr]
-    fn begin_tx(self) -> Result[void, MigrateErr]
-    fn commit_tx(self) -> Result[void, MigrateErr]
-    fn rollback_tx(self) -> Result[void, MigrateErr]
-    fn acquire_lock(self, lock_key: String, timeout_ms: i64) -> Result[void, MigrateErr]
-    fn release_lock(self, lock_key: String) -> Result[void, MigrateErr]
-}
 
 enum MigrateSelection {
     AllUp,
@@ -99,10 +87,10 @@ impl Migrate {
         let table = try dialect.quote_table(self.config.table_name)
         let key = self.config.lock_key
         let timeout = self.config.lock_timeout_ms
-        if key == "" || contains(key, "\0") || (dialect == MigrateDialect.MySql && byte_len(key) > 64) {
+        if key == "" || contains(key, "\0") || (dialect == MigrateDialect.MySql && !mysql_lock_name_valid(key)) {
             return Err(MigrateErr.InvalidConfig("invalid migration lock key"))
         }
-        if timeout < 0 || timeout > 2147483647 {
+        if !migrate_lock_timeout_valid(timeout) {
             return Err(MigrateErr.InvalidConfig("lock timeout must be between 0 and 2147483647 ms"))
         }
         let mut previous = 0
@@ -113,8 +101,9 @@ impl Migrate {
             }
             if version == previous { return Err(MigrateErr.DuplicateVersion(version)) }
             if version < previous { return Err(MigrateErr.OutOfOrder(version)) }
+            let name_length = char_count(migration.name)
             if trim_ascii(migration.name) == "" || contains(migration.name, "\0") ||
-                (dialect == MigrateDialect.MySql && byte_len(migration.name) > 255) {
+                name_length < 0 || (dialect == MigrateDialect.MySql && name_length > 255) {
                 return Err(MigrateErr.InvalidMigration(version, "invalid migration name"))
             }
             if trim_ascii(migration.up_sql) == "" || contains(migration.up_sql, "\0") ||
@@ -221,8 +210,8 @@ impl Migrate {
         }
         errdefer report.destroy()
 
+        let dialect = self.backend.dialect()
         if selection.is_up() {
-            let dialect = self.backend.dialect()
             report.setup_sql = Some(try dialect.create_table_sql(self.config.table_name))
             for version in status.applied {
                 if selection.includes(version, 0) { skipped.push(version) }
@@ -254,6 +243,7 @@ impl Migrate {
             }
         }
 
+        for step in planned { try validate_migration_step(dialect, step) }
         if self.config.dry_run { return Ok(report) }
         if let Some(sql) = report.setup_sql { let _affected = try self.backend.exec_sql(sql) }
         for step in planned {
