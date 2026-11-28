@@ -1,0 +1,258 @@
+//! Scripted loopback brokers for the NATS and AMQP clients.
+
+import x.nats
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.fmt.{fmt_i64}
+import std.net.{TcpStream, NetErr, tcp_listen_loopback}
+import std.sync.{Channel}
+import std.task.{TaskMgr, monotonic_now_ns}
+import std.text.{split_vec}
+import std.text.scan.{byte_len, starts_with, contains}
+
+fn mq_require(ok: bool, label: String) -> void {
+    if !ok { println(label) }
+    assert_eq(if ok { 1 } else { 0 }, 1)
+}
+
+fn mq_bytes(text: String) -> ByteBuffer {
+    return Bytes.owned_from_str(text) catch |_| { mq_require(false, "fixture allocation"); return mq_bytes("") }
+}
+
+fn mq_push(out: ByteBuffer, value: u8) -> void {
+    out.push_byte(value) catch |_| { mq_require(false, "fixture append byte") }
+}
+
+fn mq_exact(stream: TcpStream, count: i64) -> Result[ByteBuffer, NetErr] {
+    let out = mq_bytes("")
+    mq_fill(stream, out, count) catch |e| { out.destroy(); return Err(e) }
+    return Ok(out)
+}
+
+fn mq_fill(stream: TcpStream, out: ByteBuffer, count: i64) -> Result[void, NetErr] {
+    while out.len() < count {
+        let size = if count - out.len() > 32768 { 32768 } else { count - out.len() }
+        let part = try stream.recv_owned_bytes(size)
+        defer part.destroy()
+        if part.is_empty() { return Err(NetErr.IoFailed) }
+        out.append_bytes(part) catch |_| { return Err(NetErr.OutOfMemory) }
+    }
+    return Ok(void)
+}
+
+fn mq_send(stream: TcpStream, out: ByteBuffer) -> Result[void, NetErr] {
+    let mut i = 0
+    while i < out.len() {
+        let part = out.slice_owned(i, out.len()) catch |_| { return Err(NetErr.OutOfMemory) }
+        defer part.destroy()
+        let count = try stream.send_bytes(part)
+        if count <= 0 { return Err(NetErr.IoFailed) }
+        i += count
+    }
+    return Ok(void)
+}
+
+fn mq_text(stream: TcpStream, text: String) -> Result[void, NetErr] {
+    let out = mq_bytes(text)
+    defer out.destroy()
+    return mq_send(stream, out)
+}
+
+fn mq_line(stream: TcpStream) -> Result[String, NetErr] {
+    let out = mq_bytes("")
+    defer out.destroy()
+    while out.len() < 4096 {
+        try mq_fill(stream, out, out.len() + 1)
+        if out.at(out.len() - 1) == Some(10 as u8) {
+            mq_require(out.at(out.len() - 2) == Some(13 as u8), "mock received CRLF")
+            out.set_len(out.len() - 2)
+            return Ok(out.to_str() catch |_| { return Err(NetErr.IoFailed) })
+        }
+    }
+    return Err(NetErr.IoFailed)
+}
+
+fn mq_expect(stream: TcpStream, expected: String) -> Result[void, NetErr] {
+    let actual = try mq_line(stream)
+    mq_require(actual == expected, "unexpected mock command " ++ actual ++ " expected " ++ expected)
+    return Ok(void)
+}
+
+fn nats_mock_handshake(stream: TcpStream, mode: i64) -> Result[void, NetErr] {
+    try mq_text(stream, "INFO {\"server_id\":\"loopback\",")
+    try mq_text(stream, "\"max_payload\":2048,\"headers\":true}\r\n")
+    let line = try mq_line(stream)
+    mq_require(starts_with(line, "CONNECT "), "NATS CONNECT")
+    mq_require(contains(line, "\"headers\":true"), "NATS opted into headers")
+    if mode == 0 {
+        mq_require(line == "CONNECT {\"verbose\":true,\"pedantic\":true,\"lang\":\"keel\",\"version\":\"0.1\",\"protocol\":1," ++
+            "\"headers\":true,\"user\":\"alice\",\"pass\":\"p\\\"ass\",\"name\":\"fixture\"}", "NATS CONNECT JSON auth and options")
+    }
+    try mq_expect(stream, "PING")
+    if mode == 2 {
+        mq_require(contains(line, "\"auth_token\":\"bad-token\""), "NATS auth token")
+        return mq_text(stream, "-ERR 'Authorization Violation'\r\n")
+    }
+    try mq_text(stream, "+OK\r\nPING\r\nPONG\r\n")
+    return mq_expect(stream, "PONG")
+}
+
+fn nats_mock_main(stream: TcpStream) -> Result[void, NetErr] {
+    try mq_expect(stream, "SUB jobs.* workers 1")
+    try mq_expect(stream, "PUB jobs.one response.subject 3")
+    let binary = try mq_exact(stream, 5)
+    defer binary.destroy()
+    mq_require(binary.at(0) == Some(0 as u8) && binary.at(1) == Some(255 as u8) &&
+        binary.at(2) == Some(10 as u8) && binary.at(3) == Some(13 as u8) && binary.at(4) == Some(10 as u8),
+        "NATS PUB binary bytes and terminator")
+    try mq_text(stream, "+OK\r\nPING\r\nMSG jobs.one 1 response.subject 3\r\n")
+    try mq_send(stream, binary)
+    try mq_expect(stream, "PONG")
+
+    let sub = try mq_line(stream)
+    let fields = split_vec(sub, " ")
+    defer fields.destroy()
+    mq_require(fields.len() == 3 && fields.iter_get(0) == "SUB" && fields.iter_get(2) == "2", "NATS request SUB")
+    let inbox = fields.iter_get(1)
+    mq_require(starts_with(inbox, "_INBOX.") && byte_len(inbox) == 39, "NATS unique inbox")
+    try mq_expect(stream, "UNSUB 2 1")
+    try mq_expect(stream, "PUB ask " ++ inbox ++ " 3")
+    try mq_expect(stream, "why")
+    let headers = "NATS/1.0\r\nX-Mock: yes\r\n\r\n"
+    try mq_text(stream, "MSG jobs.two 1 5\r\nfirst\r\nPING\r\nHMSG " ++ inbox ++ " 2 " ++
+        fmt_i64(byte_len(headers)) ++ " " ++ fmt_i64(byte_len(headers) + 6) ++ "\r\n")
+    try mq_text(stream, headers ++ "answer\r\n")
+    try mq_expect(stream, "PONG")
+    try mq_expect(stream, "UNSUB 1")
+    try mq_expect(stream, "PING")
+    try mq_text(stream, "INFO {\"max_payload\":1}\r\nPONG\r\n")
+    try mq_expect(stream, "PUB done 0")
+    try mq_expect(stream, "")
+    let eof = try stream.recv_owned_bytes(1)
+    defer eof.destroy()
+    mq_require(eof.is_empty(), "NATS client closed socket")
+    return Ok(void)
+}
+
+fn nats_mock(port: Channel) -> Result[void, NetErr] {
+    let mut listener = try tcp_listen_loopback()
+    defer listener.close()
+    port.send(listener.port) catch |_| { return Err(NetErr.IoFailed) }
+    for mode in 0..3 {
+        let mut stream = try listener.accept()
+        defer stream.close()
+        try nats_mock_handshake(stream, mode)
+        if mode == 0 { try nats_mock_main(stream) }
+        if mode == 1 { try mq_text(stream, "MSG broken 1 1\r\nx!!") }
+    }
+    return Ok(void)
+}
+
+fn nats_check(port: i64) -> Result[void, NatsError] {
+    let mut config = NatsConfig.create()
+    config.user = Some("alice")
+    config.pass = Some("p\"ass")
+    config.name = Some("fixture")
+    config.verbose = true
+    config.pedantic = true
+    let mut client = try NatsClient.connect("127.0.0.1", port, config)
+    defer client.destroy()
+    let sid = try client.subscribe("jobs.*", Some("workers"))
+    mq_require(sid == 1, "first NATS SID")
+    let binary = mq_bytes("")
+    defer binary.destroy()
+    mq_push(binary, 0)
+    mq_push(binary, 255)
+    mq_push(binary, 10)
+    try client.publish_with_reply("jobs.one", "response.subject", binary)
+    let incoming = try client.next_message()
+    defer incoming.destroy()
+    mq_require(incoming.subject == "jobs.one" && incoming.sid == 1 && incoming.reply_to == Some("response.subject") &&
+        incoming.headers == None && incoming.payload.eq(binary), "NATS incoming binary message")
+    let question = mq_bytes("why")
+    defer question.destroy()
+    let reply = try client.request("ask", question)
+    defer reply.destroy()
+    let answer = mq_bytes("answer")
+    defer answer.destroy()
+    let header = reply.headers orelse { return Err(NatsError.Protocol("expected HMSG headers")) }
+    let header_text = header.to_str() catch |e| { return Err(NatsError.Bytes(e)) }
+    mq_require(reply.sid == 2 && starts_with(reply.subject, "_INBOX.") && reply.reply_to == None && reply.payload.eq(answer) &&
+        header_text == "NATS/1.0\r\nX-Mock: yes\r\n\r\n", "NATS request HMSG reply")
+    let queued = try client.next_message()
+    defer queued.destroy()
+    let queued_text = queued.payload.to_str() catch |e| { return Err(NatsError.Bytes(e)) }
+    mq_require(queued.subject == "jobs.two" && queued_text == "first", "NATS preserves unrelated deliveries during request")
+    try client.unsubscribe(sid, None)
+    try client.flush()
+    match client.publish("oversize", binary) {
+        Ok(_) => { mq_require(false, "updated NATS max_payload was ignored") },
+        Err(error) => {
+            match error {
+                NatsError.Invalid(_) => {},
+                _ => { mq_require(false, "unexpected max_payload error") },
+            }
+        },
+    }
+    let empty = mq_bytes("")
+    defer empty.destroy()
+    try client.publish("done", empty)
+    client.close()
+    mq_require(!client.is_open(), "closed NATS client state")
+    return Ok(void)
+}
+
+fn nats_bad_frames(port: i64) -> Result[void, NatsError] {
+    let mut client = try NatsClient.connect("127.0.0.1", port, NatsConfig.create())
+    defer client.destroy()
+    match client.next_message() {
+        Ok(message) => { message.destroy(); mq_require(false, "malformed NATS payload accepted") },
+        Err(error) => {
+            match error {
+                NatsError.Protocol(_) => {},
+                _ => { mq_require(false, "unexpected NATS framing error") },
+            }
+        },
+    }
+    mq_require(!client.is_open(), "malformed NATS frame closed the connection")
+    let mut config = NatsConfig.create()
+    config.auth_token = Some("bad-token")
+    match NatsClient.connect("127.0.0.1", port, config) {
+        Ok(client) => { let mut bad = client; bad.destroy(); mq_require(false, "NATS authorization error ignored") },
+        Err(error) => {
+            match error {
+                NatsError.Server(message) => { mq_require(message == "Authorization Violation", "NATS -ERR details") },
+                _ => { mq_require(false, "unexpected NATS authorization error") },
+            }
+        },
+    }
+    return Ok(void)
+}
+
+fn keel_vthread_entry(entry: i64, arg: i64) -> void {
+    let port = Channel.from_task_arg(arg) orelse { mq_require(false, "broker mock channel"); return }
+    mq_require(entry == 1, "NATS mock entry")
+    nats_mock(port) catch |_| { mq_require(false, "NATS mock I/O") }
+}
+
+fn main() -> i64 {
+    let port = Channel.create(1)
+    defer port.destroy()
+    let manager = TaskMgr.isolated(1, 2)
+    defer manager.destroy()
+    manager.spawn(1, port.task_arg()) catch |_| { mq_require(false, "start NATS mock") }
+    let ready = port.recv() catch |_| { mq_require(false, "receive NATS mock port"); 0 }
+    nats_check(ready) catch |error| {
+        match error {
+            NatsError.Invalid(message) => { println(message) },
+            NatsError.Protocol(message) => { println(message) },
+            NatsError.Server(message) => { println(message) },
+            _ => { println("NATS client I/O") },
+        }
+        mq_require(false, "NATS live fixture")
+    }
+    nats_bad_frames(ready) catch |_| { mq_require(false, "NATS negative fixtures") }
+    mq_require(manager.join(monotonic_now_ns() + 5000000000) && manager.completed() == 1, "join NATS mock")
+    println("x.nats PASS")
+    return 0
+}
