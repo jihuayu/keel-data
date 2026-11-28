@@ -133,7 +133,9 @@ fn dial(ready: Channel, host: String, ca: String, server_name: String) -> Result
 fn exercise_exchange(mgr: TaskMgr, ready: Channel) -> void {
     let scope = launch(mgr, ready, EXCHANGE)
     defer scope.destroy()
-    let mut session = dial(ready, "%6cocalhost", "ca.pem", "") catch |_| { return fail[void]("verified DNS session") }
+    let mut session = dial(ready, "%6cocalhost.", "ca.pem", "") catch |_| {
+        return fail[void]("verified absolute DNS session")
+    }
     defer session.destroy()
     assert_msg(session.is_open() && session.frame_max() == 32768 && session.channel_max() == 32 &&
         session.heartbeat_secs() == 11, "session negotiated broker limits")

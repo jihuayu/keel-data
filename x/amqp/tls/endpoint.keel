@@ -149,7 +149,10 @@ impl AmqpTlsConfig {
     }
 
     fn resolve(self, endpoint: AmqpEndpoint) -> Result[TlsClientConfig, AmqpTlsError] {
-        let hostname = try amqp_endpoint_host(if self.server_name == "" { endpoint.host } else { self.server_name })
+        let host = try amqp_endpoint_host(if self.server_name == "" { endpoint.host } else { self.server_name })
+        // Keep the root dot for DNS resolution, but omit it from the TLS identity.
+        let last = byte_len(host) - 1
+        let hostname = if byte_at(host, last) == 46 { byte_slice(host, 0, last) } else { host }
         return Ok(TlsClientConfig {
             hostname: hostname, ca_file: self.ca_file, deadline_ns: self.deadline_ns,
         })

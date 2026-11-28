@@ -55,6 +55,14 @@ fn main() -> i64 {
     )
     require(secure.authority() == "broker.example", "default secure authority")
 
+    let absolute = AmqpEndpoint.parse("amqps://broker.example%2E") catch |_| {
+        require(false, "parse absolute DNS hostname")
+        return 1
+    }
+    require(absolute.host == "broker.example." && absolute.authority() == "broker.example.",
+        "absolute DNS hostname retains the root dot for dialing",
+    )
+
     let plain = AmqpEndpoint.parse("amqp://guest:secret@127.0.0.1:6000/jobs") catch |_| {
         require(false, "parse amqp URL")
         return 2
@@ -92,6 +100,8 @@ fn main() -> i64 {
     expect_invalid(AmqpEndpoint.parse("amqp://host%00name"), "encoded host NUL")
     expect_invalid(AmqpEndpoint.parse("amqp://host%252Ename"), "double-encoded hostname")
     expect_invalid(AmqpEndpoint.parse("amqp://bad..example"), "empty DNS label")
+    expect_invalid(AmqpEndpoint.parse("amqp://."), "DNS root without labels")
+    expect_invalid(AmqpEndpoint.parse("amqp://localhost.."), "empty final DNS label")
     expect_invalid(AmqpEndpoint.parse("amqp://bad%2D.example"), "trailing DNS label hyphen")
     expect_invalid(AmqpEndpoint.parse("amqp://localhost/%ZZ"), "invalid percent escape")
     expect_invalid(AmqpEndpoint.parse("amqps://localhost/team/jobs"), "multiple vhost segments")
@@ -129,8 +139,14 @@ fn main() -> i64 {
     require(secure_tls.hostname == "broker.example" && secure_tls.ca_file == ca,
         "TLS host follows URL hostname",
     )
+    let absolute_selected = amqp_select_tls(absolute, Some(AmqpTlsConfig.create(ca))) catch |_| {
+        require(false, "select TLS for an absolute DNS hostname")
+        return 5
+    }
+    let absolute_tls = absolute_selected orelse { require(false, "absolute hostname lost TLS"); return 6 }
+    require(absolute_tls.hostname == "broker.example", "TLS identity omits the DNS root dot")
     let overridden = amqp_select_tls(secure,
-        Some(AmqpTlsConfig.create(ca).with_server_name("%61mqp.internal").with_deadline_ns(77)),
+        Some(AmqpTlsConfig.create(ca).with_server_name("%61mqp.internal.").with_deadline_ns(77)),
     ) catch |_| {
         require(false, "select overridden TLS")
         return 7
@@ -139,6 +155,12 @@ fn main() -> i64 {
     require(overridden_tls.hostname == "amqp.internal" && overridden_tls.deadline_ns == 77,
         "TLS server-name and deadline override",
     )
+    let ipv6_selected = amqp_select_tls(root, Some(AmqpTlsConfig.create(ca))) catch |_| {
+        require(false, "select TLS for an IPv6 literal")
+        return 7
+    }
+    let ipv6_tls = ipv6_selected orelse { require(false, "IPv6 literal lost TLS"); return 8 }
+    require(ipv6_tls.hostname == "::1", "TLS preserves the IPv6 literal")
     let plain_tls = amqp_select_tls(plain, None) catch |_| {
         require(false, "select plain transport")
         return 9
