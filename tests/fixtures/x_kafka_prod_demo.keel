@@ -117,6 +117,13 @@ struct KafkaProdMockState {
     revoked: i64,
     allow_rebalance: bool,
     rebalanced: bool,
+    controller: i64,
+    creates: i64,
+    deletes: i64,
+    config_updates: i64,
+    descriptions: i64,
+    offset_queries: i64,
+    partition_two_leader: i64,
 }
 
 fn mock_send(stream: TcpStream, correlation: i64, body: ByteBuffer, flexible: bool) -> Result[void, NetErr] {
@@ -148,9 +155,10 @@ fn mock_request(stream: TcpStream) -> Result[ByteBuffer, NetErr] {
 fn mock_versions(out: ByteBuffer, version: i64) -> void {
     require(version == 3, "flexible ApiVersions")
     number(out, 0, 2)
-    number(out, 19, 1)
+    number(out, 25, 1)
     mock_api(out, 0, 3)
     mock_api(out, 1, 4)
+    mock_api(out, 2, 5)
     mock_api(out, 3, 1)
     mock_api(out, 8, 1)
     mock_api(out, 9, 1)
@@ -159,12 +167,17 @@ fn mock_versions(out: ByteBuffer, version: i64) -> void {
     mock_api(out, 12, 0)
     mock_api(out, 13, 0)
     mock_api(out, 14, 0)
+    mock_api(out, 15, 4)
     mock_api(out, 18, 3)
+    mock_api(out, 19, 4)
+    mock_api(out, 20, 3)
     mock_api(out, 22, 0)
     mock_api(out, 24, 0)
     mock_api(out, 25, 0)
     mock_api(out, 26, 0)
     mock_api(out, 28, 3)
+    mock_api(out, 33, 0)
+    mock_api(out, 44, 1)
     mock_api(out, 60, 0)
     mock_api(out, 61, 0)
     number(out, 0, 4)
@@ -191,14 +204,15 @@ fn mock_metadata(mock: KafkaProdMock, out: ByteBuffer, version: i64) -> void {
     number(out, 2, 4)
     mock_broker(out, 1, mock.first.port)
     mock_broker(out, 2, mock.second.port)
-    number(out, 2, 4)
+    number(out, state.controller, 4)
     number(out, 1, 4)
     number(out, 0, 2)
     text(out, "events")
     number(out, 0, 1)
-    number(out, 2, 4)
+    number(out, 3, 4)
     mock_partition(out, 0, state.leader)
     mock_partition(out, 1, 2)
+    mock_partition(out, 2, state.partition_two_leader)
 }
 
 fn mock_partition(out: ByteBuffer, partition: i64, leader: i64) -> void {
@@ -512,6 +526,124 @@ fn mock_group_leave(mock: KafkaProdMock, out: ByteBuffer, req: ByteBuffer, start
     number(out, 0, 2)
 }
 
+fn mock_admin_create(mock: KafkaProdMock, out: ByteBuffer, req: ByteBuffer, start: i64, broker: i64, version: i64) -> void {
+    let count = word(req, start, 4)
+    let state = mock.state.update(|prev| { let mut s = prev; s.creates += 1; s.controller = 1; s })
+    require(version == 4 && (state.creates == 1 && broker == 2 && count == 2 ||
+                             state.creates == 2 && broker == 1 && count == 1), "CreateTopics follows the new controller")
+    number(out, 0, 4)
+    number(out, count, 4)
+    let mut at = start + 4
+    for index in 0..count {
+        require(word(req, at, 2) == 5 && word(req, at + 7, 4) == 3 && word(req, at + 11, 2) == 2 &&
+                word(req, at + 13, 4) == 0 && word(req, at + 17, 4) == 1, "CreateTopics partition, replication, and config counts")
+        require(word(req, at + 21, 2) == 12 && word(req, at + 35, 2) == 4, "CreateTopics config entry")
+        let first = word(req, at + 2, 1) == 102
+        require(first == (state.creates == 1 && index == 0), "successful topic is excluded from mutation replay")
+        text(out, if first { "fresh" } else { "moved" })
+        if !first && state.creates == 1 {
+            number(out, 41, 2)
+            text(out, "controller moved")
+        } else {
+            number(out, 0, 2)
+            number(out, -1, 2)
+        }
+        at += 41
+    }
+    require(word(req, at, 4) == 1000 && word(req, at + 4, 1) == 0, "CreateTopics timeout and validate flag")
+}
+
+fn mock_admin_delete(mock: KafkaProdMock, out: ByteBuffer, req: ByteBuffer, start: i64, broker: i64, version: i64) -> void {
+    require(version == 3 && broker == 1 && word(req, start, 4) == 2 &&
+            word(req, start + 6, 1) == 102 && word(req, start + 13, 1) == 109, "DeleteTopics controller routing")
+    let _deleted = mock.state.update(|prev| { let mut s = prev; s.deletes += 1; s })
+    number(out, 0, 4)
+    number(out, 2, 4)
+    text(out, "fresh")
+    number(out, 0, 2)
+    text(out, "moved")
+    number(out, 0, 2)
+}
+
+fn mock_admin_config(mock: KafkaProdMock, out: ByteBuffer, req: ByteBuffer, start: i64, broker: i64,
+                     incremental: bool, version: i64) -> void {
+    let _updated = mock.state.update(|prev| { let mut s = prev; s.config_updates += 1; s })
+    number(out, 0, 4)
+    if incremental {
+        require(version == 1 && broker == 2 && word(req, start, 1) == 2 && word(req, start + 1, 1) == 4 &&
+                word(req, start + 3, 1) == 50 && word(req, start + 4, 1) == 2 &&
+                word(req, start + 5, 1) == 20 && word(req, start + 25, 1) == 1 &&
+                word(req, start + 26, 1) == 0, "incremental broker config delete")
+        number(out, 2, 1)
+        number(out, 0, 2)
+        number(out, 0, 1)
+        number(out, 4, 1)
+        number(out, 2, 1)
+        number(out, 50, 1)
+        number(out, 0, 1)
+        number(out, 0, 1)
+    } else {
+        require(version == 0 && broker == 1 && word(req, start, 4) == 1 && word(req, start + 4, 1) == 2 &&
+                word(req, start + 12, 4) == 1 && word(req, start + 16, 2) == 12 &&
+                word(req, start + 30, 2) == 4 && word(req, start + 36, 1) == 1, "validate-only topic AlterConfigs")
+        number(out, 1, 4)
+        number(out, 0, 2)
+        number(out, -1, 2)
+        number(out, 2, 1)
+        text(out, "fresh")
+    }
+}
+
+fn mock_admin_describe(mock: KafkaProdMock, out: ByteBuffer, req: ByteBuffer, start: i64, broker: i64, version: i64) -> void {
+    let group = if broker == 1 { "consumer" } else { "prefetch" }
+    require(version == 4 && word(req, start, 4) == 1 && word(req, start + 4, 2) == 8 &&
+            word(req, start + 6, 1) == (if broker == 1 { 99 } else { 112 }) &&
+            word(req, start + 14, 1) == 1, "DescribeGroups routed to each coordinator")
+    let _described = mock.state.update(|prev| { let mut s = prev; s.descriptions += 1; s })
+    number(out, 0, 4)
+    number(out, 1, 4)
+    number(out, 0, 2)
+    text(out, group)
+    text(out, "Stable")
+    text(out, "consumer")
+    text(out, "cooperative-sticky")
+    number(out, 1, 4)
+    text(out, "member")
+    text(out, "instance")
+    text(out, "keel")
+    text(out, "/127.0.0.1")
+    number(out, 1, 4)
+    number(out, 7, 1)
+    number(out, 1, 4)
+    number(out, 8, 1)
+    number(out, 16, 4)
+}
+
+fn mock_admin_offsets(mock: KafkaProdMock, out: ByteBuffer, req: ByteBuffer, start: i64, broker: i64, version: i64) -> void {
+    let count = word(req, start + 17, 4)
+    require(version == 5 && word(req, start + 4, 1) == 1 && word(req, start + 5, 4) == 1 &&
+            word(req, start + 9, 2) == 6 && count == (if broker == 1 { 2 } else { 1 }), "ListOffsets grouped by leader and topic")
+    let _received = mock.state.update(|prev| { let mut s = prev; s.offset_queries += 1; s })
+    number(out, 0, 4)
+    number(out, 1, 4)
+    text(out, "events")
+    number(out, count, 4)
+    for index in 0..count {
+        let at = start + 21 + index * 16
+        let partition = word(req, at, 4)
+        require(word(req, at + 8, 8) == 100 + partition, "ListOffsets timestamp for partition")
+        require((broker == 1 && (partition == 0 || partition == 2)) || (broker == 2 && (partition == 1 || partition == 2)),
+                "ListOffsets sent to current partition leader")
+        let stale = partition == 2 && broker == 1
+        if stale { let _moved = mock.state.update(|prev| { let mut s = prev; s.partition_two_leader = 2; s }) }
+        number(out, partition, 4)
+        number(out, if stale { 75 } else { 0 }, 2)
+        number(out, 50 + partition, 8)
+        number(out, 1000 + partition, 8)
+        number(out, 4, 4)
+    }
+}
+
 fn mock_connection(mock: KafkaProdMock, mut stream: TcpStream, broker: i64) -> Result[void, NetErr] {
     defer stream.close()
     let mut held_id = -1
@@ -522,13 +654,19 @@ fn mock_connection(mock: KafkaProdMock, mut stream: TcpStream, broker: i64) -> R
         let key = word(request, 0, 2)
         let version = word(request, 2, 2)
         let correlation = word(request, 4, 4)
-        let compact = (key == 18 || key == 28) && version == 3
+        let compact = ((key == 18 || key == 28) && version == 3) || (key == 44 && version == 1)
         let start = 10 + word(request, 8, 2) + (if compact { 1 } else { 0 })
         let out = owned("")
         defer out.destroy()
         match key {
             18 => { mock_versions(out, version) },
+            2 => { mock_admin_offsets(mock, out, request, start, broker, version) },
             3 => { mock_metadata(mock, out, version) },
+            15 => { mock_admin_describe(mock, out, request, start, broker, version) },
+            19 => { mock_admin_create(mock, out, request, start, broker, version) },
+            20 => { mock_admin_delete(mock, out, request, start, broker, version) },
+            33 => { mock_admin_config(mock, out, request, start, broker, false, version) },
+            44 => { mock_admin_config(mock, out, request, start, broker, true, version) },
             8 => {
                 require(broker == 2 && word(request, start + 10, 4) == 3, "OffsetCommit uses rejoined generation")
                 number(out, 1, 4)
@@ -574,7 +712,7 @@ fn mock_connection(mock: KafkaProdMock, mut stream: TcpStream, broker: i64) -> R
             },
             _ => { require(false, "unexpected Kafka production mock API") },
         }
-        try mock_send(stream, correlation, out, key == 28)
+        try mock_send(stream, correlation, out, key == 28 || key == 44)
     }
     return Ok(void)
 }
@@ -835,6 +973,108 @@ fn fetch_poll(consumer: AsyncConsumer) -> Result[KafkaFetchResult, KafkaError] {
     return Err(KafkaError { kind: KafkaErrorKind.Timeout, code: 0, message: "expected prefetched Kafka records" })
 }
 
+fn exercise_admin(mock: KafkaProdMock) -> Result[void, KafkaError] {
+    let mut cfg = KafkaPoolConfig.create()
+    defer cfg.destroy()
+    cfg.client.request_timeout_ms = 1000
+    let pool = try KafkaBrokerPool.connect("127.0.0.1", mock.first.port, cfg)
+    defer pool.close()
+    let admin = KafkaAdmin.create(pool)
+    try admin_topics(admin)
+    try admin_config_changes(admin)
+    try admin_groups(admin)
+    try admin_offsets(admin)
+    let state = mock.state.get()
+    require(state.creates == 2 && state.deletes == 1 && state.config_updates == 2 &&
+            state.descriptions == 2 && state.offset_queries == 4 && state.partition_two_leader == 2,
+            "all routed admin operations completed")
+    return Ok(void)
+}
+
+fn admin_topics(admin: KafkaAdmin) -> Result[void, KafkaError] {
+    let configs = Vec[KafkaTopicConfig].create()
+    defer configs.destroy()
+    configs.push(KafkaTopicConfig { name: "retention.ms", value: Some("5000") })
+    let topics = Vec[KafkaNewTopic].create()
+    defer topics.destroy()
+    topics.push(KafkaNewTopic { name: "fresh", partitions: 3, replication_factor: 2, configs: configs })
+    topics.push(KafkaNewTopic { name: "moved", partitions: 3, replication_factor: 2, configs: configs })
+    let created = try admin.create_topics(topics, false)
+    defer created.destroy()
+    require(created.items.len() == 2 && created.items.iter_get(0).error_code == 0 &&
+            created.items.iter_get(1).error_code == 0, "CreateTopics partial replay succeeded")
+    let names = Vec[String].create()
+    defer names.destroy()
+    names.push("fresh")
+    names.push("moved")
+    let deleted = try admin.delete_topics(names)
+    defer deleted.destroy()
+    require(deleted.items.len() == 2 && deleted.items.iter_get(0).error_code == 0 &&
+            deleted.items.iter_get(1).error_code == 0, "DeleteTopics succeeded")
+    return Ok(void)
+}
+
+fn admin_config_changes(admin: KafkaAdmin) -> Result[void, KafkaError] {
+    let changes = Vec[KafkaConfigChange].create()
+    defer changes.destroy()
+    let resources = Vec[KafkaAdminConfigResource].create()
+    defer resources.destroy()
+    changes.push(KafkaConfigChange { name: "retention.ms", value: Some("8000"), operation: KafkaConfigOperation.Set })
+    resources.push(KafkaAdminConfigResource { resource_type: 2, name: "fresh", changes: changes })
+    let replaced = try admin.alter_configs(resources, false, true)
+    defer replaced.destroy()
+    require(replaced.items.len() == 1 && replaced.items.iter_get(0).error_code == 0, "AlterConfigs validated")
+    changes.clear()
+    resources.clear()
+    changes.push(KafkaConfigChange { name: "log.cleaner.threads", value: None, operation: KafkaConfigOperation.Delete })
+    resources.push(KafkaAdminConfigResource { resource_type: 4, name: "2", changes: changes })
+    let modified = try admin.alter_configs(resources, true, false)
+    defer modified.destroy()
+    require(modified.items.len() == 1 && modified.items.iter_get(0).name == "2" &&
+            modified.items.iter_get(0).error_code == 0, "IncrementalAlterConfigs succeeded")
+    return Ok(void)
+}
+
+fn admin_groups(admin: KafkaAdmin) -> Result[void, KafkaError] {
+    let names = Vec[String].create()
+    defer names.destroy()
+    names.push("consumer")
+    names.push("prefetch")
+    let described = try admin.describe_groups(names, true)
+    defer described.destroy()
+    require(described.items.len() == 2, "DescribeGroups result count")
+    for index in 0..described.items.len() {
+        let group = described.items.iter_get(index)
+        require(group.group_id == names.iter_get(index) && group.error_code == 0 && group.state == "Stable" &&
+                group.protocol == "cooperative-sticky" && group.authorized_operations == Some(16 as i32) &&
+                group.members.len() == 1, "DescribeGroups result and authorized operations")
+        let member = group.members.iter_get(0)
+        require(member.member_id == "member" && member.instance_id == Some("instance") &&
+                member.metadata.at(0) == Some(7 as u8) && member.assignment.at(0) == Some(8 as u8), "DescribeGroups member payload")
+    }
+    return Ok(void)
+}
+
+fn admin_offsets(admin: KafkaAdmin) -> Result[void, KafkaError] {
+    let queries = Vec[KafkaListOffsetQuery].create()
+    defer queries.destroy()
+    for index in 0..3 {
+        queries.push(KafkaListOffsetQuery { topic: "events", partition: index as i32, timestamp: 100 + index })
+    }
+    let offsets = try admin.list_offsets(queries, KafkaIsolationLevel.ReadCommitted)
+    defer offsets.destroy()
+    require(offsets.items.len() == 3, "ListOffsets result count")
+    for index in 0..3 {
+        let row = offsets.items.iter_get(index)
+        require(row.topic == "events" && row.partition == index as i32 && row.error == None, "ListOffsets input ordering and retry")
+        let offset = row.offset orelse { require(false, "ListOffsets result"); return Ok(void) }
+        require(offset.offset == 1000 + index && offset.timestamp == 50 + index && offset.leader_epoch == 4, "ListOffsets offset fields")
+    }
+    let single = try admin.list_offset("events", 1, 101, KafkaIsolationLevel.ReadCommitted)
+    require(single.offset == 1001, "single-partition ListOffsets")
+    return Ok(void)
+}
+
 fn stop_listener(listener: TcpListener) -> void {
     let mut wake = TcpStream.connect("127.0.0.1", listener.port) catch |_| {
         require(false, "wake mock accept loop")
@@ -856,6 +1096,7 @@ fn main() -> i64 {
         txn_sequence: 0, txn_touches: 0, txn_commits: 0, txn_aborts: 0, offset_adds: 0, offset_commits: 0, enlisted: false,
         joins: 0, syncs: 0, heartbeats: 0, leaves: 0, fetching_zero: 0, fetching_one: 0, assigned: 0, revoked: 0,
         allow_rebalance: false, rebalanced: false,
+        controller: 2, creates: 0, deletes: 0, config_updates: 0, descriptions: 0, offset_queries: 0, partition_two_leader: 1,
     })
     let complete_rejoin = Completion.create()
     let mock = KafkaProdMock { first: first, second: second, clients: clients, state: state, complete_rejoin: complete_rejoin }
@@ -869,6 +1110,7 @@ fn main() -> i64 {
     exercise_isolation(mock) catch |error| { require(false, error.message) }
     exercise_consumer(mock) catch |error| { require(false, error.message) }
     require(state.get().leaves == 1, "consumer left the group")
+    exercise_admin(mock) catch |error| { require(false, error.message) }
     let _stopped = state.update(|prev| { let mut s = prev; s.stopping = true; s })
     stop_listener(first)
     stop_listener(second)
