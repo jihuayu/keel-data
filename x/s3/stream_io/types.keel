@@ -133,6 +133,7 @@ pub struct WriterStats {
     pub closed: bool,
     pub upload_active: bool,
     pub upload_id_present: bool,
+    pub cleanup_reason: Option[CleanupReason],
 }
 
 pub struct WriteResult {
