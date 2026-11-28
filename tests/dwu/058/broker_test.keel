@@ -119,7 +119,7 @@ fn broker_exchange(stream: TlsStream, mode: i64) -> Result[void, NetErr] {
         "TLS broker CONNECT auth and headers",
     )
     require(try tls_line(stream) == "PING", "TLS broker initial PING")
-    try tls_send(stream, "+OK\r\nPING\r\nPONG\r\n")
+    try tls_send(stream, "+OK\r\nINFO {\"tls_required\":true,\"headers\":true}\r\nPING\r\nPONG\r\n")
     require(try tls_line(stream) == "PONG", "TLS client answered server PING")
 
     if mode == 6 {
@@ -144,7 +144,9 @@ fn broker_exchange(stream: TlsStream, mode: i64) -> Result[void, NetErr] {
         "TLS broker payload terminator",
     )
     require(try tls_line(stream) == "PING", "TLS broker flush PING")
-    try tls_send(stream, "MSG events.one 1 3\r\nxyz\r\nPONG\r\n")
+    try tls_send(stream, "INFO {\"max_payload\":3}\r\nINFO {\"server_id\":\"fixture\"}\r\n" ++
+        "MSG events.one 1 3\r\nxyz\r\nPONG\r\n",
+    )
 
     if mode == 4 {
         stream.abort()
@@ -251,11 +253,19 @@ fn trusted_flow(abrupt: bool) -> Result[void, NatsTlsError] {
     require(client.server_info().tls_required && client.server_info().headers,
         "TLS client retained INFO capability",
     )
+    require(client.server_info().max_payload == Some(1024), "handshake INFO retained max_payload")
     require(try client.subscribe("events.*", Some("workers")) == 1, "TLS client SUB sid")
     let payload = fixture_bytes("abc")
     defer payload.destroy()
     try client.publish("events.one", payload)
     try client.flush()
+    require(client.server_info().max_payload == Some(3), "partial INFO retained updated max_payload")
+    let oversized = fixture_bytes("abcd")
+    defer oversized.destroy()
+    match client.publish("events.one", oversized) {
+        Err(NatsTlsError.Invalid(_)) => {},
+        _ => { require(false, "publish enforced retained max_payload") },
+    }
     let message = try client.next_message()
     let message_payload = message.payload
     require(message.subject == "events.one" && message.sid == 1 && message.reply_to == None &&

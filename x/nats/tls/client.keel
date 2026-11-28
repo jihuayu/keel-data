@@ -280,6 +280,13 @@ impl NatsTlsClient {
         return self.server_info
     }
 
+    fn update_server_info(mut self, line: String) -> Result[void, NatsTlsError] {
+        let mut info = try parse_nats_tls_info(byte_slice(line, 5, byte_len(line)))
+        if info.max_payload == None { info.max_payload = self.server_info.max_payload }
+        self.server_info = info
+        return Ok(void)
+    }
+
     fn handshake(mut self, config: NatsConfig) -> Result[void, NatsTlsError] {
         try self.wire.command(try nats_tls_connect_line(config, self.server_info.headers))
         try self.wire.command("PING\r\n")
@@ -290,8 +297,7 @@ impl NatsTlsClient {
                 try self.wire.command("PONG\r\n")
             } else if line == "+OK" {
             } else if starts_with(line, "INFO ") {
-                let info = try parse_nats_tls_info(byte_slice(line, 5, byte_len(line)))
-                self.server_info = info
+                try self.update_server_info(line)
             } else if line == "-ERR" || starts_with(line, "-ERR ") {
                 let message = trim_ascii(byte_slice(line, 4, byte_len(line)))
                 return Err(NatsTlsError.Server(nats_tls_quote_strip(message)))
@@ -498,7 +504,7 @@ impl NatsTlsClient {
                 let message = trim_ascii(byte_slice(line, 4, byte_len(line)))
                 return Err(NatsTlsError.Server(nats_tls_quote_strip(message)))
             } else if starts_with(line, "INFO ") {
-                self.server_info = try parse_nats_tls_info(byte_slice(line, 5, byte_len(line)))
+                try self.update_server_info(line)
             } else if line != "+OK" {
                 return Err(nats_tls_protocol("unknown NATS command"))
             }
