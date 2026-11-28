@@ -58,7 +58,11 @@ fn s3_xml_element(source: String, start: i64, depth: i64) -> Result[S3XmlElement
     }
     if i == byte_len(source) { return Err(s3_xml_error()) }
     let first = i + 1
-    if byte_at(source, i - 1) == 47 { return Ok(S3XmlElement { name: s3_xml_local(name), first: first, last: first, next: first }) }
+    let mut close_start = i
+    while close_start > start + 1 && s3_xml_space(byte_at(source, close_start - 1)) { close_start -= 1 }
+    if byte_at(source, close_start - 1) == 47 {
+        return Ok(S3XmlElement { name: s3_xml_local(name), first: first, last: first, next: first })
+    }
     i = first
     while i < byte_len(source) {
         let tag = find_byte_offset(source, "<", i) orelse { return Err(s3_xml_error()) }

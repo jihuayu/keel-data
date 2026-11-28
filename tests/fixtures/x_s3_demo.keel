@@ -208,7 +208,7 @@ fn mock_exchange(stream: TcpStream, index: i64) -> Result[void, NetErr] {
     }
     if index == 3 {
         return respond(stream, "200 OK", "", "<?xml version=\"1.0\"?>\n<ListBucketResult xmlns=\"urn:s3\">" ++
-            "<EncodingType>url</EncodingType><IsTruncated>true</IsTruncated><Contents><Key>dir%2Fa%20%26</Key>" ++
+            "<Prefix/><Prefix /><EncodingType>url</EncodingType><IsTruncated>true</IsTruncated><Contents><Key>dir%2Fa%20%26</Key>" ++
             "<Size>3</Size><ETag>&quot;object&quot;</ETag></Contents><NextContinuationToken>next+/=</NextContinuationToken></ListBucketResult>")
     }
     if index == 4 {
