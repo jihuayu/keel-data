@@ -160,13 +160,26 @@ fn mock_exchange(stream: TcpStream, index: i64) -> Result[void, NetErr] {
     let bucket = "/gateway/bucket"
     let object = bucket ++ "/dir//a%20%2B%25"
     let (path, query) = split_once(target, "?") orelse (target, "")
-    if index >= 13 {
+    if index == 13 || index == 14 {
         require(path == object && method == (if index == 13 { "GET" } else { "PUT" }), "presigned request target")
         let url = Url.parse("http://" ++ field(headers, "host") ++ target) catch |_| { return Err(NetErr.IoFailed) }
         verify_presign(method, url, query)
         return respond(stream, "200 OK", "", "")
     }
     verify_auth(method, path, query, headers, payload)
+    if index >= 15 {
+        require(method == "GET" && path == object && query == "", "S3 error fixture target")
+        if index == 15 {
+            return respond(stream, "404 Not Found", "", "<Error><Code>NoSuchKey</Code><Message>missing object</Message></Error>")
+        }
+        if index == 16 {
+            return respond(stream, "200 OK", "Content-Length: 4\r\n", "abc")
+        }
+        if index == 17 {
+            return respond(stream, "200 OK", "Transfer-Encoding: chunked\r\n", "0\r\n\r\n")
+        }
+        return respond(stream, "200 OK", "", "abc")
+    }
     let list = "encoding-type=url&list-type=2&max-keys=1&prefix=dir%2F"
     let id = "uploadId=upload%2B%26%2F"
     let paths = [object, object, object, bucket, bucket, object, object, object, object, object, object, object, object]
@@ -226,7 +239,7 @@ fn s3_serve(port: Channel) -> Result[void, NetErr] {
     let mut listener = try tcp_listen_loopback()
     defer listener.close()
     port.send(listener.port) catch |_| { return Err(NetErr.IoFailed) }
-    for index in 0..15 {
+    for index in 0..19 {
         let mut stream = try listener.accept()
         defer stream.close()
         try mock_exchange(stream, index)
@@ -304,7 +317,36 @@ fn live(port: i64) -> Result[void, S3Error] {
     }
     let now = UtcDateTime.from_unix_secs(1369353600)
     try send_presigned("GET", try client.presign_get("bucket", key, 300, now))
-    return send_presigned("PUT", try client.presign_put("bucket", key, 300, now))
+    try send_presigned("PUT", try client.presign_put("bucket", key, 300, now))
+    match client.get_object("bucket", key) {
+        Ok(object) => { object.destroy(); require(false, "HTTP 404 returned an object") },
+        Err(error) => {
+            match error {
+                S3Error.Service(status, code, message) => {
+                    require(status == 404 && code == "NoSuchKey" && message == "missing object", "S3 service error details")
+                },
+                _ => { require(false, "unexpected S3 404 error") },
+            }
+        },
+    }
+    try reject_s3_response(client, key, "duplicate HTTP framing field")
+    try reject_s3_response(client, key, "conflicting HTTP framing fields")
+    config.max_response_bytes = 2
+    let limited = try S3Client.create(config)
+    return reject_s3_response(limited, key, "HTTP response exceeds configured limit")
+}
+
+fn reject_s3_response(client: S3Client, key: String, expected: String) -> Result[void, S3Error] {
+    match client.get_object("bucket", key) {
+        Ok(object) => { object.destroy(); require(false, "invalid S3 response returned an object") },
+        Err(error) => {
+            match error {
+                S3Error.Protocol(message) => { require(message == expected, "unexpected S3 framing error: " ++ message) },
+                _ => { require(false, "unexpected S3 error kind for malformed response") },
+            }
+        },
+    }
+    return Ok(void)
 }
 
 fn main() -> i64 {

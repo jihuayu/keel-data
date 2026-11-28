@@ -119,8 +119,12 @@ impl S3HttpReader {
             let line = try self.line()
             if line == "" { return Ok(headers) }
             let colon = find_byte_offset(line, ":", 0) orelse { return Err(S3Error.Protocol("invalid HTTP field")) }
-            if colon == 0 || byte_at(line, 0) <= 32 || byte_len(line) + byte_len(headers) > 65534 {
+            if byte_len(line) + byte_len(headers) > 65534 || !http_token(byte_slice(line, 0, colon)) {
                 return Err(S3Error.Protocol("invalid or oversized HTTP fields"))
+            }
+            let name = to_lower(byte_slice(line, 0, colon))
+            if (name == "content-length" || name == "transfer-encoding") && header_value(headers, name) != None {
+                return Err(S3Error.Protocol("duplicate HTTP framing field"))
             }
             headers = headers ++ line ++ "\r\n"
         }
@@ -168,6 +172,9 @@ impl S3HttpReader {
         if head_only || status == 204 || status == 304 { return Ok(void) }
         if let Some(encoding) = header_value(headers, "transfer-encoding") {
             if to_lower(trim_ascii(encoding)) != "chunked" { return Err(S3Error.Protocol("unsupported HTTP transfer encoding")) }
+            if header_value(headers, "content-length") != None {
+                return Err(S3Error.Protocol("conflicting HTTP framing fields"))
+            }
             return self.chunked(out, limit)
         }
         let length = match header_value(headers, "content-length") {
