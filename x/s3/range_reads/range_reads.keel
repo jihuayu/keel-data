@@ -1,0 +1,7 @@
+//! Bounded, resumable S3 byte-range reads.
+
+package x.s3.range_reads
+
+import content_range
+import errors
+import types
