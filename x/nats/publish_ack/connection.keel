@@ -21,7 +21,7 @@ import std.collections.{Vec}
 import std.crypto.{random_hex}
 import std.fmt.{fmt_i64}
 import std.net.{NetErr, TcpStream}
-import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns, with_cancel_shield}
 import std.text.scan.{byte_at, byte_len, byte_slice, ends_with, starts_with}
 import std.text.{trim_ascii}
 import std.tls.{TlsClientConfig, TlsErr, TlsStream, backend_available}
@@ -281,23 +281,23 @@ impl JsConnection {
     }
 
     pub fn write_publish(mut self, subject: String, reply: String,
-        payload: ByteBuffer, options: PublishOptions,
+        payload: ByteBuffer, options: PublishOptions, deadline_ns: i64,
     ) -> Result[void, PubAckError] {
         if options.is_empty() {
             let command = "PUB " ++ subject ++ " " ++ reply ++ " " ++ fmt_i64(payload.len()) ++ "\r\n"
-            try self.send_text(command)
-            try self.send_bytes(payload)
-            return self.send_text("\r\n")
+            try self.send_text_until(command, deadline_ns)
+            try self.send_bytes_until(payload, deadline_ns)
+            return self.send_text_until("\r\n", deadline_ns)
         }
         let block = try options.header_block()
         defer block.destroy()
         let total = block.len() + payload.len()
         let command = "HPUB " ++ subject ++ " " ++ reply ++ " " ++
         fmt_i64(block.len()) ++ " " ++ fmt_i64(total) ++ "\r\n"
-        try self.send_text(command)
-        try self.send_bytes(block)
-        try self.send_bytes(payload)
-        return self.send_text("\r\n")
+        try self.send_text_until(command, deadline_ns)
+        try self.send_bytes_until(block, deadline_ns)
+        try self.send_bytes_until(payload, deadline_ns)
+        return self.send_text_until("\r\n", deadline_ns)
     }
 
     // Read control traffic until one acknowledgement message arrives. PING is
@@ -316,7 +316,10 @@ impl JsConnection {
                 }
                 message.destroy()
             } else if line == "PING" {
-                try self.send_text("PONG\r\n")
+                self.send_text_until("PONG\r\n", deadline_ns) catch |error| {
+                    if error == PubAckError.TimedOut { self.release(false) }
+                    return Err(error)
+                }
             } else if line == "PONG" || line == "+OK" {
             } else if starts_with(line, "INFO ") {
                 let info = parse_nats_tls_info(byte_slice(line, 5, byte_len(line))) catch |error| {
@@ -530,26 +533,64 @@ impl JsConnection {
     }
 
     fn send_text(mut self, text: String) -> Result[void, PubAckError] {
+        return self.send_text_until(text, 0)
+    }
+
+    fn send_text_until(mut self, text: String,
+        deadline_ns: i64,
+    ) -> Result[void, PubAckError] {
         let data = Bytes.owned_from_str(text) catch |error| {
             return Err(js_connection_bytes_error(error))
         }
         defer data.destroy()
-        return self.send_bytes(data)
+        return self.send_bytes_until(data, deadline_ns)
     }
 
     fn send_bytes(mut self, data: ByteBuffer) -> Result[void, PubAckError] {
+        return self.send_bytes_until(data, 0)
+    }
+
+    fn send_bytes_until(mut self, data: ByteBuffer,
+        deadline_ns: i64,
+    ) -> Result[void, PubAckError] {
+        try js_connection_check_deadline(deadline_ns)
         let mut sent = 0
         while sent < data.len() {
+            try js_connection_check_deadline(deadline_ns)
             let last = if data.len() - sent > 65536 { sent + 65536 } else { data.len() }
             let part = data.slice_owned(sent, last) catch |error| {
                 return Err(js_connection_bytes_error(error))
             }
             defer part.destroy()
-            let count = self.send_part(part) catch |error| { return Err(error) }
+            let count = self.send_part_until(part, deadline_ns) catch |error| { return Err(error) }
             if count <= 0 { return Err(PubAckError.Closed) }
             sent += count
         }
         return Ok(void)
+    }
+
+    fn send_part_until(self, data: ByteBuffer,
+        deadline_ns: i64,
+    ) -> Result[i64, PubAckError] {
+        try js_connection_check_deadline(deadline_ns)
+        if deadline_ns == 0 { return self.send_part(data) }
+        let outcome = with_cancel_shield(js_timeout_ms(deadline_ns), || {
+            return self.send_part(data)
+        })
+        let count = outcome catch |error| {
+            match error {
+                PubAckError.Tls(TlsErr.TimedOut) => {
+                    return Err(PubAckError.TimedOut)
+                },
+                PubAckError.Tls(TlsErr.Canceled) => {
+                    if monotonic_now_ns() >= deadline_ns { return Err(PubAckError.TimedOut) }
+                },
+                _ => {},
+            }
+            if monotonic_now_ns() >= deadline_ns { return Err(PubAckError.TimedOut) }
+            return Err(error)
+        }
+        return Ok(count)
     }
 
     fn send_part(self, data: ByteBuffer) -> Result[i64, PubAckError] {
@@ -611,6 +652,24 @@ fn js_validate_settings(host: String, port: i64, config: NatsConfig) -> Result[v
 fn js_deadline_after_ms(milliseconds: i64) -> i64 {
     let delta = milliseconds * 1000000
     return monotonic_now_ns().checked_add(delta) orelse 1
+}
+
+fn js_connection_check_deadline(deadline_ns: i64) -> Result[void, PubAckError] {
+    if deadline_ns < 0 {
+        return Err(PubAckError.Invalid("invalid JetStream publish deadline"))
+    }
+    if deadline_ns != 0 && monotonic_now_ns() >= deadline_ns {
+        return Err(PubAckError.TimedOut)
+    }
+    return Ok(void)
+}
+
+fn js_timeout_ms(deadline_ns: i64) -> i64 {
+    let remaining = deadline_ns - monotonic_now_ns()
+    if remaining <= 0 { return 1 }
+    let milliseconds = remaining / 1000000
+    if remaining % 1000000 == 0 { return milliseconds }
+    return milliseconds + 1
 }
 
 fn js_buffer(size: i64) -> Result[ByteBuffer, PubAckError] {

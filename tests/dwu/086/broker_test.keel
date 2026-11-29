@@ -523,6 +523,17 @@ fn timeout_client(port: i64) -> Result[void, PubAckError] {
     defer client.destroy()
     let data = payload("t")
     defer data.destroy()
+    match client.publish_sync("events.expired", data, PublishOptions.create(),
+        monotonic_now_ns() - 1,
+    ) {
+        Ok(_) => { return Err(PubAckError.Protocol("expired deadline published a message")) },
+        Err(error) => {
+            require(error == PubAckError.TimedOut, "expired deadline rejects before publishing")
+        },
+    }
+    require(client.is_open() && client.inflight() == 0 && client.next_publish_seqno() == 1,
+        "expired deadline leaves no reservation",
+    )
     let token = try client.publish("events.timeout", data, PublishOptions.create())
     match client.wait_for(token, deadline_ms(100)) {
         Ok(_) => { return Err(PubAckError.Protocol("timed out ack returned a result")) },

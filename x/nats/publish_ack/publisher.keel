@@ -79,6 +79,13 @@ impl JetStreamPublisher {
     pub fn publish(mut self, subject: String, payload: ByteBuffer,
         options: PublishOptions,
     ) -> Result[PublishToken, PubAckError] {
+        return self.publish_until(subject, payload, options, 0)
+    }
+
+    fn publish_until(mut self, subject: String, payload: ByteBuffer,
+        options: PublishOptions, deadline_ns: i64,
+    ) -> Result[PublishToken, PubAckError] {
+        try js_check_deadline(deadline_ns)
         if !self.is_open() { return Err(self.js_closed_error()) }
         try self.connection.validate_publish(subject, payload, options)
         try self.tracker.check_capacity()
@@ -86,7 +93,7 @@ impl JetStreamPublisher {
         let seq = self.tracker.reserve(inbox, options.expectation()) catch |error| {
             return Err(error)
         }
-        self.connection.write_publish(subject, inbox, payload, options) catch |error| {
+        self.connection.write_publish(subject, inbox, payload, options, deadline_ns) catch |error| {
             self.fail(error)
             return Err(error)
         }
@@ -98,7 +105,8 @@ impl JetStreamPublisher {
     pub fn publish_sync(mut self, subject: String, payload: ByteBuffer,
         options: PublishOptions, deadline_ns: i64,
     ) -> Result[PubAck, PubAckError] {
-        let token = try self.publish(subject, payload, options)
+        try js_check_deadline(deadline_ns)
+        let token = try self.publish_until(subject, payload, options, deadline_ns)
         return self.wait_for(token, deadline_ns)
     }
 
