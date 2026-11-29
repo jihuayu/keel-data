@@ -64,24 +64,13 @@ impl PgConn {
         }
 
         try self.write_copy_chunks(out, fail, chunks)
-        out.clear()
-        try pg_empty_message(out, 99)
-        try self.wire.write_all(out)
-
-        let tag = reader.copy_complete() catch |error| {
-            try reader.recover(error)
-            return Err(error)
-        }
-        defer tag.destroy()
-        try reader.ready()
-        return tag.copy()
+        return reader.finish_copy_input(out)
     }
 
     fn send_copy_query(self, out: ByteBuffer, sql: String) -> Result[void, PgError] {
         try pg_simple(out, sql)
         return self.wire.write_all(out)
     }
-
     fn write_copy_chunks(self, out: ByteBuffer, fail: ByteBuffer, chunks: Vec[ByteBuffer]) -> Result[void, PgError] {
         let mut i = 0
         while i < chunks.len() {
@@ -121,6 +110,20 @@ impl PgConn {
 }
 
 impl PgResponse {
+    fn finish_copy_input(mut self, out: ByteBuffer) -> Result[String, PgError] {
+        out.clear()
+        try pg_empty_message(out, 99)
+        try self.conn.wire.write_all(out)
+
+        let tag = self.copy_complete() catch |error| {
+            try self.recover(error)
+            return Err(error)
+        }
+        defer tag.destroy()
+        try self.ready()
+        return tag.copy()
+    }
+
     fn copy_start(mut self, expected: u8, fail: ByteBuffer, binary_columns: Option[i64]) -> Result[void, PgError] {
         let message = try self.checked_message()
         let body = message.body

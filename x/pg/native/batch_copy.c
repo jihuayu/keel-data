@@ -2,6 +2,7 @@
 
 #include <limits.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -508,4 +509,232 @@ int32_t keel_pg_copy_decoder_publish(Decoder *decoder, struct ArrowSchema *schem
 
 void keel_pg_copy_range(uint8_t *out, int64_t dest, const uint8_t *in, int64_t start, int64_t len) {
     memcpy(out + dest, in + start, (size_t)len);
+}
+
+static void put16(uint8_t *out, uint16_t value) {
+    out[0] = (uint8_t)(value >> 8);
+    out[1] = (uint8_t)value;
+}
+
+static void put32(uint8_t *out, uint32_t value) {
+    put16(out, (uint16_t)(value >> 16));
+    put16(out + 2, (uint16_t)value);
+}
+
+static void put64(uint8_t *out, uint64_t value) {
+    put32(out, (uint32_t)(value >> 32));
+    put32(out + 4, (uint32_t)value);
+}
+
+static int encode_numeric(uint8_t *out, Decimal128 value, int32_t scale, UInt128 limit) {
+    UInt128 raw = (UInt128)(uint64_t)value.hi << 64 | value.lo;
+    UInt128 magnitude = value.hi < 0 ? -raw : raw;
+    if (magnitude > limit || scale > 16383) return COPY_INVALID;
+
+    // Express the decimal scale as a group shift plus a factor below 10000.
+    // Multiply each group separately so a 38-digit coefficient fits.
+    int64_t power = -(int64_t)scale;
+    unsigned remainder = (unsigned)((power % 4 + 4) % 4);
+    int64_t weight = (power - remainder) / 4;
+    unsigned multiplier = remainder == 3 ? 1000 : remainder == 2 ? 100 : remainder == 1 ? 10 : 1;
+    uint16_t digits[11];
+    unsigned count = 0, start = 0, carry = 0;
+    while (magnitude || carry) {
+        unsigned product = (unsigned)(magnitude % 10000) * multiplier + carry;
+        digits[count++] = (uint16_t)(product % 10000);
+        carry = product / 10000;
+        magnitude /= 10000;
+    }
+    if (count) {
+        weight += count - 1;
+        if (weight < INT16_MIN || weight > INT16_MAX) return COPY_INVALID;
+        while (!digits[start]) ++start;
+    } else {
+        weight = 0;
+    }
+    put16(out, (uint16_t)(count - start));
+    put16(out + 2, (uint16_t)weight);
+    put16(out + 4, value.hi < 0 ? 0x4000 : 0);
+    put16(out + 6, scale > 0 ? (uint16_t)scale : 0);
+    for (unsigned i = count; i > start; --i) {
+        put16(out + 8 + 2 * (count - i), digits[i - 1]);
+    }
+    return (int)(8 + 2 * (count - start));
+}
+
+typedef struct {
+    const struct ArrowArray *array;
+    enum Kind kind;
+    int32_t scale;
+    UInt128 limit;
+} InputField;
+
+typedef struct {
+    int64_t rows, row;
+    size_t count, column, pending, payload_len;
+    const uint8_t *payload;
+    enum Phase phase;
+    uint8_t bytes[40];
+    InputField fields[];
+} Encoder;
+
+Encoder *keel_pg_copy_encoder_new(const struct ArrowSchema *schema, const struct ArrowArray *array) {
+    size_t count = (size_t)array->n_children;
+    size_t size = sizeof(Encoder) + count * sizeof(InputField);
+    Encoder *encoder = resize(NULL, 0, size);
+    if (!encoder) return NULL;
+    *encoder = (Encoder){.rows = array->length, .count = count};
+    for (size_t i = 0; i < count; ++i) {
+        InputField *field = &encoder->fields[i];
+        const char *format = schema->children[i]->format;
+        *field = (InputField){.array = array->children[i]};
+        if (format[0] == 'd') {
+            // RecordBatch's exporter guarantees this format and precision.
+            int precision, scale;
+            if (sscanf(format, "d:%d,%d", &precision, &scale) != 2) {
+                release(encoder, size);
+                return NULL;
+            }
+            field->kind = DECIMAL128;
+            field->limit = coefficient_limit(precision);
+            field->scale = scale;
+        } else {
+            for (size_t kind = 0; kind <= BINARY; ++kind) {
+                if (formats[kind] && !strcmp(format, formats[kind])) {
+                    field->kind = (enum Kind)kind;
+                    break;
+                }
+            }
+        }
+    }
+    return encoder;
+}
+
+void keel_pg_copy_encoder_destroy(Encoder *encoder) {
+    release(encoder, sizeof(*encoder) + encoder->count * sizeof(InputField));
+}
+
+static int encode_field(Encoder *encoder) {
+    const InputField *field = &encoder->fields[encoder->column];
+    const struct ArrowArray *array = field->array;
+    size_t row = (size_t)(encoder->row + array->offset);
+    const uint8_t *valid = array->buffers[0];
+    uint8_t mask = (uint8_t)(1u << (row % 8));
+    uint8_t *out = encoder->bytes;
+    if (valid && !(valid[row / 8] & mask)) {
+        put32(out, UINT32_MAX);
+        return 4;
+    }
+    const uint8_t *values = array->buffers[1];
+    const uint8_t *slot = values + row * widths[field->kind];
+    int len;
+    switch (field->kind) {
+    case BOOL:
+        out[4] = (values[row / 8] & mask) != 0;
+        len = 1;
+        break;
+    case INT64:
+    case FLOAT64: {
+        uint64_t bits;
+        memcpy(&bits, slot, sizeof(bits));
+        put64(out + 4, bits);
+        len = 8;
+        break;
+    }
+    case DECIMAL128: {
+        Decimal128 value;
+        memcpy(&value, slot, sizeof(value));
+        len = encode_numeric(out + 4, value, field->scale, field->limit);
+        if (len < 0) return len;
+        break;
+    }
+    case TIMESTAMP_NS: {
+        int64_t ns;
+        memcpy(&ns, slot, sizeof(ns));
+        if (ns % 1000) return COPY_INVALID;
+        put64(out + 4, (uint64_t)(ns / 1000 - pg_epoch_us));
+        len = 8;
+        break;
+    }
+    case UTF8:
+    case BINARY: {
+        View view;
+        memcpy(&view, slot, sizeof(view));
+        if (view.len > MAX_FIELD) return COPY_LIMIT;
+        const uint8_t *bytes = slot + offsetof(View, data.bytes);
+        if (view.len > sizeof(view.data.bytes)) {
+            const uint8_t *buffer = array->buffers[2 + view.data.ref.index];
+            bytes = buffer + view.data.ref.offset;
+        }
+        if (field->kind == UTF8 && memchr(bytes, 0, view.len)) return COPY_INVALID;
+        put32(out, view.len);
+        encoder->payload = bytes;
+        encoder->payload_len = view.len;
+        return 4;
+    }
+    default:
+        return COPY_INVALID;
+    }
+    put32(out, (uint32_t)len);
+    return len + 4;
+}
+
+// Stage only one field header/scalar at a time. Larger fields can span
+// CopyData messages and borrow the Arrow payload until they have been sent.
+int64_t keel_pg_copy_encoder_fill(Encoder *encoder, uint8_t *out, int64_t capacity) {
+    out += 5; // Leave room for the CopyData tag and length.
+    size_t used = 0;
+    while (used < (size_t)capacity) {
+        if (encoder->pending || encoder->payload_len) {
+            const uint8_t *data = encoder->pending ? encoder->bytes : encoder->payload;
+            size_t len = encoder->pending ? encoder->pending : encoder->payload_len;
+            size_t room = (size_t)capacity - used;
+            size_t take = len < room ? len : room;
+            memcpy(out + used, data, take);
+            used += take;
+            if (encoder->pending) {
+                encoder->pending -= take;
+                if (encoder->pending) memmove(encoder->bytes, data + take, encoder->pending);
+            } else {
+                encoder->payload += take;
+                encoder->payload_len -= take;
+            }
+            continue;
+        }
+        switch (encoder->phase) {
+        case HEADER:
+            memcpy(encoder->bytes, signature, sizeof(signature));
+            memset(encoder->bytes + sizeof(signature), 0, 8);
+            encoder->pending = 19;
+            encoder->phase = TUPLE;
+            break;
+        case TUPLE:
+            encoder->pending = 2;
+            if (encoder->row == encoder->rows) {
+                put16(encoder->bytes, UINT16_MAX);
+                encoder->phase = TRAILER;
+            } else {
+                put16(encoder->bytes, (uint16_t)encoder->count);
+                if (encoder->count) encoder->phase = FIELD;
+                else ++encoder->row;
+            }
+            break;
+        case FIELD: {
+            int size = encode_field(encoder);
+            if (size < 0) return size;
+            encoder->pending = (size_t)size;
+            if (++encoder->column == encoder->count) {
+                encoder->column = 0;
+                ++encoder->row;
+                encoder->phase = TUPLE;
+            }
+            break;
+        }
+        case TRAILER:
+            return (int64_t)used;
+        default:
+            return COPY_INVALID;
+        }
+    }
+    return (int64_t)used;
 }
