@@ -23,6 +23,7 @@ import std.tls.{TlsServerConfig, TlsStream, backend_available}
 
 const PUSH_SUBJECT: String = "deliver.worker"
 const FC_REPLY: String = "_INBOX.flowcontrol"
+const STALLED_REPLY: String = "_INBOX.stalled"
 const ACK_ONE: String = "$JS.ACK.ORDERS.worker.1.10.1.1700000000000000000.8"
 const ACK_TWO: String = "$JS.ACK.ORDERS.worker.2.11.2.1700000000000000001.7"
 const ACK_FOUR: String = "$JS.ACK.ORDERS.worker.4.13.4.1700000000000000003.5"
@@ -272,12 +273,13 @@ fn mock_delivery(wire: TestWire, subject: String, sid: String, reply: Option[Str
     )
 }
 
-fn mock_header_frame(wire: TestWire, subject: String, sid: String,
+fn mock_header_frame(wire: TestWire, subject: String, sid: String, reply: Option[String],
     headers: String, payload: String,
 ) -> Result[void, NetErr] {
     let size = byte_len(headers)
+    let reply_field = if reply == None { "" } else { " " ++ (reply orelse "") }
     return mock_send(wire,
-        "HMSG " ++ subject ++ " " ++ sid ++ " " ++ fmt_i64(size) ++ " " ++
+        "HMSG " ++ subject ++ " " ++ sid ++ reply_field ++ " " ++ fmt_i64(size) ++ " " ++
         fmt_i64(size + byte_len(payload)) ++ "\r\n" ++ headers ++ payload ++ "\r\n",
     )
 }
@@ -305,14 +307,15 @@ fn ordered_broker(wire: TestWire) -> Result[void, NetErr] {
     let subscription = try mock_subscription(wire)
     let subject = subscription.0
     let sid = subscription.1
-    let flow_headers = "NATS/1.0 100 FlowControl Request\r\n" ++
-        "Nats-Consumer-Stalled: " ++ FC_REPLY ++ "\r\n\r\n"
-    try mock_header_frame(wire, subject, sid, flow_headers, "")
+    let flow_headers = "NATS/1.0 100 FlowControl Request\r\n\r\n"
+    try mock_header_frame(wire, subject, sid, Some(FC_REPLY), flow_headers, "")
     let flow = try mock_publish(wire)
     require(flow.subject == FC_REPLY && flow.payload == "", "flow-control reply")
     let heartbeat = "NATS/1.0 100 Idle Heartbeat\r\nNats-Last-Consumer: 0\r\n" ++
-        "Nats-Last-Stream: 0\r\n\r\n"
-    try mock_header_frame(wire, subject, sid, heartbeat, "")
+        "Nats-Last-Stream: 0\r\nNats-Consumer-Stalled: " ++ STALLED_REPLY ++ "\r\n\r\n"
+    try mock_header_frame(wire, subject, sid, None, heartbeat, "")
+    let stalled = try mock_publish(wire)
+    require(stalled.subject == STALLED_REPLY && stalled.payload == "", "stalled heartbeat reply")
     try mock_delivery(wire, subject, sid, Some(ACK_ONE), "one")
     try mock_delivery(wire, subject, sid, Some(ACK_TWO), "two")
     try mock_delivery(wire, subject, sid, Some(ACK_FOUR), "four")
@@ -347,7 +350,7 @@ fn close_broker(wire: TestWire) -> Result[void, NetErr] {
 
 fn ackless_broker(wire: TestWire) -> Result[void, NetErr] {
     let subscription = try mock_subscription(wire)
-    try mock_header_frame(wire, subscription.0, subscription.1, MESSAGE_HEADERS, "ackless")
+    try mock_header_frame(wire, subscription.0, subscription.1, None, MESSAGE_HEADERS, "ackless")
     return mock_drain_no_ack(wire)
 }
 
@@ -370,7 +373,7 @@ fn pending_bytes_broker(wire: TestWire) -> Result[void, NetErr] {
     try mock_expect_unsub(wire, first.1)
     try mock_delivery(wire, second.0, second.1, None, "new")
     try mock_delivery(wire, third.0, third.1, None, "")
-    return mock_header_frame(wire, second.0, second.1, "NATS/1.0\r\n\r\n", "")
+    return mock_header_frame(wire, second.0, second.1, None, "NATS/1.0\r\n\r\n", "")
 }
 
 fn broker_session(wire: TestWire, mode: PushModeTest) -> Result[void, NetErr] {

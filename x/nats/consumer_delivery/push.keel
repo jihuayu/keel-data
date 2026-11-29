@@ -281,37 +281,6 @@ impl PushSubscription {
             push_set_control(self, state)
 
             if let Some(block) = message.headers {
-                let stalled = delivery_stalled_subject(block) catch |error| {
-                    message.destroy()
-                    self.fail(error)
-                    return Err(error)
-                }
-                if stalled != None {
-                    if !self.options.flow_control {
-                        message.destroy()
-                        self.fail(DeliveryError.FlowControlInvalid)
-                        return Err(DeliveryError.FlowControlInvalid)
-                    }
-                    let reply = stalled orelse ""
-                    if !push_subject(reply) {
-                        message.destroy()
-                        self.fail(DeliveryError.FlowControlInvalid)
-                        return Err(DeliveryError.FlowControlInvalid)
-                    }
-                    let empty = Bytes.owned_with_capacity(0) catch |error| {
-                        message.destroy()
-                        let failure = delivery_bytes(error)
-                        self.fail(failure)
-                        return Err(failure)
-                    }
-                    defer empty.destroy()
-                    let deadline = monotonic_now_ns().saturating_add(self.client.ack_timeout_ns())
-                    self.client.publish(reply, None, empty, deadline) catch |error| {
-                        message.destroy()
-                        self.fail(error)
-                        return Err(error)
-                    }
-                }
                 let status = delivery_status(block) catch |error| {
                     message.destroy()
                     self.fail(error)
@@ -319,6 +288,11 @@ impl PushSubscription {
                 }
                 if let Some(http) = status {
                     if http.code == 100 {
+                        self.reply_flow_control(message.reply_to, block) catch |error| {
+                            message.destroy()
+                            self.fail(error)
+                            return Err(error)
+                        }
                         if self.options.mode == PushMode.Ordered {
                             let last_consumer = delivery_last_consumer(block) catch |error| {
                                 message.destroy()
@@ -407,6 +381,24 @@ impl PushSubscription {
         self.close()
         let control = self.control
         control.destroy()
+    }
+
+    fn reply_flow_control(mut self, reply: Option[String],
+        headers: ByteBuffer,
+    ) -> Result[void, DeliveryError] {
+        let target = if reply == None { try delivery_stalled_subject(headers) } else { reply }
+        let subject = target orelse {
+            return Ok(void)
+        }
+        if !self.options.flow_control || !push_subject(subject) {
+            return Err(DeliveryError.FlowControlInvalid)
+        }
+        let empty = Bytes.owned_with_capacity(0) catch |error| {
+            return Err(delivery_bytes(error))
+        }
+        defer empty.destroy()
+        let deadline = monotonic_now_ns().saturating_add(self.client.ack_timeout_ns())
+        return self.client.publish(subject, None, empty, deadline)
     }
 
     fn fail(mut self, error: DeliveryError) -> void {
