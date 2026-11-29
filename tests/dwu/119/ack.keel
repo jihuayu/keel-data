@@ -15,6 +15,7 @@ import std.bytes.{Bytes, ByteBuffer}
 import std.fmt.{fmt_i64}
 import std.io.{Reactor}
 import std.net.{NetErr, TcpListener, TcpStream, tcp_listen_loopback}
+import std.sync.{Completion}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
 import std.text.{parse_i64, split_vec}
 import std.text.scan.{byte_len, starts_with}
@@ -150,6 +151,7 @@ enum AckMode {
     Fire,
     Confirm,
     Timeout,
+    PreWriteTimeout(Completion),
     NoResponders,
     Disconnect,
 }
@@ -314,6 +316,14 @@ fn mock_send_503(stream: TcpStream, inbox: String, sid: String) -> Result[void, 
 
 fn broker_session(stream: TcpStream, mode: AckMode) -> Result[void, NetErr] {
     try mock_handshake(stream)
+    if let AckMode.PreWriteTimeout(ready) = mode {
+        try mock_expect(stream, "SUB test.hold 1")
+        try mock_send(stream, "PING\r\n")
+        try mock_expect(stream, "PONG")
+        ready.complete()
+        let _ = try mock_expect_control(stream, "+ACK")
+        return mock_expect(stream, "UNSUB 1")
+    }
     if mode == AckMode.Fire {
         let _ = try mock_expect_control(stream, "+ACK")
         let _ = try mock_expect_control(stream, "+TERM")
@@ -551,6 +561,52 @@ fn test_no_responders() -> void {
     broker_run.destroy()
 }
 
+fn test_pre_write_timeout() -> void {
+    let ready = Completion.create()
+    defer ready.destroy()
+    let broker_run = start_broker(AckMode.PreWriteTimeout(ready)) catch |_| {
+        require(false, "start pre-write timeout broker")
+        return
+    }
+    defer broker_run.destroy()
+    let mut config = NatsConfig.create()
+    config.request_timeout_ms = 150
+    let mut client = DeliveryClient.connect("127.0.0.1", broker_run.port, config) catch |_| {
+        require(false, "connect pre-write timeout client")
+        return
+    }
+    defer client.destroy()
+    let sid = client.subscribe("test.hold", None) catch |_| {
+        require(false, "subscribe gate holder")
+        return
+    }
+    let workers = TaskMgr.isolated(1, 1)
+    defer workers.destroy()
+    let scope = TaskScope.create(workers, monotonic_now_ns() + 2000000000)
+    defer scope.destroy()
+    scope.spawn(move || {
+        let mut receiver = client
+        match receiver.receive_for(sid, monotonic_now_ns() + 500000000) {
+            Ok(message) => {
+                message.destroy()
+                require(false, "gate holder received a message")
+            },
+            Err(error) => { require(error == DeliveryError.TimedOut, "gate holder read timeout") },
+        }
+    }) catch |_| { require(false, "spawn gate holder") }
+    ready.wait_until(monotonic_now_ns() + 1000000000) catch |_| {
+        require(false, "gate holder did not start reading")
+    }
+    let mut message = delivery(client, ACK_SUBJECT, "pre-write timeout")
+    defer message.destroy()
+    expect_error(message.ack(false), DeliveryError.TimedOut, "ACK deadline before writing")
+    require(scope.join() == 0, "gate holder joined")
+    message.ack(false) catch |error| {
+        require(false, "ACK retry after pre-write timeout: " ++ error_label(error))
+    }
+    client.retire(sid)
+}
+
 fn test_disconnect_failure() -> void {
     let mut broker_run = start_broker(AckMode.Disconnect) catch |_| {
         require(false, "start disconnect broker")
@@ -565,8 +621,9 @@ fn test_disconnect_failure() -> void {
     match delivery_value.ack(true) {
         Ok(_) => { require(false, "ACK on a disconnected socket was accepted") },
         Err(error) => {
-            require(error != DeliveryError.AlreadySettled,
-                "disconnected ACK is a transport failure",
+            require(error == DeliveryError.Network(NetErr.IoFailed) ||
+                error == DeliveryError.Closed || error == DeliveryError.AckIndeterminate,
+                "disconnected ACK returned " ++ error_label(error),
             )
         },
     }
@@ -580,6 +637,7 @@ fn main() -> i64 {
     test_fire_and_forget()
     test_confirmed_ack()
     test_ambiguous_ack()
+    test_pre_write_timeout()
     test_no_responders()
     test_disconnect_failure()
     println("DWU 119 delivery metadata and ack PASS")

@@ -168,6 +168,13 @@ struct DeliverySendOutcome {
     sent: i64,
     error: Option[DeliveryError],
     done: bool,
+    before_write: bool,
+}
+
+impl DeliverySendOutcome {
+    fn pre_write(error: DeliveryError) -> DeliverySendOutcome {
+        return DeliverySendOutcome { sent: 0, error: Some(error), done: false, before_write: true }
+    }
 }
 
 pub enum ControlStatus {
@@ -259,7 +266,7 @@ fn delivery_wait_expired(deadline_ns: i64) -> bool {
     return deadline_ns > 0 && monotonic_now_ns() >= deadline_ns
 }
 
-fn delivery_read_error(error: DeliveryError, deadline_ns: i64) -> DeliveryError {
+fn delivery_io_error(error: DeliveryError, deadline_ns: i64) -> DeliveryError {
     if error == DeliveryError.TimedOut || error == DeliveryError.Canceled { return error }
     if delivery_wait_expired(deadline_ns) { return DeliveryError.TimedOut }
     if is_canceled() { return DeliveryError.Canceled }
@@ -296,7 +303,7 @@ fn wire_recv(reader: TaskMgr, wire: DeliveryWire,
         outcome.push(result)
     }) catch |_| {
         scope.destroy()
-        return Err(delivery_read_error(DeliveryError.Closed, deadline_ns))
+        return Err(delivery_io_error(DeliveryError.Closed, deadline_ns))
     }
     scope.join()
     scope.destroy()
@@ -306,7 +313,7 @@ fn wire_recv(reader: TaskMgr, wire: DeliveryWire,
         return Err(DeliveryError.Closed)
     }
     if let Some(error) = result.error {
-        return Err(delivery_read_error(error, deadline_ns))
+        return Err(delivery_io_error(error, deadline_ns))
     }
     let data = result.data orelse { return Err(DeliveryError.Closed) }
     if data.is_empty() {
@@ -320,12 +327,11 @@ fn wire_send(reader: TaskMgr, wire: DeliveryWire, data: ByteBuffer,
     deadline_ns: i64,
 ) -> DeliverySendOutcome {
     if delivery_wait_expired(deadline_ns) {
-        return DeliverySendOutcome { sent: 0, error: Some(DeliveryError.TimedOut), done: false }
+        return DeliverySendOutcome.pre_write(DeliveryError.TimedOut)
     }
+    if is_canceled() { return DeliverySendOutcome.pre_write(DeliveryError.Canceled) }
     let outcome = Vec[DeliverySendOutcome].try_owned_with_capacity(1) orelse {
-        return DeliverySendOutcome {
-            sent: 0, error: Some(DeliveryError.OutOfMemory), done: false,
-        }
+        return DeliverySendOutcome.pre_write(DeliveryError.OutOfMemory)
     }
     defer outcome.destroy()
     let scope = TaskScope.create(reader, deadline_ns)
@@ -335,11 +341,18 @@ fn wire_send(reader: TaskMgr, wire: DeliveryWire, data: ByteBuffer,
         while sent < total {
             let part = data.slice_owned(sent, total) catch |error| {
                 outcome.push(DeliverySendOutcome {
-                    sent: sent, error: Some(delivery_bytes(error)), done: true,
+                    sent: sent, error: Some(delivery_bytes(error)), done: true, before_write: sent == 0,
                 })
                 return
             }
             defer part.destroy()
+            if sent == 0 {
+                let error = delivery_io_error(DeliveryError.Closed, deadline_ns)
+                if error != DeliveryError.Closed {
+                    outcome.push(DeliverySendOutcome.pre_write(error))
+                    return
+                }
+            }
             let write: Result[i64, DeliveryError] = match wire {
                 DeliveryWire.Plain(stream) => {
                     let result = stream.send_bytes(part)
@@ -360,7 +373,7 @@ fn wire_send(reader: TaskMgr, wire: DeliveryWire, data: ByteBuffer,
                 Ok(count) => {
                     if count <= 0 {
                         outcome.push(DeliverySendOutcome {
-                            sent: sent, error: Some(DeliveryError.Closed), done: true,
+                            sent: sent, error: Some(DeliveryError.Closed), done: true, before_write: false,
                         })
                         return
                     }
@@ -368,18 +381,16 @@ fn wire_send(reader: TaskMgr, wire: DeliveryWire, data: ByteBuffer,
                 },
                 Err(error) => {
                     outcome.push(DeliverySendOutcome {
-                        sent: sent, error: Some(error), done: true,
+                        sent: sent, error: Some(error), done: true, before_write: false,
                     })
                     return
                 },
             }
         }
-        outcome.push(DeliverySendOutcome { sent: sent, error: None, done: true })
+        outcome.push(DeliverySendOutcome { sent: sent, error: None, done: true, before_write: false })
     }) catch |_| {
         scope.destroy()
-        return DeliverySendOutcome {
-            sent: 0, error: Some(DeliveryError.Closed), done: false,
-        }
+        return DeliverySendOutcome.pre_write(delivery_io_error(DeliveryError.Closed, deadline_ns))
     }
     scope.join()
     scope.destroy()
@@ -394,14 +405,9 @@ fn wire_send(reader: TaskMgr, wire: DeliveryWire, data: ByteBuffer,
                 DeliveryError.Closed
             }),
             done: false,
+            before_write: false,
         }
     }
-}
-
-fn delivery_send_failure(outcome: DeliverySendOutcome) -> DeliveryError {
-    if let Some(error) = outcome.error { return error }
-    if !outcome.done { return DeliveryError.Closed }
-    return DeliveryError.Protocol("incomplete NATS write")
 }
 
 fn read_chunk(reader: TaskMgr, mut state: DeliveryState,
@@ -794,56 +800,40 @@ impl DeliveryClient {
     ) -> DeliverySendOutcome {
         if !delivery_subject(subject, false) ||
             (reply != None && !delivery_subject(reply orelse "", false)) {
-            return DeliverySendOutcome {
-                sent: 0, error: Some(DeliveryError.Invalid("invalid NATS publish subject")), done: true,
-            }
+            return DeliverySendOutcome.pre_write(DeliveryError.Invalid("invalid NATS publish subject"))
         }
         let reply_field = if reply == None { "" } else { " " ++ (reply orelse "") }
         let command = "PUB " ++ subject ++ reply_field ++ " " ++ fmt_i64(payload.len()) ++ "\r\n"
         let capacity = byte_len(command).saturating_add(payload.len()).saturating_add(2)
         let data = Bytes.owned_with_capacity(capacity) catch |error| {
-            return DeliverySendOutcome {
-                sent: 0, error: Some(delivery_bytes(error)), done: true,
-            }
+            return DeliverySendOutcome.pre_write(delivery_bytes(error))
         }
         defer data.destroy()
         data.append_str(command) catch |error| {
-            return DeliverySendOutcome {
-                sent: 0, error: Some(delivery_bytes(error)), done: true,
-            }
+            return DeliverySendOutcome.pre_write(delivery_bytes(error))
         }
         data.append_bytes(payload) catch |error| {
-            return DeliverySendOutcome {
-                sent: 0, error: Some(delivery_bytes(error)), done: true,
-            }
+            return DeliverySendOutcome.pre_write(delivery_bytes(error))
         }
         data.append_str("\r\n") catch |error| {
-            return DeliverySendOutcome {
-                sent: 0, error: Some(delivery_bytes(error)), done: true,
-            }
+            return DeliverySendOutcome.pre_write(delivery_bytes(error))
         }
         self.io.acquire()
         defer self.io.release()
         let mut state = self.state.get()
         defer self.state.set(state)
         if state.closed || state.wire == None {
-            return DeliverySendOutcome {
-                sent: 0, error: Some(DeliveryError.Closed), done: true,
-            }
+            return DeliverySendOutcome.pre_write(DeliveryError.Closed)
         }
         if byte_len(subject) + byte_len(reply orelse "") > 4020 ||
             payload.len() > state.server_max_payload || payload.len() > state.max_message_bytes {
-            return DeliverySendOutcome {
-                sent: 0, error: Some(DeliveryError.Invalid("NATS publish exceeds limit")), done: true,
-            }
+            return DeliverySendOutcome.pre_write(DeliveryError.Invalid("NATS publish exceeds limit"))
         }
         let wire = state.wire orelse {
-            return DeliverySendOutcome {
-                sent: 0, error: Some(DeliveryError.Closed), done: true,
-            }
+            return DeliverySendOutcome.pre_write(DeliveryError.Closed)
         }
         let result = wire_send(self.reader, wire, data, deadline_ns)
-        if result.error != None && result.done {
+        if result.error != None && result.done && !result.before_write {
             state.closed = true
         }
         return result
@@ -963,15 +953,13 @@ impl DeliveryClient {
             self.retire(sid)
             return ControlStatus.NotSent(configured orelse DeliveryError.Closed)
         }
-        let attempt = self.publish_raw(reply, Some(inbox), payload, deadline_ns)
-        if let Some(error) = attempt.error {
-            self.retire(sid)
-            if attempt.sent == 0 { return ControlStatus.NotSent(error) }
-            return ControlStatus.Indeterminate(error)
-        }
-        if !attempt.done {
-            self.retire(sid)
-            return ControlStatus.Indeterminate(DeliveryError.TimedOut)
+        let attempt = control_status(self.publish_raw(reply, Some(inbox), payload, deadline_ns), deadline_ns)
+        match attempt {
+            ControlStatus.Sent => {},
+            _ => {
+                self.retire(sid)
+                return attempt
+            },
         }
         while true {
             let now = monotonic_now_ns()
@@ -1098,7 +1086,9 @@ fn send_locked(reader: TaskMgr, state: DeliveryState, text: String,
 
 fn control_status(attempt: DeliverySendOutcome, deadline_ns: i64) -> ControlStatus {
     if let Some(error) = attempt.error {
-        if attempt.sent == 0 && attempt.done { return ControlStatus.NotSent(error) }
+        if attempt.before_write || (attempt.sent == 0 && attempt.done) {
+            return ControlStatus.NotSent(error)
+        }
         return ControlStatus.Indeterminate(error)
     }
     if !attempt.done {
