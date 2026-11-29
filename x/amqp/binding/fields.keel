@@ -127,6 +127,29 @@ impl FieldTable {
         return None
     }
 
+    fn snapshot(self) -> Result[FieldTable, AmqpTlsError] {
+        let copy = try FieldTable.create()
+        errdefer copy.destroy()
+        for i in 0..self.len() {
+            let entry = self.entries.iter_get(i)
+            let value = entry.value.slice_owned(0, entry.value.len()) catch |e| {
+                return Err(binding_bytes_error(e))
+            }
+            copy.store(ByteString.from_bytes(entry.key), value) catch |e| { value.destroy(); return Err(e) }
+        }
+        return Ok(copy)
+    }
+
+    fn same_entries(self, other: FieldTable) -> bool {
+        if self.len() != other.len() { return false }
+        for i in 0..self.len() {
+            let a = self.entries.iter_get(i)
+            let b = other.entries.iter_get(i)
+            if !a.key.eq(b.key) || !a.value.eq(b.value) { return false }
+        }
+        return true
+    }
+
     fn wire_size(self) -> i64 {
         let mut size = 4
         for i in 0..self.len() {

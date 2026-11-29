@@ -117,6 +117,13 @@ fn binding_write(out: ByteBuffer, value: u64, width: i64) -> Result[void, AmqpTl
     return Ok(void)
 }
 
+// Read a network-order word from a range already checked by the caller.
+fn binding_word(data: ByteBuffer, pos: i64, width: i64) -> u64 {
+    let mut value: u64 = 0
+    for i in pos..(pos + width) { value = (value << 8) | ((data.at(i) orelse 0) as u64) }
+    return value
+}
+
 fn binding_append(out: ByteBuffer, data: ByteBuffer) -> Result[void, AmqpTlsError] {
     out.append_bytes(data) catch |e| { return Err(binding_bytes_error(e)) }
     return Ok(void)
