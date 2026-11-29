@@ -63,15 +63,12 @@ fn kv_entry_append(out: ByteBuffer, value: String) -> Result[void, KvError] {
 
 // The returned header block owns its memory and is transferred to the wire
 // only after the publish has been fully validated.
-fn kv_entry_headers(operation: KvOperation, expected: Option[u64],
+fn kv_entry_headers(stream: String, operation: KvOperation, expected: Option[u64],
     rollup: bool,
-) -> Result[Option[ByteBuffer], KvError] {
-    if operation == KvOperation.None && expected == None && !rollup {
-        return Ok(None)
-    }
+) -> Result[ByteBuffer, KvError] {
     let out = Bytes.owned_with_capacity(128) catch |_| { return Err(KvError.OutOfMemory) }
     errdefer out.destroy()
-    try kv_entry_append(out, "NATS/1.0\r\n")
+    try kv_entry_append(out, "NATS/1.0\r\nNats-Expected-Stream: " ++ stream ++ "\r\n")
     if let Some(revision) = expected {
         try kv_entry_append(out, "Nats-Expected-Last-Subject-Seq: ")
         try kv_entry_append(out, fmt_u64(revision))
@@ -84,7 +81,7 @@ fn kv_entry_headers(operation: KvOperation, expected: Option[u64],
     }
     if rollup { try kv_entry_append(out, "Nats-Rollup: sub\r\n") }
     try kv_entry_append(out, "\r\n")
-    return Ok(Some(out))
+    return Ok(out)
 }
 
 fn kv_entry_from_direct(bucket: String, key: String,
@@ -264,10 +261,10 @@ impl KeyValue {
         expected: Option[u64], rollup: bool,
     ) -> Result[u64, KvError] {
         if !key_valid(key) { return Err(KvError.Invalid("invalid KV key")) }
-        let headers = try kv_entry_headers(operation, expected, rollup)
+        let headers = try kv_entry_headers(self.stream, operation, expected, rollup)
         let deadline = kv_deadline_after_ms(self.timeout_ms)
         let revision = try self.connection.publish_ack(
-            self.config.subject_prefix() ++ key, value, headers, expected, deadline,
+            self.config.subject_prefix() ++ key, self.stream, value, headers, expected, deadline,
         )
         return Ok(revision)
     }

@@ -242,6 +242,14 @@ fn expect_direct(stream: TcpStream, subject: String,
     return Ok(request)
 }
 
+fn mutation(stream: TcpStream) -> Result[Request, NetErr] {
+    let publish = try request(stream)
+    require(publish.hpub && contains(publish.header_text(), "Nats-Expected-Stream: KV_alpha\r\n"),
+        "mutation expects the bucket stream",
+    )
+    return Ok(publish)
+}
+
 fn broker(listener: TcpListener) -> Result[void, NetErr] {
     let mut manager = try listener.accept()
     defer manager.close()
@@ -306,13 +314,13 @@ fn broker(listener: TcpListener) -> Result[void, NetErr] {
     )
     empty.destroy()
 
-    let put = try request(data)
-    require(!put.hpub && put.subject == "$KV.alpha.foo", "put is a plain PUB")
+    let put = try mutation(data)
+    require(put.subject == "$KV.alpha.foo", "put subject")
     require(value_text(put.payload) == "v1", "put payload")
     try ack(data, put, 9)
     put.destroy()
 
-    let create = try request(data)
+    let create = try mutation(data)
     require(create.hpub && create.subject == "$KV.alpha.bar", "create is HPUB")
     require(contains(create.header_text(), "Nats-Expected-Last-Subject-Seq: 0\r\n"),
         "create expects sequence zero",
@@ -322,7 +330,7 @@ fn broker(listener: TcpListener) -> Result[void, NetErr] {
     try ack(data, create, 10)
     create.destroy()
 
-    let create_race = try request(data)
+    let create_race = try mutation(data)
     require(create_race.hpub && create_race.subject == "$KV.alpha.bar", "create race HPUB")
     require(contains(create_race.header_text(), "Nats-Expected-Last-Subject-Seq: 0\r\n"),
         "create race expects zero",
@@ -330,7 +338,7 @@ fn broker(listener: TcpListener) -> Result[void, NetErr] {
     try conflict_ack(data, create_race)
     create_race.destroy()
 
-    let update = try request(data)
+    let update = try mutation(data)
     require(update.hpub && update.subject == "$KV.alpha.bar", "update HPUB")
     require(contains(update.header_text(), "Nats-Expected-Last-Subject-Seq: 10\r\n"),
         "update expected revision",
@@ -339,14 +347,14 @@ fn broker(listener: TcpListener) -> Result[void, NetErr] {
     try ack(data, update, 11)
     update.destroy()
 
-    let update_conflict = try request(data)
+    let update_conflict = try mutation(data)
     require(contains(update_conflict.header_text(),
         "Nats-Expected-Last-Subject-Seq: 9\r\n"), "stale update revision",
     )
     try conflict_ack(data, update_conflict)
     update_conflict.destroy()
 
-    let remove = try request(data)
+    let remove = try mutation(data)
     require(remove.hpub && remove.subject == "$KV.alpha.bar", "delete HPUB")
     require(contains(remove.header_text(), "Nats-Expected-Last-Subject-Seq: 11\r\n"),
         "delete expected revision",
@@ -357,7 +365,7 @@ fn broker(listener: TcpListener) -> Result[void, NetErr] {
     try ack(data, remove, 12)
     remove.destroy()
 
-    let stale_delete = try request(data)
+    let stale_delete = try mutation(data)
     require(contains(stale_delete.header_text(),
         "Nats-Expected-Last-Subject-Seq: 11\r\n"), "stale delete revision",
     )
@@ -367,7 +375,7 @@ fn broker(listener: TcpListener) -> Result[void, NetErr] {
     try conflict_ack(data, stale_delete)
     stale_delete.destroy()
 
-    let purge = try request(data)
+    let purge = try mutation(data)
     require(purge.hpub && purge.subject == "$KV.alpha.bar", "purge HPUB")
     require(contains(purge.header_text(), "Nats-Expected-Last-Subject-Seq: 12\r\n"),
         "purge expected revision",
@@ -378,7 +386,7 @@ fn broker(listener: TcpListener) -> Result[void, NetErr] {
     try ack(data, purge, 13)
     purge.destroy()
 
-    let unconditional = try request(data)
+    let unconditional = try mutation(data)
     require(unconditional.hpub && unconditional.subject == "$KV.alpha.any", "conditional marker HPUB")
     require(!contains(unconditional.header_text(), "Nats-Expected-Last-Subject-Seq:"),
         "unconditional delete omits revision",
@@ -388,6 +396,11 @@ fn broker(listener: TcpListener) -> Result[void, NetErr] {
     )
     try ack(data, unconditional, 14)
     unconditional.destroy()
+
+    let wrong_stream = try mutation(data)
+    require(wrong_stream.subject == "$KV.alpha.foo", "stale bucket publish subject")
+    try reply_message(data, wrong_stream.inbox, "{\"stream\":\"OTHER\",\"seq\":15}")
+    wrong_stream.destroy()
 
     try eof(data, "data connection released")
     return Ok(void)
@@ -501,6 +514,11 @@ fn fixture() -> void {
     expect_conflict(kv.delete("bar", Some(11)), 11, "stale delete conflict")
     require((kv.purge("bar", Some(12)) catch |_| 0) == 13, "purge revision")
     require((kv.delete("any", None) catch |_| 0) == 14, "unconditional delete revision")
+
+    require(match kv.put("foo", v1) {
+        Err(KvError.InvalidResponse(_)) => true,
+        _ => false,
+    }, "wrong PubAck stream is rejected")
 
     kv.close()
     require(scope.join() == 0, "entry broker joined")

@@ -225,7 +225,7 @@ fn kv_wire_read_header_int(text: String, name: String) -> Result[Option[i64], Kv
     return Ok(Some(parsed))
 }
 
-fn kv_wire_pub_ack(source: String,
+fn kv_wire_pub_ack(source: String, stream_name: String,
     expected: Option[u64],
 ) -> Result[u64, KvError] {
     let description = json_get_string(source, "$.error.description") catch |error| {
@@ -260,8 +260,11 @@ fn kv_wire_pub_ack(source: String,
     let sequence = json_get_i64(source, "$.seq") catch |error| {
         return Err(KvError.Json(error))
     }
-    let _name = stream orelse {
+    let name = stream orelse {
         return Err(KvError.InvalidResponse("JetStream PubAck is missing stream"))
+    }
+    if name != stream_name {
+        return Err(KvError.InvalidResponse("JetStream PubAck has the wrong stream"))
     }
     let seq = sequence orelse {
         return Err(KvError.InvalidResponse("JetStream PubAck is missing seq"))
@@ -800,34 +803,24 @@ impl KvConnection {
         return Ok(reply)
     }
 
-    fn publish_ack(mut self, subject: String, payload: ByteBuffer,
-        headers: Option[ByteBuffer], expected: Option[u64], deadline_ns: i64,
+    fn publish_ack(mut self, subject: String, stream: String, payload: ByteBuffer,
+        headers: ByteBuffer, expected: Option[u64], deadline_ns: i64,
     ) -> Result[u64, KvError] {
-        defer { if let Some(value) = headers { value.destroy() } }
+        defer headers.destroy()
         if !kv_wire_subject(subject, false) {
             return Err(KvError.Invalid("invalid JetStream publish subject"))
         }
         let inbox = try self.new_inbox()
-        let header_size = match headers {
-            Some(value) => value.len(),
-            None => 0,
-        }
+        let header_size = headers.len()
         let total = header_size + payload.len()
         if total > self.server_max_payload || total > self.max_message_bytes {
             return Err(KvError.Invalid("NATS payload exceeds configured or server limit"))
         }
-        if headers == None {
-            try self.send_text(
-                "PUB " ++ subject ++ " " ++ inbox ++ " " ++ fmt_i64(total) ++ "\r\n",
-                deadline_ns,
-            )
-        } else {
-            try self.send_text(
-                "HPUB " ++ subject ++ " " ++ inbox ++ " " ++ fmt_i64(header_size) ++
-                " " ++ fmt_i64(total) ++ "\r\n", deadline_ns,
-            )
-            if let Some(value) = headers { try self.transport_send(value, deadline_ns) }
-        }
+        try self.send_text(
+            "HPUB " ++ subject ++ " " ++ inbox ++ " " ++ fmt_i64(header_size) ++
+            " " ++ fmt_i64(total) ++ "\r\n", deadline_ns,
+        )
+        try self.transport_send(headers, deadline_ns)
         try self.transport_send(payload, deadline_ns)
         try self.send_text("\r\n", deadline_ns)
         let reply = try self.take_for(self.inbox_sid, Some(inbox), deadline_ns)
@@ -842,7 +835,7 @@ impl KvConnection {
         let text = reply.payload.to_str() catch |error| {
             return Err(kv_wire_bytes_error(error))
         }
-        return kv_wire_pub_ack(text, expected)
+        return kv_wire_pub_ack(text, stream, expected)
     }
 
     fn close(mut self) -> void {
