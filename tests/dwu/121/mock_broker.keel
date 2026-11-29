@@ -2,6 +2,7 @@
 
 import std.bytes.{ByteBuffer, Bytes}
 import std.net.{NetErr, TcpListener, TcpStream}
+import std.sync.{Completion}
 import std.task.{monotonic_now_ns}
 import std.tls.{TlsErr, TlsServerConfig, TlsStream}
 
@@ -17,6 +18,7 @@ pub const SCENARIO_CHANNEL_CLOSE: i64 = 5
 pub const SCENARIO_CONNECTION_CLOSE: i64 = 6
 pub const SCENARIO_TRANSPORT_CLOSE: i64 = 7
 pub const SCENARIO_DRAIN: i64 = 8
+pub const SCENARIO_TLS_STALL: i64 = 9
 
 pub const ROLE_ACCEPT: i64 = 1
 
@@ -288,6 +290,12 @@ fn mock_abort(stream: MockStream) -> void {
     }
 }
 
+fn mock_pause(ms: i64) -> void {
+    let timer = Completion.create()
+    defer timer.destroy()
+    timer.wait_until(monotonic_now_ns() + ms * 1000000) catch |_| {}
+}
+
 fn mock_close_gracefully(stream: MockStream) -> void {
     match stream {
         MockStream.Plain(tcp) => {
@@ -382,6 +390,11 @@ pub fn broker_entry(mode: i64, arg: i64) -> void {
     if role != ROLE_ACCEPT { return }
     let listener = TcpListener { fd: arg, port: 0 }
     let mut tcp = listener.accept() catch |_| { return }
+    if scenario == SCENARIO_TLS_STALL {
+        mock_pause(600)
+        tcp.close()
+        return
+    }
     let stream: MockStream = if scenario == SCENARIO_TLS {
         let tls = TlsStream.accept(tcp, TlsServerConfig.create(CERTS ++ "server.pem",
             CERTS ++ "server.key")) catch |_| {
