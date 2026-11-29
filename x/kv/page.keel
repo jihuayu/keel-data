@@ -129,8 +129,11 @@ fn decode_root(data: i64, slot: i64, file_pages: i64) -> Result[Root, KvErr] {
     let tx_id = load_le(data, 16, 8) as i64
     let page_id = load_le(data, 24, 8) as i64
     let page_count = load_le(data, 32, 8) as i64
+    // A torn slot 1 can leave only slot 0 physically complete. An empty
+    // database still reserves both header IDs for the next publication.
+    let physical_limit = if file_pages < 2 { 2 } else { file_pages }
     if load_le(data, 12, 4) != slot as u64 || tx_id < 0 || tx_id % 2 != slot ||
-        page_count < 2 || page_count > file_pages || page_count > MAX_PAGE_COUNT ||
+        page_count < 2 || page_count > physical_limit || page_count > MAX_PAGE_COUNT ||
         (page_id != 0 && !in_tree(page_id, page_count)) {
         return Err(KvErr.Corrupt)
     }

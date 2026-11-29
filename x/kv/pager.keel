@@ -14,7 +14,7 @@ import std.fs.{OsFs, path_dirname}
 @no_suspend @no_alloc extern "c" fn pread(fd: i32, data: i64, length: usize, offset: i64) -> i64
 @no_suspend extern "c" fn pwrite(fd: i32, data: i64, length: usize, offset: i64) -> i64
 @no_suspend extern "c" fn fsync(fd: i32) -> i32
-extern "c" fn mkstemp(path: *mut u8) -> i32
+extern "c" fn mkostemp(path: *mut u8, flags: i32) -> i32
 extern "c" fn link(source: *const u8, dest: String) -> i32
 extern "c" fn unlink(path: *const u8) -> i32
 
@@ -27,6 +27,11 @@ extern "c" fn unlink(path: *const u8) -> i32
 @no_suspend @no_alloc fn file_errno() -> i32 { return unsafe { *__error() } }
 @cfg(target_os: "linux")
 @no_suspend @no_alloc fn file_errno() -> i32 { return unsafe { *__errno_location() } }
+
+@cfg(target_os: "macos")
+const CLOSE_ON_EXEC: i32 = 0x01000000
+@cfg(target_os: "linux")
+const CLOSE_ON_EXEC: i32 = 0x00080000
 
 // O_RDWR | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC
 @cfg(target_os: "macos")
@@ -89,22 +94,32 @@ impl Pager {
         defer template.destroy()
         template.push_byte(0) catch |_| { return Err(KvErr.OutOfMemory) }
         let name = template.as_mut_ptr()
-        let fd = unsafe { mkstemp(name) }
+        let fd = unsafe { mkostemp(name, CLOSE_ON_EXEC) }
         if fd < 0 { return Err(KvErr.Io) }
-        defer { unsafe { unlink(name as *const u8) } }
         let file = Pager { fd: fd }
-        let installed = file.initialize(unsafe { name as *const u8 }, path, dir_fd) catch |err| {
+        let installed = file.initialize(unsafe { name as *const u8 }, path)
+        let removed = unsafe { unlink(name as *const u8) }
+        let linked = installed catch |err| {
             file.destroy()
             return Err(err)
         }
-        if !installed {
+        if removed != 0 {
+            file.destroy()
+            return Err(KvErr.Io)
+        }
+        if !linked {
             file.destroy()
             return Ok(None)
+        }
+        // Persist the final entry and the removal of the temporary name.
+        (Pager { fd: dir_fd }).sync() catch |err| {
+            file.destroy()
+            return Err(err)
         }
         return Ok(Some(file))
     }
 
-    fn initialize(self, temp: *const u8, path: String, dir_fd: i32) -> Result[bool, KvErr] {
+    fn initialize(self, temp: *const u8, path: String) -> Result[bool, KvErr] {
         try self.lock()
         let scratch = try Scratch.create()
         defer scratch.destroy()
@@ -116,7 +131,6 @@ impl Pager {
             if file_errno() == EEXIST { return Ok(false) }
             return Err(KvErr.Io)
         }
-        try (Pager { fd: dir_fd }).sync()
         return Ok(true)
     }
 
