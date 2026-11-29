@@ -15,12 +15,17 @@
 #include <unistd.h>
 
 extern int32_t keel_crypto_random_bytes(uint8_t *out, size_t count);
+struct keel_cancel_state;
+extern bool keel_task_is_canceled(void);
+extern struct keel_cancel_state *keel_task_ambient_cancel(void);
+extern bool keel_cancel_is_canceled(const struct keel_cancel_state *state);
 
 enum {
     BLOB_NOT_FOUND = -1,
     BLOB_PRECONDITION = -2,
     BLOB_DENIED = -3,
     BLOB_CORRUPT = -4,
+    BLOB_CANCELED = -5,
     ETAG_BYTES = 32,
     HEADER_BYTES = 8 + ETAG_BYTES,
     MAX_TYPE_BYTES = 65535,
@@ -55,6 +60,10 @@ static int map_error(int error) {
     }
 }
 
+static bool blob_canceled(void) {
+    return keel_task_is_canceled() || keel_cancel_is_canceled(keel_task_ambient_cancel());
+}
+
 static int make_etag(uint8_t out[ETAG_BYTES]) {
     static const char digits[] = "0123456789abcdef";
     uint8_t random[ETAG_BYTES / 2];
@@ -69,6 +78,7 @@ static int make_etag(uint8_t out[ETAG_BYTES]) {
 static int64_t read_at(int fd, int64_t offset, uint8_t *out, int64_t count) {
     int64_t done = 0;
     while (done < count) {
+        if (blob_canceled()) return BLOB_CANCELED;
         size_t request = (uint64_t)(count - done) > (1U << 20)
             ? (1U << 20) : (size_t)(count - done);
         ssize_t n = pread(fd, out + done, request, (off_t)(offset + done));
@@ -83,6 +93,7 @@ static int64_t read_at(int fd, int64_t offset, uint8_t *out, int64_t count) {
 static int write_all(int fd, const uint8_t *data, int64_t count) {
     int64_t done = 0;
     while (done < count) {
+        if (blob_canceled()) return BLOB_CANCELED;
         size_t request = (uint64_t)(count - done) > (1U << 20)
             ? (1U << 20) : (size_t)(count - done);
         ssize_t n = write(fd, data + done, request);
@@ -138,10 +149,13 @@ static blob_file open_object(int parent) {
         file.fd = map_error(errno);
     } else if (!S_ISREG(st.st_mode) || st.st_nlink > 1) {
         file.fd = BLOB_DENIED;
-    } else if (read_at(fd, 0, header, HEADER_BYTES) != HEADER_BYTES ||
-               memcmp(header, magic, sizeof(magic)) != 0) {
-        file.fd = BLOB_CORRUPT;
     } else {
+        int64_t count = read_at(fd, 0, header, HEADER_BYTES);
+        if (count != HEADER_BYTES || memcmp(header, magic, sizeof(magic)) != 0) {
+            file.fd = count < 0 ? count : BLOB_CORRUPT;
+            close(fd);
+            return file;
+        }
         uint32_t length = (uint32_t)header[4] | ((uint32_t)header[5] << 8) |
             ((uint32_t)header[6] << 16) | ((uint32_t)header[7] << 24);
         if (length <= MAX_TYPE_BYTES && st.st_size >= HEADER_BYTES + (int64_t)length) {
@@ -262,29 +276,35 @@ static int lock_directory(int fd) {
 }
 
 static int compare_current(int parent, bool create_only, const uint8_t *expected, int64_t length) {
-    blob_file file = open_object(parent);
-    if (file.fd == BLOB_NOT_FOUND) return length >= 0 ? BLOB_PRECONDITION : 0;
-    if (file.fd < 0) return (int)file.fd;
-    int status = 0;
-    if (create_only) status = BLOB_PRECONDITION;
-    else if (length >= 0) {
-        uint8_t current[ETAG_BYTES];
-        int64_t got = read_at((int)file.fd, 8, current, ETAG_BYTES);
-        if (got != ETAG_BYTES) status = BLOB_CORRUPT;
-        else if (length != ETAG_BYTES || memcmp(current, expected, ETAG_BYTES) != 0)
-            status = BLOB_PRECONDITION;
+    struct stat st;
+    if (fstatat(parent, object_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        if (errno == ENOENT) return length >= 0 ? BLOB_PRECONDITION : 0;
+        return map_error(errno);
     }
+    if (!S_ISREG(st.st_mode) || st.st_nlink > 1) return BLOB_DENIED;
+    if (create_only) return BLOB_PRECONDITION;
+    if (length < 0) return 0;
+
+    blob_file file = open_object(parent);
+    if (file.fd < 0) return (int)file.fd;
+    uint8_t current[ETAG_BYTES];
+    int64_t got = read_at((int)file.fd, 8, current, ETAG_BYTES);
     close((int)file.fd);
-    return status;
+    if (got < 0) return (int)got;
+    if (got != ETAG_BYTES) return BLOB_CORRUPT;
+    return length == ETAG_BYTES && memcmp(current, expected, ETAG_BYTES) == 0 ? 0 : BLOB_PRECONDITION;
 }
 
 int64_t keel_blob_fs_publish(int64_t handle, bool create_only, const uint8_t *expected, int64_t length) {
     blob_stage *stage = (blob_stage *)(intptr_t)handle;
+    if (blob_canceled()) return BLOB_CANCELED;
     if (fsync(stage->fd) < 0) return map_error(errno);
+    if (blob_canceled()) return BLOB_CANCELED;
     int parent = stage->parent;
     int status = lock_directory(parent);
     if (status != 0) return status;
     status = compare_current(parent, create_only, expected, length);
+    if (blob_canceled()) status = BLOB_CANCELED;
     if (status == 0) {
         if (renameat(parent, stage->name, parent, object_name) == 0) stage->name[0] = '\0';
         else status = map_error(errno);
@@ -300,6 +320,7 @@ int64_t keel_blob_fs_delete(int64_t root, const char *key) {
     int status = lock_directory(parent);
     if (status == 0) {
         status = compare_current(parent, false, NULL, -1);
+        if (blob_canceled()) status = BLOB_CANCELED;
         if (status == 0 && unlinkat(parent, object_name, 0) != 0 && errno != ENOENT)
             status = map_error(errno);
     }
