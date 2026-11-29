@@ -78,7 +78,7 @@ impl PgQueryBuilder {
 
     pub fn cte(self, name: String, columns: []String, statement: PgFragment) -> PgFragment {
         let mut head = self.name(name)
-        if columns.len > 0 { head = self.append(head, " ", self.parens(self.names(columns))) }
+        if columns.len > 0 { head = self.append(head, " ", self.parens(self.identifiers(columns))) }
         return self.append(head, " AS ", self.subquery(statement))
     }
 

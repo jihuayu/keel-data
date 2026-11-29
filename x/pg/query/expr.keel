@@ -93,7 +93,8 @@ impl PgQueryBuilder {
         return query
     }
 
-    fn names(self, names: []String) -> PgFragment {
+    pub fn identifiers(self, names: []String) -> PgFragment {
+        if names.len == 0 { return self.invalid() }
         let mut list = self.empty()
         for name in names {
             if list.root != EMPTY_FRAGMENT { list = self.pair(list, self.text(", ")) }
@@ -111,7 +112,7 @@ impl PgQueryBuilder {
     pub fn alias_columns(self, source: PgFragment, name: String, columns: []String) -> PgFragment {
         let aliased = self.alias(source, name)
         if columns.len == 0 { return aliased }
-        return self.append(aliased, " ", self.parens(self.names(columns)))
+        return self.append(aliased, " ", self.parens(self.identifiers(columns)))
     }
 
     pub fn binary(self, left: PgFragment, op: PgOp, right: PgFragment) -> PgFragment {
