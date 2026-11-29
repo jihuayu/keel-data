@@ -46,6 +46,25 @@ struct JsTlsRead {
     chunk: Result[ByteBuffer, TlsErr],
 }
 
+struct JsPartialFrame {
+    subject: String,
+    headers: Option[ByteBuffer],
+    payload: ByteBuffer,
+    terminator: ByteBuffer,
+    head_size: i64,
+    payload_size: i64,
+}
+
+impl JsPartialFrame {
+    fn destroy(self) -> void {
+        let payload = self.payload
+        let terminator = self.terminator
+        if let Some(headers) = self.headers { headers.destroy() }
+        payload.destroy()
+        terminator.destroy()
+    }
+}
+
 pub struct JsAckMessage {
     pub subject: String,
     pub headers: Option[ByteBuffer],
@@ -67,6 +86,7 @@ pub struct JsConnection {
     tls: Option[TlsStream],
     chunk: Option[ByteBuffer],
     line_buf: Option[ByteBuffer],
+    frame: Option[JsPartialFrame],
     offset: i64,
     max_message_bytes: i64,
     server_max_payload: i64,
@@ -130,7 +150,7 @@ impl JsConnection {
             return Err(PubAckError.Network(error))
         }
         let mut connection = JsConnection {
-            plain: Some(stream), tls: None, chunk: None, line_buf: None, offset: 0,
+            plain: Some(stream), tls: None, chunk: None, line_buf: None, frame: None, offset: 0,
             max_message_bytes: config.max_message_bytes,
             server_max_payload: 1048576, headers: false, sid: 1,
             inbox_prefix: "", next_inbox: 1, reader: reader, closed: false,
@@ -306,15 +326,19 @@ impl JsConnection {
     pub fn next_ack(mut self, deadline_ns: i64) -> Result[JsAckMessage, PubAckError] {
         if !self.is_open() { return Err(PubAckError.Closed) }
         while true {
-            let line = try self.read_line(deadline_ns)
-            if starts_with(line, "MSG ") || starts_with(line, "MSG\t") ||
-            starts_with(line, "HMSG ") || starts_with(line, "HMSG\t") {
-                let message = try self.read_message(line, deadline_ns)
+            if self.frame != None {
+                let message = try self.read_frame(deadline_ns)
                 let own_inbox = self.inbox_prefix ++ "."
                 if starts_with(message.subject, own_inbox) {
                     return Ok(message)
                 }
                 message.destroy()
+                continue
+            }
+            let line = try self.read_line(deadline_ns)
+            if starts_with(line, "MSG ") || starts_with(line, "MSG\t") ||
+            starts_with(line, "HMSG ") || starts_with(line, "HMSG\t") {
+                try self.begin_frame(line)
             } else if line == "PING" {
                 self.send_text_until("PONG\r\n", deadline_ns) catch |error| {
                     if error == PubAckError.TimedOut { self.release(false) }
@@ -336,9 +360,10 @@ impl JsConnection {
         return Err(PubAckError.Protocol("missing NATS server event"))
     }
 
-    fn read_message(mut self, line: String,
-        deadline_ns: i64,
-    ) -> Result[JsAckMessage, PubAckError] {
+    fn begin_frame(mut self, line: String) -> Result[void, PubAckError] {
+        if self.frame != None {
+            return Err(PubAckError.Protocol("overlapping NATS message frames"))
+        }
         let fields = Vec[JsSpan].with_capacity(7)
         defer fields.destroy()
         try js_fields(line, fields)
@@ -367,26 +392,48 @@ impl JsConnection {
         (has_reply && !js_subject(byte_slice(line, reply_field.first, reply_field.last))) {
             return Err(PubAckError.Protocol("invalid NATS message metadata"))
         }
-        let headers: Option[ByteBuffer] = if hmsg {
-            Some(self.bytes(head_size, deadline_ns) catch |error| {
-                self.release(false)
-                return Err(if error == PubAckError.TimedOut { PubAckError.Closed } else { error })
-            })
+        self.frame = Some(try js_partial_frame(subject, hmsg, head_size, total))
+        return Ok(void)
+    }
+
+    fn read_frame(mut self, deadline_ns: i64) -> Result[JsAckMessage, PubAckError] {
+        let frame = self.frame orelse {
+            return Err(PubAckError.Protocol("missing NATS message frame"))
+        }
+        self.frame = None
+        if let Some(headers) = frame.headers {
+            self.bytes_into(headers, frame.head_size, deadline_ns) catch |error| {
+                return Err(self.retain_frame(frame, error))
+            }
+        }
+        self.bytes_into(frame.payload, frame.payload_size, deadline_ns) catch |error| {
+            return Err(self.retain_frame(frame, error))
+        }
+        self.bytes_into(frame.terminator, 2, deadline_ns) catch |error| {
+            return Err(self.retain_frame(frame, error))
+        }
+        let message = JsAckMessage {
+            subject: frame.subject, headers: frame.headers, payload: frame.payload,
+        }
+        let terminator = frame.terminator
+        if terminator.at(0) != Some(13 as u8) || terminator.at(1) != Some(10 as u8) {
+            terminator.destroy()
+            message.destroy()
+            return Err(PubAckError.Protocol("invalid NATS payload delimiter"))
+        }
+        terminator.destroy()
+        return Ok(message)
+    }
+
+    fn retain_frame(mut self, frame: JsPartialFrame,
+        error: PubAckError,
+    ) -> PubAckError {
+        if error == PubAckError.TimedOut && self.is_open() {
+            self.frame = Some(frame)
         } else {
-            None
+            frame.destroy()
         }
-        let payload = self.bytes(total - head_size, deadline_ns) catch |error| {
-            if let Some(bytes) = headers { bytes.destroy() }
-            self.release(false)
-            return Err(if error == PubAckError.TimedOut { PubAckError.Closed } else { error })
-        }
-        self.terminator(deadline_ns) catch |error| {
-            if let Some(bytes) = headers { bytes.destroy() }
-            payload.destroy()
-            self.release(false)
-            return Err(if error == PubAckError.TimedOut { PubAckError.Closed } else { error })
-        }
-        return Ok(JsAckMessage { subject: subject, headers: headers, payload: payload })
+        return error
     }
 
     fn read_line(mut self, deadline_ns: i64) -> Result[String, PubAckError] {
@@ -416,33 +463,19 @@ impl JsConnection {
         return Err(PubAckError.Protocol("truncated NATS control line"))
     }
 
-    fn bytes(mut self, size: i64, deadline_ns: i64) -> Result[ByteBuffer, PubAckError] {
-        let out = try js_buffer(0)
+    fn bytes_into(mut self, out: ByteBuffer, size: i64,
+        deadline_ns: i64,
+    ) -> Result[void, PubAckError] {
         while out.len() < size {
-            let chunk = self.available(deadline_ns) catch |error| {
-                out.destroy()
-                return Err(error)
-            }
+            let chunk = try self.available(deadline_ns)
             let remaining = size - out.len()
             let last = if remaining < chunk.len() - self.offset {
                 self.offset + remaining
             } else {
                 chunk.len()
             }
-            js_copy(out, chunk, self.offset, last) catch |error| {
-                out.destroy()
-                return Err(error)
-            }
+            try js_copy(out, chunk, self.offset, last)
             self.offset = last
-        }
-        return Ok(out)
-    }
-
-    fn terminator(mut self, deadline_ns: i64) -> Result[void, PubAckError] {
-        let end = try self.bytes(2, deadline_ns)
-        defer end.destroy()
-        if end.at(0) != Some(13 as u8) || end.at(1) != Some(10 as u8) {
-            return Err(PubAckError.Protocol("invalid NATS payload delimiter"))
         }
         return Ok(void)
     }
@@ -613,6 +646,7 @@ impl JsConnection {
         self.closed = true
         if let Some(chunk) = self.chunk { chunk.destroy(); self.chunk = None }
         if let Some(line) = self.line_buf { line.destroy(); self.line_buf = None }
+        if let Some(frame) = self.frame { self.frame = None; frame.destroy() }
         if let Some(stream) = self.plain {
             let mut current = stream
             self.plain = None
@@ -675,6 +709,29 @@ fn js_timeout_ms(deadline_ns: i64) -> i64 {
 fn js_buffer(size: i64) -> Result[ByteBuffer, PubAckError] {
     return Ok(Bytes.owned_with_capacity(size) catch |error| {
         return Err(js_connection_bytes_error(error))
+    })
+}
+
+fn js_partial_frame(subject: String, hmsg: bool, head_size: i64,
+    total: i64,
+) -> Result[JsPartialFrame, PubAckError] {
+    let headers: Option[ByteBuffer] = if hmsg {
+        Some(try js_buffer(head_size))
+    } else {
+        None
+    }
+    let payload = js_buffer(total - head_size) catch |error| {
+        if let Some(bytes) = headers { bytes.destroy() }
+        return Err(error)
+    }
+    let terminator = js_buffer(2) catch |error| {
+        payload.destroy()
+        if let Some(bytes) = headers { bytes.destroy() }
+        return Err(error)
+    }
+    return Ok(JsPartialFrame {
+        subject: subject, headers: headers, payload: payload, terminator: terminator,
+        head_size: head_size, payload_size: total - head_size,
     })
 }
 

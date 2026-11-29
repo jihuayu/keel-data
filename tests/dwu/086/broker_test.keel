@@ -364,11 +364,27 @@ fn mode_cross_publisher_b(stream: TcpStream, prefix: String) -> Result[void, Net
     return mock_send_ack(stream, publish.inbox, "{\"stream\":\"EVENTS\",\"seq\":602}")
 }
 
+fn mode_partial_frame(stream: TcpStream, prefix: String) -> Result[void, NetErr] {
+    let publish = try mock_publish(stream)
+    defer publish.destroy()
+    expect_inbox(publish, prefix, 1, "partial frame inbox")
+    let json = "{\"stream\":\"EVENTS\",\"seq\":701}"
+    let split = 12
+    try mock_send(stream, "MSG " ++ publish.inbox ++ " 1 " ++ fmt_i64(byte_len(json)) ++
+        "\r\n" ++ byte_slice(json, 0, split),
+    )
+    let reactor = Reactor.create()
+    defer reactor.destroy()
+    reactor.sleep_ns(250000000) catch |_| { return Err(NetErr.IoFailed) }
+    try mock_send(stream, byte_slice(json, split, byte_len(json)) ++ "\r\n")
+    return mock_eof(stream, "partial frame client closed")
+}
+
 fn nats_mock(port: Channel) -> Result[void, NetErr] {
     let mut listener = try tcp_listen_loopback()
     defer listener.close()
     port.send(listener.port) catch |_| { return Err(NetErr.IoFailed) }
-    for mode in 0..10 {
+    for mode in 0..11 {
         let mut stream = try listener.accept()
         defer stream.close()
         let prefix = try mock_handshake(stream, mode)
@@ -381,7 +397,8 @@ fn nats_mock(port: Channel) -> Result[void, NetErr] {
         else if mode == 6 { try mode_bad_ack(stream, prefix) }
         else if mode == 7 { try mode_url_auth(stream, prefix) }
         else if mode == 8 { try mode_cross_publisher_a(stream, prefix) }
-        else { try mode_cross_publisher_b(stream, prefix) }
+        else if mode == 9 { try mode_cross_publisher_b(stream, prefix) }
+        else { try mode_partial_frame(stream, prefix) }
     }
     return Ok(void)
 }
@@ -699,6 +716,31 @@ fn cross_publisher_client(port: i64) -> Result[void, PubAckError] {
     return Ok(void)
 }
 
+fn partial_frame_client(port: i64) -> Result[void, PubAckError] {
+    let mut client = try JetStreamPublisher.connect("127.0.0.1", port, NatsConfig.create())
+    defer client.destroy()
+    let data = payload("p")
+    defer data.destroy()
+    let token = try client.publish("events.partial", data, PublishOptions.create())
+    match client.wait_for(token, deadline_ms(100)) {
+        Ok(_) => {
+            return Err(PubAckError.Protocol("partial frame returned an ack before its deadline"))
+        },
+        Err(error) => {
+            require(error == PubAckError.TimedOut, "partial frame timeout stays typed")
+        },
+    }
+    require(client.is_open() && client.inflight() == 1,
+        "partial frame timeout preserves the connection and publish",
+    )
+    let ack = try client.wait_for(token, deadline_ms(5000))
+    require(ack.stream == "EVENTS" && ack.seq == 701,
+        "partial frame resumes after its deadline",
+    )
+    client.close()
+    return Ok(void)
+}
+
 fn keel_vthread_entry(entry: i64, arg: i64) -> void {
     if entry != 1 { return }
     let port = Channel.from_task_arg(arg) orelse {
@@ -769,6 +811,10 @@ fn main() -> i64 {
     cross_publisher_client(port) catch |error| {
         eprintln(error_label(error))
         require(false, "cross publisher token flow")
+    }
+    partial_frame_client(port) catch |error| {
+        eprintln(error_label(error))
+        require(false, "partial frame deadline flow")
     }
     require(manager.join(monotonic_now_ns() + 10000000000) && manager.completed() == 1,
         "join mock NATS broker",
