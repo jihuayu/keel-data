@@ -61,7 +61,7 @@ SLOW = "/keel.contracts.data.v1.InteropService/Slow"
 CANCELLABLE = "/keel.contracts.data.v1.InteropService/Cancellable"
 
 RST_CANCEL = 8
-INTEROP_CONNECTIONS = 9
+INTEROP_CONNECTIONS = 10
 
 
 class InteropFailure(Exception):
@@ -336,6 +336,7 @@ class Http2Client:
         self.recv_stream_window = initial_stream_window
         self.stream_id = 0
         self.hpack = HpackDecoder()
+        self.window_updates: list[tuple[int, int]] = []
         self.closed = False
 
     @classmethod
@@ -402,6 +403,7 @@ class Http2Client:
             if self.send_stream_window > 0x7FFFFFFF - increment:
                 raise InteropFailure("stream send window overflow")
             self.send_stream_window += increment
+        self.window_updates.append((stream_id, increment))
 
     def _read_frame(self, deadline: float) -> Frame:
         header = recv_exact(self.sock, FRAME_HEADER_BYTES, deadline)
@@ -981,6 +983,41 @@ def test_truncated_request(port: int, fixtures: dict) -> None:
         client.close()
 
 
+def test_padded_data_flow_control(port: int, fixtures: dict) -> None:
+    fixture = scenario(fixtures, "client-streaming")
+    message = bytes.fromhex(fixture["client_messages"][0]["payload_hex"])
+    frame = grpc_frame(message)
+    padding = 8
+    flow_payload = bytes((padding,)) + frame + b"\x00" * padding
+    client = Http2Client.connect(port)
+    try:
+        client.window_updates.clear()
+        client.send_headers(request_headers(port, CLIENT_STREAM, "5S"))
+        client._send_frame(
+            FRAME_DATA,
+            FLAG_PADDED | FLAG_END_STREAM,
+            client.stream_id,
+            flow_payload,
+        )
+        client.send_connection_window -= len(flow_payload)
+        client.send_stream_window -= len(flow_payload)
+        response = read_grpc_response(client)
+        require(response.status == 0, "padded request status is not OK")
+        require(
+            decode_echo_response(response.messages[0]) == ("accepted", 0, 1),
+            "padded request payload mismatch",
+        )
+        expected = len(flow_payload)
+        require(
+            (0, expected) in client.window_updates
+            and (1, expected) in client.window_updates,
+            f"padded DATA charged {expected} bytes but updates were "
+            f"{client.window_updates}",
+        )
+    finally:
+        client.close()
+
+
 def test_bidi_streaming(port: int, fixtures: dict) -> None:
     del fixtures
     client = Http2Client.connect(port)
@@ -1116,6 +1153,7 @@ SCENARIOS = (
     test_server_streaming,
     test_client_streaming,
     test_truncated_request,
+    test_padded_data_flow_control,
     test_bidi_streaming,
     test_deadline_exceeded,
     test_local_cancel,

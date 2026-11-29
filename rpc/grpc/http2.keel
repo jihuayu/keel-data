@@ -720,8 +720,12 @@ impl Http2Transport {
                 frame.payload.destroy()
                 return Err(Http2Error.Protocol)
             }
+            let flow_size = frame.payload.len()
             let data = try Http2Transport.strip_padding(frame.payload, frame.flags)
-            try self.consume_data(data.len())
+            self.consume_data(flow_size) catch |error| {
+                data.destroy()
+                return Err(error)
+            }
             let end_stream = (frame.flags & http2_end_stream) != 0
             return Ok(Some(Http2Event.Data(data, end_stream)))
         } else if frame.kind == http2_headers_frame {
