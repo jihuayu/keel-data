@@ -3,7 +3,6 @@
 package x.blob
 
 import operator
-import chaos
 
 import std.bytes.{Bytes}
 import std.collections.{Vec}

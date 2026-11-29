@@ -26,6 +26,7 @@ enum {
     BLOB_DENIED = -3,
     BLOB_CORRUPT = -4,
     BLOB_CANCELED = -5,
+    BLOB_LOCK_BUSY = -6,
     ETAG_BYTES = 32,
     HEADER_BYTES = 8 + ETAG_BYTES,
     MAX_TYPE_BYTES = 65535,
@@ -208,6 +209,8 @@ int64_t keel_blob_fs_open(const char *root) {
 
 void keel_blob_fs_close(int64_t fd) { close((int)fd); }
 
+int64_t keel_blob_fs_dup_root(int64_t root) { return open_directory((int)root, "."); }
+
 static int64_t payload_fd(blob_file file) {
     if (file.fd < 0) return file.fd;
     if (lseek((int)file.fd, (off_t)file.start, SEEK_SET) >= 0) return file.fd;
@@ -328,11 +331,25 @@ void keel_blob_fs_stage_etag(int64_t handle, uint8_t *out) {
     memcpy(out, stage->etag, ETAG_BYTES);
 }
 
-static int lock_directory(int fd) {
-    while (flock(fd, LOCK_EX) != 0) {
+int64_t keel_blob_fs_try_lock(int64_t fd) {
+    for (;;) {
+        if (blob_canceled()) return BLOB_CANCELED;
+        if (flock((int)fd, LOCK_EX | LOCK_NB) == 0) return 0;
+        if (errno == EWOULDBLOCK || errno == EAGAIN) return BLOB_LOCK_BUSY;
         if (errno != EINTR) return map_error(errno);
     }
-    return 0;
+}
+
+void keel_blob_fs_unlock(int64_t fd) { flock((int)fd, LOCK_UN); }
+
+int64_t keel_blob_fs_stage_root(int64_t handle) {
+    return ((blob_stage *)(intptr_t)handle)->root;
+}
+
+int64_t keel_blob_fs_stage_sync(int64_t handle) {
+    blob_stage *stage = (blob_stage *)(intptr_t)handle;
+    if (blob_canceled()) return BLOB_CANCELED;
+    return fsync(stage->fd) == 0 ? 0 : map_error(errno);
 }
 
 static int compare_tag(blob_file file, bool create_only, const uint8_t *expected, int64_t length) {
@@ -388,15 +405,11 @@ static int unlink_object(int parent, const char *name) {
 int64_t keel_blob_fs_publish(int64_t handle, bool create_only, const uint8_t *expected, int64_t length) {
     blob_stage *stage = (blob_stage *)(intptr_t)handle;
     if (blob_canceled()) return BLOB_CANCELED;
-    if (fsync(stage->fd) < 0) return map_error(errno);
-    if (blob_canceled()) return BLOB_CANCELED;
     int root = stage->root;
-    int status = lock_directory(root);
-    if (status != 0) return status;
     blob_file current = open_record(root, stage->destination, stage->key);
     int legacy = open_legacy_key(root, stage->key);
-    status = current.fd == BLOB_NOT_FOUND ? compare_legacy(legacy, create_only, expected, length)
-                                         : compare_tag(current, create_only, expected, length);
+    int status = current.fd == BLOB_NOT_FOUND ? compare_legacy(legacy, create_only, expected, length)
+                                             : compare_tag(current, create_only, expected, length);
     if (blob_canceled()) status = BLOB_CANCELED;
     if (status == 0) {
         if (renameat(root, stage->name, root, stage->destination) == 0) {
@@ -409,30 +422,24 @@ int64_t keel_blob_fs_publish(int64_t handle, bool create_only, const uint8_t *ex
         close(legacy);
         if (status != BLOB_CANCELED) prune_legacy(root, stage->key);
     }
-    flock(root, LOCK_UN);
     return status;
 }
 
 int64_t keel_blob_fs_delete(int64_t root, const char *key, const char *name) {
-    int anchor = open_directory((int)root, ".");
-    if (anchor < 0) return anchor;
-    int status = lock_directory(anchor);
-    if (status == 0) {
-        blob_file current = open_record(anchor, name, key);
-        status = compare_tag(current, false, NULL, -1);
-        int legacy = status == 0 ? open_legacy_key(anchor, key) : BLOB_NOT_FOUND;
-        if (status == 0 && (current.fd == BLOB_NOT_FOUND || legacy >= 0))
-            status = compare_legacy(legacy, false, NULL, -1);
-        if (blob_canceled()) status = BLOB_CANCELED;
-        // Remove any shadowed legacy record first so it cannot reappear.
-        if (status == 0 && legacy >= 0) status = unlink_object(legacy, object_name);
-        if (status == 0 && current.fd >= 0) status = unlink_object(anchor, name);
-        if (legacy >= 0) {
-            close(legacy);
-            if (status == 0) prune_legacy(anchor, key);
-        }
+    if (blob_canceled()) return BLOB_CANCELED;
+    blob_file current = open_record((int)root, name, key);
+    int status = compare_tag(current, false, NULL, -1);
+    int legacy = status == 0 ? open_legacy_key((int)root, key) : BLOB_NOT_FOUND;
+    if (status == 0 && (current.fd == BLOB_NOT_FOUND || legacy >= 0))
+        status = compare_legacy(legacy, false, NULL, -1);
+    if (blob_canceled()) status = BLOB_CANCELED;
+    // Remove any shadowed legacy record first so it cannot reappear.
+    if (status == 0 && legacy >= 0) status = unlink_object(legacy, object_name);
+    if (status == 0 && current.fd >= 0) status = unlink_object((int)root, name);
+    if (legacy >= 0) {
+        close(legacy);
+        if (status == 0) prune_legacy((int)root, key);
     }
-    close(anchor);
     return status;
 }
 

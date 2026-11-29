@@ -5,6 +5,7 @@ package x.blob
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.crypto.{sha256_hex_bytes_buf}
+import std.io.{IoErr, Reactor}
 import std.task.{is_canceled}
 import std.text.{byte_at}
 
@@ -20,6 +21,17 @@ pub enum BlobErr {
 }
 
 pub type BlobError = BlobErr
+
+pub fn blob_sleep(reactor: Reactor, ns: i64) -> Result[void, BlobErr] {
+    if is_canceled() { return Err(BlobErr.Canceled) }
+    if ns <= 0 { return Ok(void) }
+    return match reactor.sleep_ns(ns) {
+        Ok(_) => Ok(void),
+        Err(IoErr.Canceled) => Err(BlobErr.Canceled),
+        Err(IoErr.TimedOut) => Err(BlobErr.TimedOut),
+        Err(_) => Err(BlobErr.Corrupt),
+    }
+}
 
 pub struct BlobCapability {
     pub read_range: bool,

@@ -9,6 +9,9 @@ import x.blob.{BlobErr, BlobOperator, FsBlob, MemBlob, PutOpts}
 extern "c" fn symlink(target: String, path: String) -> i32
 extern "c" fn unlink(path: String) -> i32
 extern "c" fn rename(from: String, to: String) -> i32
+extern "c" fn flock(fd: i32, operation: i32) -> i32
+extern "c" fn keel_blob_fs_open(root: String) -> i64
+extern "c" fn keel_blob_fs_close(fd: i64) -> void
 
 fn expect_error[T](result: Result[T, BlobErr], expected: BlobErr, operation: String) -> void {
     match result {
@@ -419,6 +422,59 @@ fn verify_legacy_root(cwd: OsFs, root: String, fs: FsBlob) -> Result[void, BlobE
     return Ok(void)
 }
 
+fn verify_lock_cancel(root: String, fs: FsBlob, publish: bool) -> Result[void, BlobErr] {
+    let data = Bytes.owned_from_str("seed") catch |_| { return Err(BlobErr.Corrupt) }
+    defer data.destroy()
+    let tag = try fs.put("locked", data)
+    let lock = unsafe { keel_blob_fs_open(root) }
+    assert_msg(lock >= 0, "open descriptor to hold the root lock")
+    defer { unsafe { keel_blob_fs_close(lock) } }
+    assert_eq(unsafe { flock(lock as i32, 2) } as i64, 0)
+
+    let workers = TaskMgr.isolated(1, 2)
+    defer workers.destroy()
+    let entered = Completion.create()
+    defer entered.destroy()
+    let another_task_ran = Completion.create()
+    defer another_task_ran.destroy()
+    let canceled = Completion.create()
+    defer canceled.destroy()
+    let scope = TaskScope.create(workers, 0)
+    defer {
+        scope.cancel()
+        assert_eq(unsafe { flock(lock as i32, 8) } as i64, 0)
+        scope.destroy()
+    }
+    scope.spawn(move || {
+        if publish {
+            using let mut upload = fs.open_multipart_writer("locked", "") catch |_| {
+                assert_msg(false, "stage before waiting for publication lock")
+                return
+            }
+            upload.write_part(data) catch |_| { assert_msg(false, "write staged payload"); return }
+            entered.complete()
+            expect_error(upload.complete(), BlobErr.Canceled, "cancel contended publication")
+        } else {
+            entered.complete()
+            expect_error(fs.delete("locked"), BlobErr.Canceled, "cancel contended delete")
+        }
+        canceled.complete()
+    }) catch |_| { return Err(BlobErr.Corrupt) }
+    scope.spawn(move || {
+        entered.wait() catch |_| { return }
+        another_task_ran.complete()
+    }) catch |_| { return Err(BlobErr.Corrupt) }
+
+    // The sibling runs on the sole worker only after the lock wait yields.
+    let deadline = monotonic_now_ns() + 2000000000
+    another_task_ran.wait_until(deadline) catch |_| { return Err(BlobErr.TimedOut) }
+    scope.cancel()
+    canceled.wait_until(deadline) catch |_| { return Err(BlobErr.TimedOut) }
+    let current = try fs.stat("locked")
+    assert_eq(current.etag, tag)
+    return Ok(void)
+}
+
 fn fs_conformance() -> void {
     let cwd = OsFs.open(".") catch |_| { assert_msg(false, "open cwd"); return }
     defer cwd.destroy()
@@ -441,6 +497,9 @@ fn fs_conformance() -> void {
     verify_symlink(root, outside, fs, dst) catch |_| { assert_msg(false, "symlink confinement") }
     verify_fs_namespace(cwd, root, outside, fs, dst) catch |_| { assert_msg(false, "filesystem namespace") }
     verify_legacy_root(cwd, root, fs) catch |_| { assert_msg(false, "legacy filesystem records") }
+    verify_lock_cancel(root, fs, true) catch |_| { assert_msg(false, "publication lock cancellation") }
+    verify_lock_cancel(root, fs, false) catch |_| { assert_msg(false, "delete lock cancellation") }
+    fs.delete("locked") catch |_| { assert_msg(false, "delete lock fixture") }
 }
 
 fn main() -> void {

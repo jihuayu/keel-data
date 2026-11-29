@@ -7,6 +7,7 @@ import operator
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.crypto.{sha256_hex}
+import std.io.{Reactor}
 import std.task.{is_canceled}
 import std.text.{starts_with, byte_at}
 
@@ -18,6 +19,9 @@ struct FsFile {
 
 extern "c" fn keel_blob_fs_open(root: String) -> i64
 extern "c" fn keel_blob_fs_close(fd: i64) -> void
+extern "c" fn keel_blob_fs_dup_root(root: i64) -> i64
+extern "c" fn keel_blob_fs_try_lock(root: i64) -> i64
+extern "c" fn keel_blob_fs_unlock(root: i64) -> void
 extern "c" fn keel_blob_fs_file(root: i64, key: String, name: String) -> i64
 extern "c" fn keel_blob_fs_read(fd: i64, offset: i64, out: *mut u8, count: i64) -> i64
 @no_suspend extern "c" fn keel_blob_fs_read_chunk(fd: i64, offset: i64, count: i64) -> i64
@@ -25,6 +29,8 @@ extern "c" fn keel_blob_fs_read(fd: i64, offset: i64, out: *mut u8, count: i64) 
 extern "c" fn keel_blob_fs_stage(root: i64, key: String, name: String, typ: *mut u8, size: i64) -> i64
 extern "c" fn keel_blob_fs_append(stage: i64, data: *mut u8, size: i64) -> i64
 extern "c" fn keel_blob_fs_stage_etag(stage: i64, out: *mut u8) -> void
+extern "c" fn keel_blob_fs_stage_root(stage: i64) -> i64
+extern "c" fn keel_blob_fs_stage_sync(stage: i64) -> i64
 extern "c" fn keel_blob_fs_publish(stage: i64, create_only: bool, etag: *mut u8, size: i64) -> i64
 extern "c" fn keel_blob_fs_abort(stage: i64) -> void
 extern "c" fn keel_blob_fs_delete(root: i64, key: String, name: String) -> i64
@@ -50,6 +56,20 @@ fn blob_fs_error(status: i64) -> BlobErr {
 }
 
 fn blob_fs_capability() -> BlobCapability { return BlobCapability.full(1) }
+
+fn blob_fs_lock(root: i64) -> Result[void, BlobErr] {
+    let mut status = unsafe { keel_blob_fs_try_lock(root) }
+    if status == -6 {
+        let reactor = Reactor.create()
+        defer reactor.destroy()
+        while status == -6 {
+            try blob_sleep(reactor, 1000000)
+            status = unsafe { keel_blob_fs_try_lock(root) }
+        }
+    }
+    if status < 0 { return Err(blob_fs_error(status)) }
+    return Ok(void)
+}
 
 // Hash the original key bytes, including their separators, into a lowercase
 // name independent of filesystem case folding and component length limits.
@@ -196,6 +216,11 @@ impl BlobUploadStage for FsUpload {
         buffer.set_len(32)
         let etag = try blob_fs_text(buffer)
 
+        let synced = unsafe { keel_blob_fs_stage_sync(self.handle) }
+        if synced < 0 { return Err(blob_fs_error(synced)) }
+        let root = unsafe { keel_blob_fs_stage_root(self.handle) }
+        try blob_fs_lock(root)
+        defer { unsafe { keel_blob_fs_unlock(root) } }
         let status = match self.expected {
             Some(expected) => {
                 let tag = Bytes.owned_from_str(expected) catch |_| { return Err(BlobErr.Corrupt) }
@@ -368,7 +393,11 @@ impl BlobOperator for FsBlob {
     pub fn delete(self, key: String) -> Result[void, BlobErr] {
         if !blob_valid_key(key) { return Err(BlobErr.PermissionDenied) }
         if is_canceled() { return Err(BlobErr.Canceled) }
-        let status = unsafe { keel_blob_fs_delete(self.root, key, blob_fs_record_name(key)) }
+        let root = unsafe { keel_blob_fs_dup_root(self.root) }
+        if root < 0 { return Err(blob_fs_error(root)) }
+        defer { unsafe { keel_blob_fs_close(root) } }
+        try blob_fs_lock(root)
+        let status = unsafe { keel_blob_fs_delete(root, key, blob_fs_record_name(key)) }
         if status < 0 { return Err(blob_fs_error(status)) }
         return Ok(void)
     }

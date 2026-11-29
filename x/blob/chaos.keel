@@ -6,7 +6,7 @@ import operator
 
 import std.bytes.{Bytes}
 import std.collections.{Vec}
-import std.io.{IoErr, Reactor}
+import std.io.{Reactor}
 import std.sync.{Mutex}
 import std.task.{is_canceled}
 
@@ -33,17 +33,6 @@ pub fn blob_mix_seed(seed: u64) -> u64 {
     let step = (seed ^ (seed >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
     let next = (step ^ (step >> 27)).wrapping_mul(0x94d049bb133111eb)
     return next ^ (next >> 31)
-}
-
-pub fn blob_sleep(reactor: Reactor, ns: i64) -> Result[void, BlobErr] {
-    if is_canceled() { return Err(BlobErr.Canceled) }
-    if ns <= 0 { return Ok(void) }
-    return match reactor.sleep_ns(ns) {
-        Ok(_) => Ok(void),
-        Err(IoErr.Canceled) => Err(BlobErr.Canceled),
-        Err(IoErr.TimedOut) => Err(BlobErr.TimedOut),
-        Err(_) => Err(BlobErr.Corrupt),
-    }
 }
 
 fn blob_chaos_before(self: ChaosBlob, read: bool) -> Result[i64, BlobErr] {
