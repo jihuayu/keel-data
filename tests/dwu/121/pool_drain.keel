@@ -183,8 +183,11 @@ fn test_stale_lease_after_destroy(mgr: TaskMgr) -> void {
     let brokers = launch(listener, SCENARIO_PLAIN, 1, mgr)
     defer brokers.destroy()
     let pool = plain_pool(listener, 1, 1)
-    let held = pool.acquire_channel(deadline()) catch |_| {
+    let held = pool.acquire_channel_with_confirms(deadline()) catch |_| {
         return fail[void]("hold stale lease")
+    }
+    let stale = AmqpPool.from_task_arg(pool.task_arg()) orelse {
+        return fail[void]("copy pool handle before destruction")
     }
     pool.close() catch |_| { fail[void]("close before stale lease") }
     pool.destroy() catch |_| { fail[void]("destroy before stale lease") }
@@ -193,6 +196,28 @@ fn test_stale_lease_after_destroy(mgr: TaskMgr) -> void {
         Ok(_) => { fail[void]("stale release unexpectedly succeeded") },
         Err(error) => { assert_msg(error == AmqpPoolError.Closed, "stale release is rejected safely") },
     }
+    assert_msg(!held.is_active() && held.inflight() == 0, "stale tracker reports inactive")
+    match held.poll(deadline()) {
+        Ok(_) => { fail[void]("stale poll unexpectedly succeeded") },
+        Err(error) => { assert_msg(error == AmqpPoolError.Closed, "stale poll") },
+    }
+    match held.wait_for_seqno(1, deadline()) {
+        Ok(_) => { fail[void]("stale sequence wait unexpectedly succeeded") },
+        Err(error) => { assert_msg(error == AmqpPoolError.Closed, "stale sequence wait") },
+    }
+    match held.wait_for_all(deadline()) {
+        Ok(_) => { fail[void]("stale batch wait unexpectedly succeeded") },
+        Err(error) => { assert_msg(error == AmqpPoolError.Closed, "stale batch wait") },
+    }
+    match stale.acquire_connection(deadline()) {
+        Ok(_) => { fail[void]("stale connection acquire unexpectedly succeeded") },
+        Err(error) => { assert_msg(error == AmqpPoolError.Closed, "stale connection acquire") },
+    }
+    match stale.acquire_channel(deadline()) {
+        Ok(_) => { fail[void]("stale channel acquire unexpectedly succeeded") },
+        Err(error) => { assert_msg(error == AmqpPoolError.Closed, "stale channel acquire") },
+    }
+    stale.destroy() catch |_| { fail[void]("repeat destroy safely") }
     pause(10)
 }
 
