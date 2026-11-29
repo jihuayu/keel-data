@@ -144,6 +144,10 @@ fn serve(mode: i64, port: Channel) -> Result[void, NetErr] {
             "Content-Range: bytes 4-9/10\r\nETag: \"pin\"\r\n", "efghij")
     } else if mode == 16 {
         try respond(tcp, "416 Range Not Satisfiable", "ETag: \"pin\"\r\n", "")
+    } else if mode == 17 {
+        require(field(headers, "range") == "bytes=5-20", "EOF-clipped Range header")
+        try respond(tcp, "206 Partial Content",
+            "Content-Range: bytes 5-9/10\r\nETag: \"pin\"\r\n", "fghij")
     }
     return Ok(void)
 }
@@ -194,6 +198,20 @@ fn test_open_ended(port: i64) -> Result[void, RangeError] {
     require(fetched.start == 4 && fetched.end == 9 && fetched.total == 10, "open-ended range fields")
     require((fetched.body.to_str() catch |e| { return Err(RangeError.Bytes(e)) }) == "efghij",
         "open-ended range bytes",
+    )
+    return Ok(void)
+}
+
+fn test_eof_clipped(port: i64) -> Result[void, RangeError] {
+    let client = try client_for(port)
+    let request = request_for(RangeSpec.Bounded(5, 20), 10)
+    let fetched = try fetch_range(client, request, None)
+    defer fetched.destroy()
+    require(fetched.status == 206 && fetched.start == 5 && fetched.end == 9 &&
+        fetched.total == 10, "EOF-clipped range fields",
+    )
+    require((fetched.body.to_str() catch |e| { return Err(RangeError.Bytes(e)) }) == "fghij",
+        "EOF-clipped range bytes",
     )
     return Ok(void)
 }
@@ -360,8 +378,10 @@ fn run_case(manager: TaskMgr, mode: i64) -> Result[void, RangeError] {
         try test_partial_full_response_rejected(ready)
     } else if mode == 12 {
         try test_chunked(ready)
-    } else {
+    } else if mode == 15 {
         try test_open_ended(ready)
+    } else {
+        try test_eof_clipped(ready)
     }
     if !manager.join(monotonic_now_ns() + 5000000000) {
         return Err(RangeError.Invalid("join range fetch mock"))
@@ -372,7 +392,7 @@ fn run_case(manager: TaskMgr, mode: i64) -> Result[void, RangeError] {
 fn main() -> i64 {
     let manager = TaskMgr.isolated(1, 2)
     defer manager.destroy()
-    for mode in 0..17 {
+    for mode in 0..18 {
         run_case(manager, mode) catch |_| { return mode + 1 }
     }
     println("DWU 084 range fetch PASS")

@@ -660,7 +660,10 @@ fn wire_validate_partial(request: RangeRequest,
         return Err(RangeError.Mutation("object total length changed during range read"))
     }
     let matched = match request.spec {
-        RangeSpec.Bounded(start, end) => parsed.start == start && parsed.end == end,
+        RangeSpec.Bounded(start, end) => {
+            let expected_end = if end < parsed.total - 1 { end } else { parsed.total - 1 }
+            parsed.start == start && parsed.end == expected_end
+        },
         RangeSpec.OpenEnded(start) => parsed.start == start && parsed.end + 1 == parsed.total,
         RangeSpec.Suffix(len) => {
             let expected_start = if parsed.total > len { parsed.total - len } else { 0 }
