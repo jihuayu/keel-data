@@ -221,7 +221,7 @@ impl PgResponse {
     fn read_copy_batches(mut self, header: ByteBuffer, decoder: PgBatchDecoder,
         pair: ArrowPair, sink: PgCopyBatchSink) -> Result[void, PgError] {
         while true {
-            let frame = try self.conn.reader.frame(self.conn.wire, header)
+            let frame = try self.conn.reader.streamed_copy_frame(self.conn.wire, header)
             // COPY data has a per-frame bound and is consumed incrementally.
             if frame.tag == 100 && frame.size != 0 {
                 try decoder.read_data(self.conn, frame.size, pair, sink)

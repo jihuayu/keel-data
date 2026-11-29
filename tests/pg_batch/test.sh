@@ -63,6 +63,7 @@ run_suite() {
     "$compiler" run "$fixture/sqlite_bridge.keel" -O2 "$@"
     "$compiler" run "$fixture/sqlite_batch_field_name.keel" -O2 "$@"
     "$compiler" run "$fixture/edge_cases.keel" -O2 "$@"
+    "$compiler" run "$fixture/copy_out_16m_bytea.keel" -O2 "$@"
     local output="$scratch/$label.tsv"
     local mode
     for mode in rows copy rows copy rows copy roundtrip; do

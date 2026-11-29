@@ -13,6 +13,8 @@ import std.task.{monotonic_now_ns}
 
 fn max_frame() -> i64 { return 16777216 }
 
+fn streamed_copy_frame_max() -> i64 { return 2147483647 }
+
 fn pg_bytes(capacity: i64) -> Result[ByteBuffer, PgError] {
     let bytes = Bytes.owned_with_capacity(capacity) catch |_| { return Err(pg_memory()) }
     return Ok(bytes)
@@ -265,12 +267,23 @@ impl PgReader {
     }
 
     fn frame(self, wire: PgWire, header: ByteBuffer) -> Result[PgFrame, PgError] {
+        return self.frame_mode(wire, header, false)
+    }
+
+    // Copy OUT consumes CopyData incrementally, so its payload never becomes a
+    // frame-sized buffer. Other backend messages keep the buffered-frame cap.
+    fn streamed_copy_frame(self, wire: PgWire, header: ByteBuffer) -> Result[PgFrame, PgError] {
+        return self.frame_mode(wire, header, true)
+    }
+
+    fn frame_mode(self, wire: PgWire, header: ByteBuffer, streamed_copy: bool) -> Result[PgFrame, PgError] {
         header.clear()
         try self.copy_into(wire, header, 5)
         let tag = header.at(0) orelse { return Err(pg_protocol("missing backend message tag")) }
         let length = (try pg_uint_at(header, 1, 4)) as i64
         if length < 4 { return Err(pg_protocol("invalid backend message length")) }
-        if length > max_frame() { return Err(pg_limit()) }
+        let limit = if streamed_copy && tag == 100 { streamed_copy_frame_max() } else { max_frame() }
+        if length > limit { return Err(pg_limit()) }
         return Ok(PgFrame { tag: tag, size: length - 4 })
     }
 
