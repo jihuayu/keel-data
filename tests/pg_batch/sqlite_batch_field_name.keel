@@ -1,0 +1,42 @@
+//! SQLite batch schema names must remain readable after FFI configuration returns.
+
+import std.fmt.{fmt_i64}
+import std.mem.{UnsafeCell}
+import x.columnar.{ColumnType, ColumnValue, FieldSpec, RecordBatch, Schema}
+import x.sqlite.{SqliteDb, SqliteError}
+
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+
+fn main() -> void {
+    run() catch |error| { println(error.message); assert(false) }
+    assert(unsafe { keel_rt_audit_live_bytes() } == 0)
+    println("SQLite dynamic batch field name PASS")
+}
+
+fn run() -> Result[void, SqliteError] {
+    let db = try SqliteDb.open_memory()
+    defer { db.close() catch |_| {} }
+    let seed = try db.query("SELECT 17")
+    defer seed.destroy()
+    let suffix = seed.get_i64(0, 0) orelse 0
+    let name = "f" ++ fmt_i64(suffix)
+    let source = try db.prepare("SELECT 7 UNION ALL SELECT 8")
+    defer { source.close() catch |_| {} }
+    let fields = [FieldSpec { name: name, data_type: ColumnType.Int64, nullable: false }]
+    let seen = UnsafeCell[i64].create(0)
+    try source.scan_batches(Schema { fields: fields }, 1, |batch: RecordBatch| {
+        assert(batch.num_columns() == 1)
+        let column = batch.column(0) orelse { assert(false); return Ok(void) }
+        assert(column.field().name == name)
+        match column.value(0) {
+            Some(ColumnValue.Int64(value)) => {
+                assert(value == seen.get() + 7)
+                seen.set(seen.get() + 1)
+            },
+            _ => { assert(false) },
+        }
+        return Ok(void)
+    })
+    assert(seen.get() == 2)
+    return Ok(void)
+}

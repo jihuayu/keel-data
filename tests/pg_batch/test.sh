@@ -61,6 +61,7 @@ run_suite() {
     shift
     printf '\n%s\n' "$label"
     "$compiler" run "$fixture/sqlite_bridge.keel" -O2 "$@"
+    "$compiler" run "$fixture/sqlite_batch_field_name.keel" -O2 "$@"
     "$compiler" run "$fixture/edge_cases.keel" -O2 "$@"
     local output="$scratch/$label.tsv"
     local mode

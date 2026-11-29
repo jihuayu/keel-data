@@ -18,6 +18,8 @@ typedef struct {
     struct ArrowArray array;
     const void* buffers[4];
     char decimal_format[32];
+    char* name;
+    size_t name_size;
     int32_t kind;
     int64_t null_count, payload_len;
     uint8_t* validity;
@@ -38,6 +40,7 @@ typedef struct {
 void keel_sqlite_batch_destroy(SqliteBatch* batch) {
     for (size_t i = 0; i < batch->count; ++i) {
         SqliteBatchColumn* col = &batch->columns[i];
+        sqlite_audit_free(col->name, col->name_size);
         sqlite_audit_free(col->validity, (batch->capacity + 7) / 8);
         sqlite_audit_free(col->values, col->values_size);
         sqlite_audit_free(col->payload, col->payload_cap);
@@ -69,18 +72,32 @@ int32_t keel_sqlite_batch_field(SqliteBatch* batch, int64_t index, int32_t kind,
                                int32_t nullable, const char* name, int64_t len,
                                int32_t precision, int32_t scale) {
     static const char* const formats[] = {"b", "l", "g", NULL, "tsn:", "vu", "vz"};
-    if (memchr(name, 0, (size_t)len)) return KEEL_SQLITE_MISMATCH;
+    if (kind < BATCH_BOOL || kind > BATCH_BLOB || index < 0 ||
+        (size_t)index >= batch->count || len < 0 || (len && !name))
+        return KEEL_SQLITE_MISMATCH;
+    if ((int64_t)(size_t)len != len || (len && memchr(name, 0, (size_t)len)))
+        return KEEL_SQLITE_MISMATCH;
+    if (kind == BATCH_DECIMAL && (precision < 1 || precision > 38))
+        return KEEL_SQLITE_MISMATCH;
+    char* owned_name = sqlite_audit_malloc((size_t)len + 1);
+    if (!owned_name) return KEEL_SQLITE_NOMEM;
+    if (len) memcpy(owned_name, name, (size_t)len);
+    owned_name[len] = 0;
     SqliteBatchColumn* col = &batch->columns[index];
+    char* previous_name = col->name;
+    size_t previous_name_size = col->name_size;
+    col->name = owned_name;
+    col->name_size = (size_t)len + 1;
     col->kind = kind;
-    col->schema = (struct ArrowSchema){.name = name, .format = formats[kind],
+    col->schema = (struct ArrowSchema){.name = owned_name, .format = formats[kind],
         .flags = nullable ? ARROW_FLAG_NULLABLE : 0, .release = batch_schema_release};
     if (kind == BATCH_DECIMAL) {
-        if (precision < 1 || precision > 38) return KEEL_SQLITE_MISMATCH;
         snprintf(col->decimal_format, sizeof(col->decimal_format), "d:%d,%d", precision, scale);
         col->schema.format = col->decimal_format;
     }
     batch->schemas[index] = &col->schema;
     batch->arrays[index] = &col->array;
+    sqlite_audit_free(previous_name, previous_name_size);
     return KEEL_SQLITE_OK;
 }
 
