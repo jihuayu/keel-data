@@ -49,8 +49,8 @@ fn mem_capability() -> BlobCapability {
     return BlobCapability.full(1)
 }
 
-fn mem_put(self: MemBlob, key: String, data: Bytes, opts: PutOpts) -> Result[String, BlobErr] {
-    if !blob_valid_key(key) { return Err(BlobErr.PermissionDenied) }
+// The caller transfers the payload on successful publication.
+fn mem_publish(self: MemBlob, key: String, data: Bytes, opts: PutOpts) -> Result[String, BlobErr] {
     if is_canceled() { return Err(BlobErr.Canceled) }
     let etag = blob_etag(data)
     let state = mem_state(self.state)
@@ -63,15 +63,11 @@ fn mem_put(self: MemBlob, key: String, data: Bytes, opts: PutOpts) -> Result[Str
         let existing = current orelse { return Err(BlobErr.PreconditionFailed) }
         if existing.etag != expected { return Err(BlobErr.PreconditionFailed) }
     }
-    let copy = try blob_copy_bytes(data)
-    let budget = (key.len + opts.content_type.len).saturating_mul(2).saturating_add(4096)
-    let text = ArenaMgr.try_create(budget) orelse {
-        copy.destroy()
-        return Err(BlobErr.Corrupt)
-    }
+    let budget = key.len.saturating_add(opts.content_type.len).saturating_mul(2).saturating_add(4096)
+    let text = ArenaMgr.try_create(budget) orelse { return Err(BlobErr.Corrupt) }
     with (mem: text) {
         let object = MemObject {
-            data: copy, etag: blob_copy_text(etag), content_type: blob_copy_text(opts.content_type),
+            data: data, etag: blob_copy_text(etag), content_type: blob_copy_text(opts.content_type),
             text: text, refs: Mutex[i64].create(1),
         }
         // HashMap.insert retains the old key on overwrite.
@@ -79,6 +75,19 @@ fn mem_put(self: MemBlob, key: String, data: Bytes, opts: PutOpts) -> Result[Str
         let _ = state.objects.insert(blob_copy_text(key), object)
     }
     return Ok(etag)
+}
+
+fn mem_put(self: MemBlob, key: String, data: Bytes, opts: PutOpts) -> Result[String, BlobErr] {
+    if !blob_valid_key(key) { return Err(BlobErr.PermissionDenied) }
+    if is_canceled() { return Err(BlobErr.Canceled) }
+    let copy = try blob_copy_bytes(data)
+    return match mem_publish(self, key, copy, opts) {
+        Ok(tag) => Ok(tag),
+        Err(error) => {
+            copy.destroy()
+            Err(error)
+        },
+    }
 }
 
 fn mem_read_range_into(self: MemBlob, key: String, offset: i64,
@@ -151,18 +160,27 @@ struct MemUpload {
     sink: MemBlob,
     key: String,
     opts: PutOpts,
-    data: Bytes,
+    pending: Vec[Bytes],
 }
 
 impl BlobUploadStage for MemUpload {
     fn append(self, part: Bytes) -> Result[void, BlobErr] {
-        self.data.append_bytes(part) catch |_| { return Err(BlobErr.Corrupt) }
+        self.pending.index_get(0).append_bytes(part) catch |_| { return Err(BlobErr.Corrupt) }
         return Ok(void)
     }
 
-    fn commit(self) -> Result[String, BlobErr] { return mem_put(self.sink, self.key, self.data, self.opts) }
+    fn commit(self) -> Result[String, BlobErr] {
+        let data = self.pending.index_get(0)
+        let tag = try mem_publish(self.sink, self.key, data, self.opts)
+        let _ = self.pending.pop()
+        return Ok(tag)
+    }
 
-    fn abort(self) -> void { self.data.destroy() }
+    fn abort(self) -> void {
+        let pending = self.pending
+        if let Some(data) = pending.pop() { data.destroy() }
+        pending.destroy()
+    }
 }
 
 fn mem_open_writer(self: MemBlob, key: String, content_type: String,
@@ -170,9 +188,14 @@ fn mem_open_writer(self: MemBlob, key: String, content_type: String,
     if !blob_valid_key(key) { return Err(BlobErr.PermissionDenied) }
     if is_canceled() { return Err(BlobErr.Canceled) }
     let data = Bytes.owned_with_capacity(0) catch |_| { return Err(BlobErr.Corrupt) }
+    let pending = Vec[Bytes].try_owned_with_capacity(1) orelse {
+        data.destroy()
+        return Err(BlobErr.Corrupt)
+    }
+    pending.push(data)
     let options = PutOpts.create(content_type, opts.if_none_match_star, opts.if_match_etag)
-    return Ok(blob_multipart_writer(MemUpload { sink: self, key: key, opts: options, data: data },
-                                    mem_capability().min_part_bytes))
+    let stage = MemUpload { sink: self, key: key, opts: options, pending: pending }
+    return Ok(blob_multipart_writer(stage, mem_capability().min_part_bytes))
 }
 
 fn mem_delete(self: MemBlob, key: String) -> Result[void, BlobErr] {
@@ -306,7 +329,6 @@ impl BlobOperator for MemBlob {
     }
 
     pub fn presign(self, key: String, ttl_seconds: i64) -> Result[String, BlobErr] {
-        if !blob_valid_key(key) || ttl_seconds < 0 { return Err(BlobErr.UnsupportedCapability) }
         return Err(BlobErr.UnsupportedCapability)
     }
 }
