@@ -1,7 +1,8 @@
 package main
 
 import std.bytes.{Bytes}
-import x.blob.{BlobOperator, MemBlob}
+import std.fs.{OsFs}
+import x.blob.{BlobOperator, FsBlob, MemBlob}
 
 fn exercise(op: dyn BlobOperator) -> void {
     let input = Bytes.owned_from_str("hello") catch |_| { assert_msg(false, "input"); return }
@@ -47,4 +48,17 @@ fn main() -> void {
     let mem = MemBlob.create()
     defer mem.destroy()
     exercise(mem)
+
+    let cwd = OsFs.open(".") catch |_| { assert_msg(false, "open cwd"); return }
+    defer cwd.destroy()
+    let root = cwd.temp_dir() catch |_| { assert_msg(false, "create temp root"); return }
+    defer {
+        cwd.remove(root ++ "/key") catch |_| { assert_msg(false, "remove key directory") }
+        cwd.remove(root ++ "/abandoned") catch |_| { assert_msg(false, "remove aborted directory") }
+        cwd.remove(root) catch |_| { assert_msg(false, "remove temp root") }
+    }
+    let fs = FsBlob.open(root) catch |_| { assert_msg(false, "open FsBlob"); return }
+    defer fs.destroy()
+    exercise(fs)
+    fs.delete("key") catch |_| { assert_msg(false, "delete key") }
 }
