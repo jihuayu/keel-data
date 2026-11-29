@@ -28,3 +28,8 @@ pub struct WidgetAliasModel {
 pub struct LowerWidgetAliasModel {
     @sql(name: "widgetid") pub widget_id: i64,
 }
+
+@derive(SqlRow)
+pub struct UpperWidgetAliasModel {
+    @sql(name: "WIDGETID") pub widget_id: i64,
+}

@@ -79,9 +79,8 @@ fn verify_schema_sql(schema: SqlSchema, statement: String, arity: i64,
                 }
             }
             if found == None && schema.dialect == SqlSchemaDialect.Generic {
-                let folded = to_lower(field.name)
                 for entry in output {
-                    if entry.unquoted_alias && to_lower(entry.column.name) == folded {
+                    if entry.unquoted_alias && field.name == to_lower(entry.column.name) {
                         if found != None { return Err(SqlSchemaErr.AmbiguousColumn(field.name)) }
                         found = Some(entry.column)
                     }

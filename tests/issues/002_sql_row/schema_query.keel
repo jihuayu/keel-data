@@ -180,6 +180,10 @@ fn generic_alias_bindings() -> Result[void, SqlSchemaErr] {
     try schema.verify_row_sql[LowerWidgetAliasModel]("SELECT id AS WidgetID FROM widgets", 0)
     try schema.verify_row_sql[LowerWidgetAliasModel]("SELECT id AS widgetid FROM widgets", 0)
     try schema.verify_row_sql[LowerWidgetAliasModel]("SELECT id AS widgetid, id AS WidgetID FROM widgets", 0)
+    match schema.verify_row_sql[UpperWidgetAliasModel]("SELECT id AS WidgetID FROM widgets", 0) {
+        Err(SqlSchemaErr.UnknownColumn(name)) => assert_eq(name, "WIDGETID"),
+        _ => assert(false),
+    }
     match schema.verify_row_sql[LowerWidgetAliasModel]("SELECT id AS WidgetID, id AS WIDGETID FROM widgets", 0) {
         Err(SqlSchemaErr.AmbiguousColumn(name)) => assert_eq(name, "widgetid"),
         _ => assert(false),
