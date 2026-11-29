@@ -908,6 +908,16 @@ fn test_connect_deadline() -> void {
         return
     }
     let port = listener.port
+    match Http2Transport.connect_deadline("127.0.0.1", port, Http2Config.create(),
+        monotonic_now_ns(),
+    ) {
+        Err(Http2Error.Timeout) => {},
+        Err(_) => require(false, "expired TCP connect must return Timeout"),
+        Ok(mut transport) => {
+            transport.close()
+            require(false, "expired TCP connect opened a transport")
+        },
+    }
     let tasks = TaskMgr.isolated(1, 1)
     defer tasks.destroy()
     tasks.spawn(move || { serve_stalled_handshake(listener) }) catch |_| {

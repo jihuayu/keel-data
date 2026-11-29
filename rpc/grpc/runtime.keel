@@ -393,8 +393,8 @@ impl Call {
     fn recv_until(mut self, deadline_ns: i64) -> Result[Option[ByteBuffer], GrpcError] {
         if self.finished { return self.outcome() }
         self.transport.set_io_deadline(deadline_ns)
+        defer self.transport.set_io_deadline(0)
         let result = self.recv_inner()
-        self.transport.set_io_deadline(0)
         match result {
             Ok(value) => { return Ok(value) },
             Err(error) => {
@@ -431,8 +431,8 @@ impl Call {
         }
         defer encoded.destroy()
         self.transport.set_io_deadline(self.deadline_ns)
+        defer self.transport.set_io_deadline(0)
         let result = self.transport.send_data(encoded, false)
-        self.transport.set_io_deadline(0)
         result catch |error| {
             match error {
                 Http2Error.Timeout => {
@@ -453,9 +453,12 @@ impl Call {
         let empty = ByteBuffer.create() catch |_| { return Err(GrpcError.OutOfMemory) }
         defer empty.destroy()
         self.transport.set_io_deadline(self.deadline_ns)
+        defer self.transport.set_io_deadline(0)
         let result = self.transport.send_data(empty, true)
-        self.transport.set_io_deadline(0)
         result catch |error| {
+            if match error { Http2Error.Timeout => true, _ => false } {
+                self.finish_local(StatusCode.DeadlineExceeded, "deadline exceeded", true)
+            }
             return Err(grpc_http2_error(error))
         }
         self.send_closed = true

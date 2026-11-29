@@ -7,11 +7,14 @@ import metadata.{Metadata}
 
 import std.bytes.{ByteBuffer, Bytes}
 import std.collections.{Vec}
+import std.mem.{__alloc_state, __free_state}
 import std.net.{TcpListener, TcpStream}
 import std.task.{monotonic_now_ns}
 
 extern "c" fn keel_default_reactor() -> i64
 extern "c" fn keel_cancel_current() -> i64
+extern "c" fn keel_cancel_init(state: i64, parent: i64, deadline_ns: i64) -> void
+extern "c" fn keel_current_frame() -> i64
 extern "c" fn keel_reactor_wait_fd(reactor: i64, fd: i64, events: i64,
     cancel: i64, deadline_ns: u64,
 ) -> i32
@@ -101,6 +104,60 @@ struct Http2Frame {
     flags: u8,
     stream_id: i64,
     payload: ByteBuffer,
+}
+
+// These layouts mirror keel_cancel_state_t and keel_context_frame_t in
+// rt_conc.h and rt_internal.h. TcpStream.connect uses the current execution's
+// cancellation token for both DNS and the nonblocking TCP connect.
+@repr(.c)
+struct Http2CancelState {
+    cancelled: bool,
+    shielded: bool,
+    deadline_ns: i64,
+    parent: usize,
+    children: [16]usize,
+    child_count: usize,
+    waiters: [3]usize,
+}
+
+@repr(.c)
+struct Http2RuntimeFrame {
+    shared_write_lock_depth: i32,
+    domain: usize,
+    mem_mgr: usize,
+    cancel_state: usize,
+    deadline_ns: u64,
+}
+
+fn http2_connect_tcp(host: String, port: i64, deadline_ns: i64) -> Result[TcpStream, Http2Error] {
+    if deadline_ns <= 0 {
+        let stream = TcpStream.connect(host, port) catch |_| { return Err(Http2Error.Network) }
+        return Ok(stream)
+    }
+    if monotonic_now_ns() >= deadline_ns { return Err(Http2Error.Timeout) }
+
+    let cancel = __alloc_state(sizeof[Http2CancelState]())
+    if cancel == 0 { return Err(Http2Error.OutOfMemory) }
+    defer __free_state(cancel)
+    let frame = unsafe { keel_current_frame() }
+    let previous = unsafe { ptr_load[Http2RuntimeFrame](frame, 0) }
+    let mut scoped = previous
+    scoped.cancel_state = cancel as usize
+    unsafe {
+        keel_cancel_init(cancel, keel_cancel_current(), deadline_ns)
+        ptr_store[Http2RuntimeFrame](frame, 0, scoped)
+    }
+    defer { unsafe { ptr_store[Http2RuntimeFrame](frame, 0, previous) } }
+
+    let mut stream = TcpStream.connect(host, port) catch |_| {
+        if monotonic_now_ns() >= deadline_ns { return Err(Http2Error.Timeout) }
+        return Err(Http2Error.Network)
+    }
+    if monotonic_now_ns() >= deadline_ns {
+        stream.close()
+        return Err(Http2Error.Timeout)
+    }
+    return Ok(stream)
 }
 
 fn http2_byte(data: ByteBuffer, index: i64) -> i64 {
@@ -370,7 +427,7 @@ impl Http2Transport {
         config: Http2Config,
         deadline_ns: i64,
     ) -> Result[Http2Transport, Http2Error] {
-        let mut stream = TcpStream.connect(host, port) catch |_| { return Err(Http2Error.Network) }
+        let mut stream = try http2_connect_tcp(host, port, deadline_ns)
         let mut transport = Http2Transport.fresh(stream, config) catch |error| {
             stream.close()
             return Err(error)
