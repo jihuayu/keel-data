@@ -337,8 +337,10 @@ fn test_replacement_after_recovery(mgr: TaskMgr) -> void {
     probe.close()
     let mut config = AmqpPoolConfig.create(port_url(port), 1, 1)
     config.health_check_on_acquire = false
-    config.connect_timeout_ms = 50
-    config.operation_timeout_ms = 200
+    // The failed checkout has its own short deadline. Allow the later
+    // successful handshake time to run on a loaded sanitizer worker.
+    config.connect_timeout_ms = 500
+    config.operation_timeout_ms = 500
     config.reconnect_backoff_ms = 5
     config.max_reconnect_backoff_ms = 20
     let pool = open_configured(config)
