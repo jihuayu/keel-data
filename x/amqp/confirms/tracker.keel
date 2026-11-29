@@ -190,4 +190,20 @@ impl ConfirmTracker {
         }
         return None
     }
+
+    // Called by the channel after all pending entries have settled.
+    fn take_all(self) -> Result[Vec[PublishConfirmation], ConfirmError] {
+        let results = Vec[PublishConfirmation].try_owned_with_capacity(self.entries.len()) orelse {
+            return Err(ConfirmError.OutOfMemory)
+        }
+        for index in 0..self.entries.len() {
+            let result = self.entries.iter_get(index).confirmation() orelse {
+                results.destroy()
+                return Err(ConfirmError.Protocol("publisher confirms still pending"))
+            }
+            results.push(result)
+        }
+        self.entries.clear()
+        return Ok(results)
+    }
 }
