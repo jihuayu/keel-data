@@ -221,12 +221,9 @@ impl PullSubscription {
                 return Err(DeliveryError.NoMessages)
             }
             let now = monotonic_now_ns()
-            if self.request_deadline_ns > 0 && now >= self.request_deadline_ns {
-                self.finish_failure(DeliveryError.RequestTimeout)
-                return Err(DeliveryError.RequestTimeout)
-            }
             let idle_deadline = pull_idle_deadline(self)
-            if idle_deadline > 0 && now >= idle_deadline {
+            let request_expired = self.request_deadline_ns > 0 && now >= self.request_deadline_ns
+            if idle_deadline > 0 && now >= idle_deadline && !request_expired {
                 self.finish_failure(DeliveryError.IdleHeartbeatMissed)
                 return Err(DeliveryError.IdleHeartbeatMissed)
             }
@@ -240,7 +237,13 @@ impl PullSubscription {
             }
             let message = self.client.receive_for(self.sid, slice_deadline) catch |error| {
                 match error {
-                    DeliveryError.TimedOut => { continue },
+                    DeliveryError.TimedOut => {
+                        if delivery_wait_expired(self.request_deadline_ns) {
+                            self.finish_failure(DeliveryError.RequestTimeout)
+                            return Err(DeliveryError.RequestTimeout)
+                        }
+                        continue
+                    },
                     DeliveryError.Canceled => {
                         if pull_control(self).canceled { return Err(DeliveryError.Canceled) }
                         return Err(DeliveryError.Canceled)

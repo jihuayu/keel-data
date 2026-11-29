@@ -85,6 +85,7 @@ enum PullMode {
     Batch,
     Empty,
     PartialTimeout,
+    BufferedExpiry,
     Deleted,
     Leadership,
     Idle,
@@ -220,13 +221,15 @@ fn mock_pull_request(stream: TcpStream) -> Result[PullRequest, NetErr] {
     })
 }
 
+fn mock_delivery_frame(request: PullRequest, reply: String, payload: String) -> String {
+    return "MSG " ++ request.inbox ++ " " ++ request.sid ++ " " ++ reply ++ " " ++
+        fmt_i64(byte_len(payload)) ++ "\r\n" ++ payload ++ "\r\n"
+}
+
 fn mock_delivery(stream: TcpStream, request: PullRequest, reply: String,
     payload: String,
 ) -> Result[void, NetErr] {
-    return mock_send(stream,
-        "MSG " ++ request.inbox ++ " " ++ request.sid ++ " " ++ reply ++ " " ++
-        fmt_i64(byte_len(payload)) ++ "\r\n" ++ payload ++ "\r\n",
-    )
+    return mock_send(stream, mock_delivery_frame(request, reply, payload))
 }
 
 fn mock_status(stream: TcpStream, request: PullRequest, status: String,
@@ -289,6 +292,14 @@ fn broker_session(stream: TcpStream, mode: PullMode) -> Result[void, NetErr] {
         defer reactor.destroy()
         reactor.sleep_ns(50000000) catch |_| { return Err(NetErr.IoFailed) }
         try mock_status(stream, request, "408 Request Timeout", "")
+        return mock_expect_unsub(stream, request.sid)
+    }
+    if mode == PullMode.BufferedExpiry {
+        let third = "MSG " ++ request.inbox ++ " " ++ request.sid ++ " 4\r\nhe"
+        try mock_send(stream, mock_delivery_frame(request, ACK_ONE, "first") ++ "PING\r\n" ++
+            mock_delivery_frame(request, ACK_TWO, "second") ++ third,
+        )
+        try mock_expect(stream, "PONG")
         return mock_expect_unsub(stream, request.sid)
     }
     if mode == PullMode.Deleted {
@@ -479,6 +490,35 @@ fn test_idle_timeout() -> void {
     broker_run.destroy()
 }
 
+fn test_buffered_expiry() -> void {
+    let broker_run = start_broker(PullMode.BufferedExpiry) catch |_| {
+        require(false, "start buffered expiry broker")
+        return
+    }
+    defer broker_run.destroy()
+    let mut client = DeliveryClient.connect("127.0.0.1", broker_run.port, NatsConfig.create()) catch |_| {
+        require(false, "connect buffered expiry client")
+        return
+    }
+    defer client.destroy()
+    let options = PullOptions.create().with_batch(3).with_expires_ns(100000000)
+    let mut subscription = pull(client, "ORDERS", "worker", options) catch |_| {
+        require(false, "start buffered expiry request")
+        return
+    }
+    defer subscription.destroy()
+    let first = expect_delivery(subscription.next(), "buffered expiry first")
+    require(payload_text(first) == "first", "buffered expiry first payload")
+    first.destroy()
+    let reactor = Reactor.create()
+    defer reactor.destroy()
+    reactor.sleep_ns(150000000) catch |_| { require(false, "wait past pull expiry") }
+    let second = expect_delivery(subscription.next(), "delivery buffered before expiry")
+    require(payload_text(second) == "second", "buffered expiry second payload")
+    second.destroy()
+    expect_error(subscription.next(), DeliveryError.RequestTimeout, "partial frame at expiry")
+}
+
 fn test_cancellation() -> void {
     let mut broker_run = start_broker(PullMode.Cancel) catch |_| {
         require(false, "start cancellation broker")
@@ -551,6 +591,7 @@ fn main() -> i64 {
     test_batch()
     test_empty_and_conflicts()
     test_partial_timeout()
+    test_buffered_expiry()
     test_idle_timeout()
     test_cancellation()
     test_disconnect()

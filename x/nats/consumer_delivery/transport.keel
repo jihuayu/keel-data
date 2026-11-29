@@ -923,7 +923,9 @@ impl DeliveryClient {
                 starts_with(line, "HMSG ") || starts_with(line, "HMSG\t") {
                 try begin_frame(state, line)
             } else if line == "PING" {
-                try send_locked(self.reader, state, "PONG\r\n", deadline_ns)
+                // A buffered PING can precede buffered deliveries after the read deadline.
+                let write_deadline = monotonic_now_ns().saturating_add(self.request_timeout_ns)
+                try send_locked(self.reader, state, "PONG\r\n", write_deadline)
             } else if line == "PONG" || line == "+OK" {
             } else if starts_with(line, "INFO ") {
                 let update = parse_nats_tls_info(byte_slice(line, 5, byte_len(line))) catch |error| {
