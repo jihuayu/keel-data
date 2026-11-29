@@ -675,7 +675,6 @@ impl ServerCall {
             }
             if self.client_closed || self.data_ended {
                 self.decoder.finish() catch |error| {
-                    self.client_closed = true
                     return Err(grpc_frame_error(error))
                 }
                 self.client_closed = true

@@ -61,7 +61,7 @@ SLOW = "/keel.contracts.data.v1.InteropService/Slow"
 CANCELLABLE = "/keel.contracts.data.v1.InteropService/Cancellable"
 
 RST_CANCEL = 8
-INTEROP_CONNECTIONS = 11
+INTEROP_CONNECTIONS = 12
 
 
 class InteropFailure(Exception):
@@ -967,20 +967,28 @@ def test_client_streaming(port: int, fixtures: dict) -> None:
         client.close()
 
 
-def test_truncated_request(port: int, fixtures: dict) -> None:
-    del fixtures
+def check_truncated_request(port: int, data: bytes) -> None:
     client = Http2Client.connect(port)
     try:
         client.send_headers(request_headers(port, CLIENT_STREAM, "5S"))
-        # The prefix declares a five-byte message but only one payload byte
-        # arrives before END_STREAM.
-        client.send_data(b"\x00\x00\x00\x00\x05\xaa", end_stream=True)
+        client.send_data(data, end_stream=True)
         response = read_grpc_response(client)
         require(response.trailers_only, "truncated request response is not trailers-only")
         require(response.messages == [], "truncated request produced a response message")
         require(response.status == 13, "truncated request did not fail with INTERNAL")
+        require(response.message == "truncated request", "wrong truncation error")
     finally:
         client.close()
+
+
+def test_truncated_request_prefix(port: int, fixtures: dict) -> None:
+    del fixtures
+    check_truncated_request(port, b"\x00\x00")
+
+
+def test_truncated_request_payload(port: int, fixtures: dict) -> None:
+    del fixtures
+    check_truncated_request(port, grpc_frame(b"abc")[:-2])
 
 
 def test_padded_data_flow_control(port: int, fixtures: dict) -> None:
@@ -1184,7 +1192,8 @@ SCENARIOS = (
     test_trailers_only,
     test_server_streaming,
     test_client_streaming,
-    test_truncated_request,
+    test_truncated_request_prefix,
+    test_truncated_request_payload,
     test_padded_data_flow_control,
     test_bidi_streaming,
     test_deadline_exceeded,

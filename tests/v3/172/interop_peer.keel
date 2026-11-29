@@ -10,7 +10,7 @@ import std.os.{args}
 
 import interop.{EchoRequest, EchoResponse}
 import protobuf.{ProtoError, ProtoString}
-import rpc.grpc.{GrpcError, Server, ServerCall, StatusCode}
+import rpc.grpc.{FrameError, GrpcError, Server, ServerCall, StatusCode}
 
 const UNARY: String = "/keel.contracts.data.v1.InteropService/Unary"
 const SERVER_STREAM: String = "/keel.contracts.data.v1.InteropService/ServerStream"
@@ -126,8 +126,17 @@ fn server_client_stream(call: ServerCall) -> void {
     let mut call = call
     let mut count: u64 = 0
     while true {
-        let payload = call.recv() catch |_| {
-            call.finish(StatusCode.Internal, "truncated request") catch |_| {}
+        let payload = call.recv() catch |error| {
+            match error {
+                GrpcError.Frame(FrameError.Truncated) => {
+                    match call.recv() {
+                        Err(GrpcError.Frame(FrameError.Truncated)) => {},
+                        _ => require(false, "truncated request must stay an error"),
+                    }
+                    call.finish(StatusCode.Internal, "truncated request") catch |_| {}
+                },
+                _ => { call.finish(StatusCode.Internal, "receive failed") catch |_| {} },
+            }
             return
         }
         let bytes = payload orelse { break }
@@ -243,7 +252,7 @@ fn main() -> i64 {
         println("interop peer readiness publish failed")
         return 4
     }
-    server.serve_n(11) catch |_| {
+    server.serve_n(12) catch |_| {
         println("interop peer serve loop failed")
         return 5
     }
