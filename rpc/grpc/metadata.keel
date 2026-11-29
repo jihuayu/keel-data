@@ -252,7 +252,9 @@ fn has_header(headers: Vec[Metadata], name: String) -> bool {
 }
 
 fn valid_content_type(value: String) -> bool {
-    return value == "application/grpc" || value == "application/grpc+proto"
+    if value == "application/grpc" { return true }
+    let prefix = "application/grpc+"
+    return starts_with(value, prefix) && is_lower_token(metadata_slice(value, prefix.len, value.len))
 }
 
 fn valid_encoding(value: String) -> bool {

@@ -802,15 +802,21 @@ fn check_hpack_decoding() -> void {
 }
 
 fn check_trailers_only_validation() -> void {
-    let valid = Vec[Metadata].create()
+    let mut valid = Vec[Metadata].create()
     defer valid.destroy()
     valid.push(Metadata { name: ":status", value: "200" })
-    valid.push(Metadata { name: "content-type", value: "application/grpc+proto" })
+    valid.push(Metadata { name: "content-type", value: "application/grpc+json" })
     valid.push(Metadata { name: "grpc-status", value: "0" })
     require(match validate_trailers_only(valid) {
         Ok(_) => true,
         _ => false,
     }, "valid trailers-only headers",
+    )
+    valid.index_set(1, Metadata { name: "content-type", value: "application/grpc-web" })
+    require(match validate_trailers_only(valid) {
+        Err(MetadataError.InvalidContentType) => true,
+        _ => false,
+    }, "trailers-only content-type requires the gRPC media type",
     )
 
     let missing_type = Vec[Metadata].create()
