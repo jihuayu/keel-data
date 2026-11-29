@@ -344,6 +344,21 @@ fn stop_consumer(wire: MockWire, word: String) -> Result[void, NetErr] {
     return Ok(void)
 }
 
+fn reconnect_cleanup(listener: TcpListener, word: String) -> Result[void, NetErr] {
+    let mut cleanup = try plain_session(listener)
+    defer cleanup.close()
+    let remove = try request(cleanup)
+    defer remove.destroy()
+    require(remove.subject == "$JS.API.CONSUMER.DELETE.KV_alpha." ++ word,
+        "consumer delete over a fresh connection",
+    )
+    try reply_message(cleanup, remove.inbox, "{\"success\":true}")
+    let tail = try cleanup.recv(1)
+    defer tail.destroy()
+    require(tail.is_empty(), "cleanup connection released")
+    return Ok(void)
+}
+
 fn deliver(wire: MockWire, sub: DeliverySub, key: String, sequence: i64,
     operation: String, value: String,
 ) -> Result[void, NetErr] {
@@ -421,6 +436,7 @@ fn plain_broker(listener: TcpListener) -> Result[void, NetErr] {
     let tail = try watch.recv(1)
     defer tail.destroy()
     require(tail.is_empty(), "partial delivery closes the connection")
+    try reconnect_cleanup(listener, "watch1")
     return Ok(void)
 }
 

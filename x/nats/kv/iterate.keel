@@ -138,6 +138,9 @@ impl KeyValue {
     fn stop_consumer(mut self,
         start: KvConsumerStart,
     ) -> Result[void, KvError] {
+        if !self.connection.is_open() {
+            return self.stop_consumer_reconnect(start)
+        }
         let payload = kv_iter_empty_bytes() catch |error| {
             self.connection.unsubscribe(start.delivery_sid) catch |_| {}
             self.connection.discard_sid(start.delivery_sid)
@@ -150,6 +153,9 @@ impl KeyValue {
         ) catch |error| {
             self.connection.unsubscribe(start.delivery_sid) catch |_| {}
             self.connection.discard_sid(start.delivery_sid)
+            if !self.connection.is_open() {
+                return self.stop_consumer_reconnect(start)
+            }
             return Err(error)
         }
         let source = deleted.payload.to_str() catch |error| {
@@ -173,6 +179,32 @@ impl KeyValue {
         if let Some(error) = delete_error { return Err(error) }
         if let Some(error) = unsubscribe_error { return Err(error) }
         return Ok(void)
+    }
+
+    fn stop_consumer_reconnect(mut self,
+        start: KvConsumerStart,
+    ) -> Result[void, KvError] {
+        let mut connection = KvConnection.connect(
+            self.host, self.port, self.nats_config, self.tls,
+        ) catch |error| {
+            return Err(error)
+        }
+        defer connection.destroy()
+        let payload = kv_iter_empty_bytes() catch |error| {
+            return Err(error)
+        }
+        defer payload.destroy()
+        let deleted = connection.request(
+            KV_WATCH_CONSUMER_PREFIX ++ "DELETE." ++ self.stream ++ "." ++ start.name,
+            payload, kv_deadline_after_ms(self.timeout_ms),
+        ) catch |error| {
+            return Err(error)
+        }
+        defer deleted.destroy()
+        let source = deleted.payload.to_str() catch |error| {
+            return Err(kv_wire_bytes_error(error))
+        }
+        return kv_iter_delete_success(source)
     }
 
     pub fn keys(mut self) -> Result[Vec[String], KvError] {
