@@ -23,7 +23,7 @@ const CERTS: String = "tests/dwu/058/certs/"
 const ACCOUNT: String = "{\"memory\":512,\"storage\":2048,\"reserved_memory\":1024,\"streams\":3,\"consumers\":2,\"api\":{\"total\":25,\"errors\":1},\"domain\":\"local\"}"
 const STREAM_STATE: String = ",\"state\":{\"messages\":7,\"bytes\":300,\"first_seq\":2,\"last_seq\":8}}"
 const STREAM: String = "{\"config\":{\"name\":\"ORDERS\",\"subjects\":[\"orders.*\"],\"max_msgs_per_subject\":7},\"state\":{\"messages\":7,\"bytes\":300,\"first_seq\":2,\"last_seq\":8}}"
-const ARCHIVE: String = "{\"config\":{\"name\":\"ARCHIVE\"},\"state\":{\"messages\":7,\"bytes\":300,\"first_seq\":2,\"last_seq\":8}}"
+const ARCHIVE: String = "{\"config\":{\"name\":\"ARCHIVE\",\"max_msgs_per_subject\":13},\"state\":{\"messages\":7,\"bytes\":300,\"first_seq\":2,\"last_seq\":8}}"
 const CONSUMER_STATE: String = ",\"delivered\":{\"consumer_seq\":3,\"stream_seq\":7},\"ack_floor\":{\"consumer_seq\":2,\"stream_seq\":6},\"num_pending\":1}"
 const CONSUMER: String = "{\"stream_name\":\"ORDERS\",\"name\":\"worker\",\"config\":{\"durable_name\":\"worker\",\"ack_policy\":\"explicit\"},\"delivered\":{\"consumer_seq\":3,\"stream_seq\":7},\"ack_floor\":{\"consumer_seq\":2,\"stream_seq\":6},\"num_pending\":1}"
 const STREAM_NOT_FOUND: String = "{\"error\":{\"code\":404,\"err_code\":10059,\"description\":\"stream not found\"}}"
@@ -194,9 +194,10 @@ fn stream_broker(wire: BrokerWire, info: BrokerRequest) -> Result[void, NetErr] 
     try reply_to(wire, "$JS.API.STREAM.NAMES", 9, "{\"offset\":8}",
         "{\"total\":3,\"offset\":3,\"limit\":2,\"streams\":null}")
     try reply_to(wire, "$JS.API.STREAM.LIST", 10, "{\"offset\":0}",
-        "{\"total\":3,\"offset\":0,\"limit\":1,\"streams\":[" ++ STREAM ++ "],\"missing\":[\"OFFLINE\"]}")
-    try reply_to(wire, "$JS.API.STREAM.LIST", 11, "{\"offset\":2}",
-        "{\"total\":3,\"offset\":2,\"limit\":1,\"streams\":[" ++ ARCHIVE ++ "]}")
+        "{\"total\":4,\"offset\":0,\"limit\":2,\"streams\":[" ++ STREAM ++ "," ++ ARCHIVE ++
+        "],\"missing\":[\"OFFLINE\"]}")
+    try reply_to(wire, "$JS.API.STREAM.LIST", 11, "{\"offset\":3}",
+        "{\"total\":4,\"offset\":3,\"limit\":1,\"streams\":[{\"config\":{\"name\":\"WORK\"}" ++ STREAM_STATE ++ "]}")
     try reply_to(wire, "$JS.API.STREAM.LIST", 12, "{\"offset\":0}",
         "{\"total\":2,\"offset\":1,\"limit\":1,\"streams\":[" ++ STREAM ++ "]}")
     return Ok(void)
@@ -394,11 +395,16 @@ impl ManagementFixture {
 
         let page = try self.admin.stream_list(0)
         defer page.destroy()
-        require(page.items.iter_get(0).config.name == "ORDERS" && page.missing.get(0) == Some("OFFLINE") &&
-            page.next_offset() == Some(2), "detailed page includes missing entries in cursor")
+        require(page.items.len() == 2 && page.missing.get(0) == Some("OFFLINE") &&
+            page.next_offset() == Some(3), "detailed page includes missing entries in cursor")
+        let orders = page.items.iter_get(0).config
+        let archive = page.items.iter_get(1).config
+        require(orders.name == "ORDERS" && raw_i64(try orders.to_json(), "$.max_msgs_per_subject") == Some(7) &&
+            archive.name == "ARCHIVE" && raw_i64(try archive.to_json(), "$.max_msgs_per_subject") == Some(13),
+            "each detailed stream keeps its own unmodeled fields")
         let last = try self.admin.stream_list(page.next_offset() orelse -1)
         defer last.destroy()
-        require(last.items.iter_get(0).config.name == "ARCHIVE" && last.next_offset() == None, "final detailed page")
+        require(last.items.iter_get(0).config.name == "WORK" && last.next_offset() == None, "final detailed page")
         require(match self.admin.stream_list(0) { Err(JsError.InvalidResponse(_)) => true, _ => false }, "bad page offset")
         return Ok(void)
     }

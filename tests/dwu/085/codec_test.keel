@@ -86,7 +86,7 @@ fn stream_codec() -> Result[void, JsError] {
 fn stream_preservation() -> Result[void, JsError] {
     let source = "{\"name\":\"ORDERS\",\"subjects\":[\"orders.*\"],\"max_msgs\":10," ++
         "\"max_msgs_per_subject\":7,\"max_consumers\":9,\"no_ack\":true," ++
-        "\"metadata\":{\"owner\":\"ops\",\"ratio\":0.25}," ++
+        "\"meta\\u0064ata\": { \"owner\":\"ops\", \"ratio\":2.5e-1 } ," ++
         "\"subject_transform\":{\"src\":\">\",\"dest\":\"$1\"}}"
     let mut config = try StreamConfig.from_json(source)
     defer config.destroy()
@@ -97,8 +97,10 @@ fn stream_preservation() -> Result[void, JsError] {
         raw_i64(encoded, "$.max_consumers") == Some(9) &&
         raw_bool(encoded, "$.no_ack") == Some(true), "unmodeled stream config round trip")
     require(json_get_raw(encoded, "$.metadata") catch |_| { None } ==
-        Some("{\"owner\":\"ops\",\"ratio\":0.25}") &&
+        Some("{ \"owner\":\"ops\", \"ratio\":2.5e-1 }") &&
         raw_string(encoded, "$.subject_transform.src") == Some(">"), "nested stream config round trip")
+    rejects(StreamConfig.from_json("{\"name\":\"S\",\"metadata\":{\"owner\":1,\"owner\":2}}"),
+        "duplicate nested stream config field")
 
     let info = try StreamInfo.from_json("{\"config\":" ++ source ++
         ",\"state\":{\"messages\":1,\"bytes\":2,\"first_seq\":1,\"last_seq\":1}}")

@@ -45,7 +45,7 @@ fn js_name_string(name: String) -> String { return name }
 fn js_stream_name(info: StreamInfo) -> String { return info.config.name }
 fn js_consumer_name(info: ConsumerInfo) -> String { return info.name }
 
-fn js_read_name(cursor: JsonCursor, _source: String, _path: String) -> Result[String, JsError] {
+fn js_read_name(cursor: JsonCursor) -> Result[String, JsError] {
     let name = try js_string(cursor, "name", 255)
     if !js_name_valid(name) { return Err(JsError.InvalidResponse("invalid JetStream name in page")) }
     return Ok(name)
@@ -56,26 +56,24 @@ fn js_page_request(offset: i64) -> Result[String, JsError] {
     return Ok("{\"offset\":" ++ fmt_i64(offset) ++ "}")
 }
 
-fn js_read_page_items[T](cursor: JsonCursor, source: String, path: String, items: Vec[T],
-    read: fn(JsonCursor, String, String) -> Result[T, JsError], release: fn(T) -> void,
+fn js_read_page_items[T](cursor: JsonCursor, items: Vec[T],
+    read: fn(JsonCursor) -> Result[T, JsError], release: fn(T) -> void,
 ) -> Result[void, JsError] {
     if cursor.is_null() { return js_skip(cursor) }
     try js_array_start(cursor)
-    let mut index = 0
     while try js_array_more(cursor) {
-        let item = try read(cursor, source, path ++ "/" ++ fmt_i64(index))
+        let item = try read(cursor)
         js_push(items, item) catch |error| {
             release(item)
             return Err(error)
         }
-        index += 1
     }
     return Ok(void)
 }
 
 fn js_read_page[T](source: String, key: String, requested: i64,
-    read: fn(JsonCursor, String, String) -> Result[T, JsError], release: fn(T) -> void,
-    name_of: fn(T) -> String,
+    read: fn(JsonCursor) -> Result[T, JsError], release: fn(T) -> void,
+    name_of: fn(T) -> String, skip: fn(JsonCursor) -> Result[void, JsError],
 ) -> Result[JsPage[T], JsError] {
     let cursor = try js_response(source)
     let object = try JsObject.read(cursor)
@@ -100,11 +98,11 @@ fn js_read_page[T](source: String, key: String, requested: i64,
         } else if field == "limit" {
             limit = try js_int(cursor, field, 1, JS_ARRAY_LIMIT)
         } else if field == key {
-            try js_read_page_items(cursor, source, "/" ++ key, items, read, release)
+            try js_read_page_items(cursor, items, read, release)
             has_items = true
         } else if field == "missing" {
-            try js_read_page_items(cursor, source, "/missing", missing, js_read_name, js_release_name)
-        } else { try js_skip(cursor) }
+            try js_read_page_items(cursor, missing, js_read_name, js_release_name)
+        } else { try skip(cursor) }
     }
     try js_end(cursor)
     if total < 0 || offset < 0 || limit < 1 || !has_items {
