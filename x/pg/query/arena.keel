@@ -22,6 +22,7 @@ enum QueryNode {
     Text(String),
     Identifier(String),
     Literal(String),
+    Integer(i64),
     Parameter(PgParam),
     Pair(i64, i64),
 }
@@ -117,6 +118,14 @@ impl PgQueryBuilder {
     // For SQL positions that require a literal, such as a column default.
     pub fn literal_text(self, value: String) -> PgFragment { return self.node(QueryNode.Literal(value)) }
 
+    pub fn literal_int(self, value: i64) -> PgFragment { return self.node(QueryNode.Integer(value)) }
+
+    pub fn literal_bool(self, value: bool) -> PgFragment {
+        return self.text(if value { "TRUE" } else { "FALSE" })
+    }
+
+    pub fn literal_null(self) -> PgFragment { return self.text("NULL") }
+
     pub fn build(self, fragment: PgFragment) -> Result[PgBuiltQuery, PgBuildError] {
         return self.render(fragment, true)
     }
@@ -200,6 +209,13 @@ impl QueryOutput {
             QueryNode.Text(text) => self.append(text),
             QueryNode.Identifier(text) => self.quote(text, 34),
             QueryNode.Literal(text) => self.quote(text, 39),
+            QueryNode.Integer(value) => {
+                if value < 0 {
+                    try self.byte(45)
+                    return self.decimal((-(value + 1)) as u64 + 1)
+                }
+                self.decimal(value as u64)
+            },
             QueryNode.Parameter(value) => {
                 if !self.bind { return Err(PgBuildError.DdlParameter) }
                 let count = self.params.len()

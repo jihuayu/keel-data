@@ -149,6 +149,19 @@ impl PgQueryBuilder {
         return PgType { fragment: self.qualified(parts) }
     }
 
+    pub fn varchar_type(self, length: i64) -> PgType {
+        let fragment = if length > 0 { self.wrap("varchar(", self.literal_int(length), ")") } else { self.invalid() }
+        return PgType { fragment: fragment }
+    }
+
+    pub fn numeric_type(self, precision: i64, scale: i64) -> PgType {
+        if precision < 1 || precision > 1000 || scale < -1000 || scale > 1000 {
+            return PgType { fragment: self.invalid() }
+        }
+        let modifiers = self.list([self.literal_int(precision), self.literal_int(scale)])
+        return PgType { fragment: self.wrap("numeric(", modifiers, ")") }
+    }
+
     pub fn array_type(self, element: PgType) -> PgType {
         return PgType { fragment: self.pair(element.fragment, self.text("[]")) }
     }
