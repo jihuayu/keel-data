@@ -88,13 +88,25 @@ fn main() -> i64 {
     check_encoding(bind, "0028001e000004646573740373726303782e230100000003017856")
     check_encoding(unbind, "002800280000046465737403737263000000000000")
 
-    let max_name = repeat("é", 127) ++ "a"
+    let allowed = ExchangeRequest.Declare("aZ09-_.:", ExchangeType.Direct, default_declare).encode() catch |_| {
+        return fail[i64]("accept AMQP exchange-name characters")
+    }
+    defer allowed.destroy()
+    let max_name = repeat("a", 255)
     let boundary = ExchangeRequest.Delete(max_name, ExchangeDeleteOpts.create()).encode() catch |_| {
         return fail[i64]("accept 255-byte exchange name")
     }
     defer boundary.destroy()
     assert_msg(boundary.len() == 263 && boundary.at(6) == Some(255 as u8), "shortstr length counts bytes")
     check_invalid(ExchangeRequest.Declare("", ExchangeType.Direct, default_declare), "reject empty declaration name")
+    check_invalid(ExchangeRequest.Declare("bad name", ExchangeType.Direct, default_declare),
+        "reject space in declaration name")
+    check_invalid(ExchangeRequest.Declare("bad/name", ExchangeType.Direct, default_declare),
+        "reject slash in declaration name")
+    check_invalid(ExchangeRequest.Declare("bad!", ExchangeType.Direct, default_declare),
+        "reject punctuation in declaration name")
+    check_invalid(ExchangeRequest.Declare("café", ExchangeType.Direct, default_declare),
+        "reject non-ASCII declaration name")
     check_invalid(ExchangeRequest.Delete(max_name ++ "b", ExchangeDeleteOpts.create()), "reject oversized name")
     check_invalid(ExchangeRequest.Bind("", "src", "", ExchangeBindOpts.create()), "reject empty destination")
     check_invalid(ExchangeRequest.Unbind("dest", "", "", ExchangeBindOpts.create()), "reject empty source")

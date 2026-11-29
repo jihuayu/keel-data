@@ -3,7 +3,7 @@
 package x.amqp.exchange
 
 import std.bytes.{ByteBuffer, Bytes, BytesErr}
-import std.text.scan.{byte_at, byte_len, contains}
+import std.text.scan.{byte_at, byte_len}
 import x.amqp.tls.{AmqpTlsError}
 
 fn exchange_bytes(error: BytesErr) -> AmqpTlsError {
@@ -55,9 +55,13 @@ fn exchange_shortstr(text: String) -> Result[void, AmqpTlsError] {
 fn exchange_name(name: String) -> Result[void, AmqpTlsError] {
     if name == "" { return Err(AmqpTlsError.Invalid("exchange name is empty")) }
     try exchange_shortstr(name)
-    // RabbitMQ strips CR and LF from exchange names before lookup.
-    if contains(name, "\r") || contains(name, "\n") {
-        return Err(AmqpTlsError.Invalid("exchange name contains a carriage return or line feed"))
+    for i in 0..byte_len(name) {
+        let ch = byte_at(name, i)
+        let letter = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)
+        let digit = ch >= 48 && ch <= 57
+        if !letter && !digit && ch != 45 && ch != 95 && ch != 46 && ch != 58 {
+            return Err(AmqpTlsError.Invalid("exchange name contains characters outside the AMQP character set"))
+        }
     }
     return Ok(void)
 }
