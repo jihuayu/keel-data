@@ -208,6 +208,10 @@ fn consumer_create(wire: BrokerWire, subject: String, sid: i64, durable: Option[
         (raw orelse "") ++ CONSUMER_STATE)
 }
 
+fn ephemeral_consumer() -> String {
+    return "{\"stream_name\":\"ORDERS\",\"name\":\"ephemeral\",\"config\":{}" ++ CONSUMER_STATE
+}
+
 fn consumer_broker(wire: BrokerWire) -> Result[void, NetErr] {
     try consumer_create(wire, "$JS.API.CONSUMER.CREATE.ORDERS", 13, None, "ephemeral", "")
     try consumer_create(wire, "$JS.API.CONSUMER.CREATE.ORDERS.worker", 14, Some("worker"), "worker", "")
@@ -221,7 +225,7 @@ fn consumer_broker(wire: BrokerWire) -> Result[void, NetErr] {
         "{\"total\":2,\"offset\":1,\"limit\":1,\"consumers\":[\"ephemeral\"]}")
     try reply_to(wire, "$JS.API.CONSUMER.LIST.ORDERS", 21, "{\"offset\":0}",
         "{\"total\":2,\"offset\":0,\"limit\":1,\"consumers\":[" ++ CONSUMER ++ "]}")
-    let ephemeral = "{\"stream_name\":\"ORDERS\",\"name\":\"ephemeral\",\"config\":{}" ++ CONSUMER_STATE
+    let ephemeral = ephemeral_consumer()
     try reply_to(wire, "$JS.API.CONSUMER.LIST.ORDERS", 22, "{\"offset\":1}",
         "{\"total\":2,\"offset\":1,\"limit\":1,\"consumers\":[" ++ ephemeral ++ "]}")
     try reply_to(wire, "$JS.API.CONSUMER.LIST.ORDERS", 23, "{\"offset\":0}",
@@ -241,6 +245,19 @@ fn full_broker(wire: BrokerWire) -> Result[void, NetErr] {
     try wire.send("HMSG " ++ request.inbox ++ " " ++ request.sid ++ " " ++ size ++ " " ++ size ++ "\r\n" ++
         header ++ "\r\n")
     try reply_to(wire, "$JS.API.STREAM.DELETE.ORDERS", 27, "", "{\"success\":true}")
+    try reply_to(wire, "$JS.API.STREAM.LIST", 28, "{\"offset\":0}",
+        "{\"total\":2,\"offset\":0,\"limit\":2,\"streams\":[" ++ STREAM ++ "],\"missing\":[\"ORDERS\"]}")
+    try reply_to(wire, "$JS.API.STREAM.LIST", 29, "{\"offset\":1}",
+        "{\"total\":2,\"offset\":1,\"limit\":2,\"streams\":[" ++ ARCHIVE ++ "],\"missing\":[\"ARCHIVE\"]}")
+    try reply_to(wire, "$JS.API.STREAM.LIST", 30, "{\"offset\":0}",
+        "{\"total\":1,\"offset\":0,\"limit\":1,\"streams\":[" ++ STREAM ++ "],\"missing\":[\"ORDERS\"]}")
+    try reply_to(wire, "$JS.API.CONSUMER.LIST.ORDERS", 31, "{\"offset\":0}",
+        "{\"total\":2,\"offset\":0,\"limit\":2,\"consumers\":[" ++ CONSUMER ++ "],\"missing\":[\"worker\"]}")
+    try reply_to(wire, "$JS.API.CONSUMER.LIST.ORDERS", 32, "{\"offset\":1}",
+        "{\"total\":2,\"offset\":1,\"limit\":1,\"consumers\":[" ++ ephemeral_consumer() ++
+        "],\"missing\":[\"ephemeral\"]}")
+    try reply_to(wire, "$JS.API.CONSUMER.LIST.ORDERS", 33, "{\"offset\":0}",
+        "{\"total\":1,\"offset\":0,\"limit\":1,\"consumers\":[" ++ CONSUMER ++ "],\"missing\":[\"worker\"]}")
     return Ok(void)
 }
 
@@ -401,6 +418,31 @@ impl ManagementFixture {
         require(try self.admin.delete_consumer("ORDERS", "worker"), "consumer delete")
         return Ok(void)
     }
+
+    fn pagination_flow(mut self) -> Result[void, JsError] {
+        let page = try self.admin.stream_list(0)
+        defer page.destroy()
+        require(page.items.len() == 1 && page.missing.len() == 1 &&
+            page.next_offset() == Some(1), "stream duplicate missing entry advances once")
+        let next = try self.admin.stream_list(page.next_offset() orelse -1)
+        defer next.destroy()
+        require(next.next_offset() == None, "stream duplicate missing entry terminates")
+        let terminal = try self.admin.stream_list(0)
+        defer terminal.destroy()
+        require(terminal.total == 1 && terminal.next_offset() == None, "stream duplicate fits total")
+
+        let consumers = try self.admin.consumer_list("ORDERS", 0)
+        defer consumers.destroy()
+        require(consumers.items.len() == 1 && consumers.missing.len() == 1 &&
+            consumers.next_offset() == Some(1), "consumer duplicate missing entry advances once")
+        let more = try self.admin.consumer_list("ORDERS", consumers.next_offset() orelse -1)
+        defer more.destroy()
+        require(more.next_offset() == None, "consumer duplicate missing entry terminates")
+        let last = try self.admin.consumer_list("ORDERS", 0)
+        defer last.destroy()
+        require(last.total == 1 && last.next_offset() == None, "consumer duplicate fits total")
+        return Ok(void)
+    }
 }
 
 fn connect(port: i64, secure: bool, timeout: i64) -> Result[JetStreamAdmin, JsError] {
@@ -455,6 +497,7 @@ fn run_client(port: i64, secure: bool, mode: BrokerMode, waiting: Completion) ->
             try flow.consumer_flow()
             require(match flow.admin.account_info() { Err(JsError.NoResponders) => true, _ => false }, "no responders")
             require(flow.admin.is_open() && try flow.admin.delete_stream("ORDERS"), "stream delete after 503")
+            try flow.pagination_flow()
         } else {
             let page = try flow.admin.stream_names(0)
             defer page.destroy()

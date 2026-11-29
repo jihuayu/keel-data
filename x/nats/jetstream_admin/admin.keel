@@ -153,12 +153,12 @@ impl JetStreamAdmin {
 
     pub fn stream_names(mut self, offset: i64) -> Result[JsPage[String], JsError] {
         let response = try self.request(JS_STREAM ++ "NAMES", try js_page_request(offset))
-        return js_read_page(response, "streams", offset, js_read_name, js_release_name)
+        return js_read_page(response, "streams", offset, js_read_name, js_release_name, js_name_string)
     }
 
     pub fn stream_list(mut self, offset: i64) -> Result[JsPage[StreamInfo], JsError] {
         let response = try self.request(JS_STREAM ++ "LIST", try js_page_request(offset))
-        return js_read_page(response, "streams", offset, js_read_stream_info, js_release_stream)
+        return js_read_page(response, "streams", offset, js_read_stream_info, js_release_stream, js_stream_name)
     }
 
     pub fn create_consumer(mut self, stream: String, config: ConsumerConfig) -> Result[ConsumerInfo, JsError] {
@@ -196,13 +196,14 @@ impl JetStreamAdmin {
     pub fn consumer_names(mut self, stream: String, offset: i64) -> Result[JsPage[String], JsError] {
         let subject = try js_consumer_subject("NAMES", stream, None)
         let response = try self.request(subject, try js_page_request(offset))
-        return js_read_page(response, "consumers", offset, js_read_name, js_release_name)
+        return js_read_page(response, "consumers", offset, js_read_name, js_release_name, js_name_string)
     }
 
     pub fn consumer_list(mut self, stream: String, offset: i64) -> Result[JsPage[ConsumerInfo], JsError] {
         let subject = try js_consumer_subject("LIST", stream, None)
         let response = try self.request(subject, try js_page_request(offset))
-        let page = try js_read_page(response, "consumers", offset, js_read_consumer_info_page, js_release_consumer)
+        let page = try js_read_page(response, "consumers", offset, js_read_consumer_info_page, js_release_consumer,
+            js_consumer_name)
         errdefer page.destroy()
         for i in 0..page.items.len() {
             if page.items.iter_get(i).stream_name != stream {

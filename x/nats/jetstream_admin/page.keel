@@ -12,12 +12,13 @@ pub struct JsPage[T] {
     pub limit: i64,
     pub items: Vec[T],
     pub missing: Vec[String],
+    consumed: i64,
     release_item: fn(T) -> void,
 }
 
 impl[T] JsPage[T] {
     pub fn next_offset(self) -> Option[i64] {
-        let next = self.offset + self.items.len() + self.missing.len()
+        let next = self.offset + self.consumed
         return if next < self.total { Some(next) } else { None }
     }
 
@@ -36,6 +37,9 @@ fn js_release_items[T](items: Vec[T], release: fn(T) -> void) -> void {
 fn js_release_name(_name: String) -> void {}
 fn js_release_stream(info: StreamInfo) -> void { info.destroy() }
 fn js_release_consumer(info: ConsumerInfo) -> void { info.destroy() }
+fn js_name_string(name: String) -> String { return name }
+fn js_stream_name(info: StreamInfo) -> String { return info.config.name }
+fn js_consumer_name(info: ConsumerInfo) -> String { return info.name }
 
 fn js_read_name(cursor: JsonCursor, _source: String, _path: String) -> Result[String, JsError] {
     let name = try js_string(cursor, "name", 255)
@@ -67,6 +71,7 @@ fn js_read_page_items[T](cursor: JsonCursor, source: String, path: String, items
 
 fn js_read_page[T](source: String, key: String, requested: i64,
     read: fn(JsonCursor, String, String) -> Result[T, JsError], release: fn(T) -> void,
+    name_of: fn(T) -> String,
 ) -> Result[JsPage[T], JsError] {
     let cursor = try js_response(source)
     let object = try JsObject.read(cursor)
@@ -75,6 +80,10 @@ fn js_read_page[T](source: String, key: String, requested: i64,
     errdefer js_release_items(items, release)
     let missing = try js_vec[String]()
     errdefer missing.destroy()
+    let names = Vec[String].try_owned_with_capacity(JS_ARRAY_LIMIT * 2) orelse {
+        return Err(JsError.OutOfMemory)
+    }
+    defer names.destroy()
     let mut total = -1
     let mut offset = -1
     let mut limit = -1
@@ -97,13 +106,30 @@ fn js_read_page[T](source: String, key: String, requested: i64,
     if total < 0 || offset < 0 || limit < 1 || !has_items {
         return Err(JsError.InvalidResponse("incomplete JetStream page"))
     }
+    for i in 0..items.len() {
+        let name = name_of(items.iter_get(i))
+        let mut seen = false
+        for j in 0..names.len() {
+            if names.iter_get(j) == name { seen = true }
+        }
+        if !seen { names.push(name) }
+    }
+    for i in 0..missing.len() {
+        let name = missing.iter_get(i)
+        let mut seen = false
+        for j in 0..names.len() {
+            if names.iter_get(j) == name { seen = true }
+        }
+        if !seen { names.push(name) }
+    }
     let expected = if requested > total { total } else { requested }
-    let scanned = items.len() + missing.len()
+    let scanned = names.len()
     if offset != expected || items.len() > limit || scanned > total - offset ||
         (scanned == 0 && offset < total) {
         return Err(JsError.InvalidResponse("inconsistent JetStream pagination"))
     }
     return Ok(JsPage[T] {
-        total: total, offset: offset, limit: limit, items: items, missing: missing, release_item: release,
+        total: total, offset: offset, limit: limit, items: items, missing: missing,
+        consumed: scanned, release_item: release,
     })
 }
