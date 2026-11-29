@@ -254,6 +254,10 @@ fn hpack_huffman_decode(raw: ByteBuffer, max_bytes: i64) -> Result[ByteBuffer, H
                     bits += 1
                 }
                 if symbol < 0 {
+                    if available >= 30 {
+                        output.destroy()
+                        return Err(HpackError.InvalidString)
+                    }
                     break
                 }
             }
@@ -404,7 +408,8 @@ impl HpackCursor {
         let mut shift = 0
         while shift < 63 {
             let byte = try self.read_byte()
-            value += ((byte & 127) as i64) << shift
+            let part = ((byte & 127) as i64) << shift
+            value = value.checked_add(part) orelse { return Err(HpackError.InvalidInteger) }
             if (byte & 128) == 0 { return Ok(value) }
             shift += 7
         }

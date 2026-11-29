@@ -801,6 +801,23 @@ fn check_hpack_decoding() -> void {
         "HPACK resize followed by indexed header",
     )
     resized.destroy()
+
+    for wire in ["5f8100", "5f84ffffffff"] {
+        let malformed = buffer(wire)
+        defer malformed.destroy()
+        require(match state.decode(malformed, 65536) {
+            Err(HpackError.InvalidString) => true,
+            _ => false,
+        }, "invalid Huffman padding or EOS",
+        )
+    }
+    let oversized = buffer("5fffffffffffffffffff7f")
+    defer oversized.destroy()
+    require(match state.decode(oversized, 65536) {
+        Err(HpackError.InvalidInteger) => true,
+        _ => false,
+    }, "HPACK string length overflow",
+    )
     state.destroy()
 }
 
