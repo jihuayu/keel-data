@@ -1,0 +1,195 @@
+//! Synchronous exchange RPCs and channel lifecycle.
+
+package x.amqp.exchange
+
+import std.bytes.{ByteBuffer}
+import x.amqp.tls.{AmqpTlsConfig, AmqpTlsError, AmqpTlsFrame, AmqpTlsSession}
+
+// Owns one AMQPS connection and at most one channel. Serialize calls on one
+// mutable owner. Call channel_open again after a broker closes the channel.
+pub struct ExchangeSession {
+    tls: AmqpTlsSession,
+    channel: Option[u16],
+}
+
+impl ExchangeSession {
+    pub fn connect(url: String, config: Option[AmqpTlsConfig]) -> Result[ExchangeSession, AmqpTlsError] {
+        let tls = try AmqpTlsSession.connect(url, config)
+        return Ok(ExchangeSession { tls: tls, channel: None })
+    }
+
+    pub fn is_open(self) -> bool { return self.tls.is_open() }
+    pub fn channel_id(self) -> Option[u16] { return self.channel }
+    pub fn heartbeat_secs(self) -> u16 { return self.tls.heartbeat_secs() }
+
+    pub fn channel_open(mut self, channel: u16) -> Result[void, AmqpTlsError] {
+        if !self.is_open() { return Err(AmqpTlsError.Closed) }
+        if self.channel != None || channel == 0 || channel > self.tls.channel_max() {
+            return Err(AmqpTlsError.Invalid("invalid or already open AMQP exchange channel"))
+        }
+        let data = try exchange_method(CHANNEL_CLASS, 10)
+        defer data.destroy()
+        try exchange_write(data, 0, 1) // Reserved empty short string.
+        try self.send(1, channel, data)
+        let frame = try self.reply(channel, false)
+        defer frame.destroy()
+        let size = frame.payload.len()
+        if !frame.is_method(CHANNEL_CLASS, 11) || size < 8 ||
+            exchange_word(frame.payload, 4, 4) != (size - 8) as u64 {
+            return Err(self.protocol_failure("invalid AMQP Channel.Open-Ok"))
+        }
+        self.channel = Some(channel)
+        return Ok(void)
+    }
+
+    pub fn channel_close(mut self) -> Result[void, AmqpTlsError] {
+        let channel = self.channel orelse { return Ok(void) }
+        let data = try exchange_method(CHANNEL_CLASS, 40)
+        defer data.destroy()
+        try exchange_write(data, 200, 2)
+        try exchange_write(data, 0, 5) // Empty reply text, class ID, and method ID.
+        try self.send(1, channel, data)
+        let frame = try self.reply(channel, true)
+        defer frame.destroy()
+        try self.check_close_ok(frame)
+        self.channel = None
+        return Ok(void)
+    }
+
+    pub fn close(mut self) -> Result[void, AmqpTlsError] {
+        self.channel_close() catch |e| {
+            self.tls.close() catch |_| {}
+            self.channel = None
+            return Err(e)
+        }
+        return self.tls.close()
+    }
+
+    pub fn destroy(mut self) -> void {
+        self.channel = None
+        self.tls.destroy()
+    }
+
+    // Send at the negotiated interval when the connection is idle.
+    pub fn heartbeat(mut self) -> Result[void, AmqpTlsError] {
+        if !self.is_open() { return Err(AmqpTlsError.Closed) }
+        if self.heartbeat_secs() == 0 { return Ok(void) }
+        let empty = try exchange_buffer(0)
+        defer empty.destroy()
+        return self.send(8, 0, empty)
+    }
+
+    pub fn declare(mut self, name: String, kind: ExchangeType, opts: ExchangeDeclareOpts) -> Result[void, AmqpTlsError] {
+        return self.rpc(ExchangeRequest.Declare(name, kind, opts))
+    }
+
+    pub fn delete(mut self, name: String, opts: ExchangeDeleteOpts) -> Result[void, AmqpTlsError] {
+        return self.rpc(ExchangeRequest.Delete(name, opts))
+    }
+
+    // Routes matching messages from source to destination.
+    pub fn bind(mut self, destination: String, source: String, routing_key: String,
+        opts: ExchangeBindOpts,
+    ) -> Result[void, AmqpTlsError] {
+        return self.rpc(ExchangeRequest.Bind(destination, source, routing_key, opts))
+    }
+
+    pub fn unbind(mut self, destination: String, source: String, routing_key: String,
+        opts: ExchangeBindOpts,
+    ) -> Result[void, AmqpTlsError] {
+        return self.rpc(ExchangeRequest.Unbind(destination, source, routing_key, opts))
+    }
+
+    // For nowait methods, success means the frame was sent. A broker error
+    // from that request can surface at the next reply, including channel_close.
+    fn rpc(mut self, request: ExchangeRequest) -> Result[void, AmqpTlsError] {
+        if !self.is_open() { return Err(AmqpTlsError.Closed) }
+        let channel = self.channel orelse { return Err(AmqpTlsError.ChannelClosed(0)) }
+        let data = try request.encode()
+        defer data.destroy()
+        try self.send(1, channel, data)
+        if request.nowait() { return Ok(void) }
+        let frame = try self.reply(channel, false)
+        defer frame.destroy()
+        request.validate_ok(channel, frame) catch |e| { self.destroy(); return Err(e) }
+        return Ok(void)
+    }
+
+    fn send(mut self, kind: i64, channel: u16, data: ByteBuffer) -> Result[void, AmqpTlsError] {
+        self.tls.send_frame(kind, channel, data) catch |e| {
+            if !self.is_open() { self.channel = None }
+            return Err(e)
+        }
+        return Ok(void)
+    }
+
+    fn channel_method(mut self, channel: u16) -> Result[AmqpTlsFrame, AmqpTlsError] {
+        while true {
+            let frame = self.tls.read_frame() catch |e| { self.destroy(); return Err(e) }
+            if frame.kind == 8 {
+                defer frame.destroy()
+                if self.heartbeat_secs() != 0 {
+                    self.send(8, 0, frame.payload) catch |e| { self.destroy(); return Err(e) }
+                }
+                continue
+            }
+            if frame.channel != channel || frame.kind != 1 {
+                frame.destroy()
+                return Err(self.protocol_failure("unexpected AMQP exchange channel frame"))
+            }
+            if self.channel == Some(channel) && frame.is_method(CHANNEL_CLASS, 20) {
+                defer frame.destroy()
+                self.ack_flow(frame) catch |e| { self.destroy(); return Err(e) }
+                continue
+            }
+            return Ok(frame)
+        }
+        return Err(AmqpTlsError.Closed)
+    }
+
+    fn ack_flow(mut self, frame: AmqpTlsFrame) -> Result[void, AmqpTlsError] {
+        let flag = frame.payload.at(4) orelse { return Err(AmqpTlsError.Protocol("missing AMQP Channel.Flow flag")) }
+        if frame.payload.len() != 5 || flag > 1 {
+            return Err(AmqpTlsError.Protocol("invalid AMQP Channel.Flow"))
+        }
+        let data = try exchange_method(CHANNEL_CLASS, 21)
+        defer data.destroy()
+        try exchange_write(data, flag as u64, 1)
+        return self.send(1, frame.channel, data)
+    }
+
+    fn reply(mut self, channel: u16, closing: bool) -> Result[AmqpTlsFrame, AmqpTlsError] {
+        let frame = try self.channel_method(channel)
+        if !frame.is_method(CHANNEL_CLASS, 40) { return Ok(frame) }
+        defer frame.destroy()
+        let error = self.ack_close(frame) catch |e| { self.destroy(); return Err(e) }
+        self.channel = None
+        if closing {
+            // Both sides sent Channel.Close. Consume our Close-Ok before reusing the ID.
+            let confirmation = try self.channel_method(channel)
+            defer confirmation.destroy()
+            try self.check_close_ok(confirmation)
+        }
+        return Err(error)
+    }
+
+    fn ack_close(mut self, frame: AmqpTlsFrame) -> Result[AmqpTlsError, AmqpTlsError] {
+        let error = try exchange_decode_channel_close(frame)
+        let data = try exchange_method(CHANNEL_CLASS, 41)
+        defer data.destroy()
+        try self.send(1, frame.channel, data)
+        return Ok(error)
+    }
+
+    fn check_close_ok(mut self, frame: AmqpTlsFrame) -> Result[void, AmqpTlsError] {
+        if !frame.is_method(CHANNEL_CLASS, 41) || frame.payload.len() != 4 {
+            return Err(self.protocol_failure("invalid AMQP Channel.Close-Ok"))
+        }
+        return Ok(void)
+    }
+
+    fn protocol_failure(mut self, message: String) -> AmqpTlsError {
+        self.destroy()
+        return AmqpTlsError.Protocol(message)
+    }
+}
