@@ -382,14 +382,14 @@ impl SchemaQuery {
         if next.kind == SqlTokenKind.Symbol && next.text != "," && next.text != ";" { return Ok(false) }
         let name = self.tokens.result_identifier(token)
         let key = if self.schema.dialect == SqlSchemaDialect.Generic {
-            to_lower(name)
+            if token.kind == SqlTokenKind.Word { to_lower(name) } else { name }
         } else {
             self.schema.dialect.column_key(name)
         }
         let mut found = false
         for entry in self.output {
             let column_key = if self.schema.dialect == SqlSchemaDialect.Generic {
-                to_lower(entry.column.name)
+                if entry.unquoted_alias { to_lower(entry.column.name) } else { entry.column.name }
             } else {
                 self.schema.dialect.column_key(entry.column.name)
             }
