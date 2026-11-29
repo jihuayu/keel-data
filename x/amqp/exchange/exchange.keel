@@ -3,6 +3,7 @@
 package x.amqp.exchange
 
 import fields
+import wire
 
 import std.bytes.{ByteBuffer}
 import std.text.scan.{byte_len}
