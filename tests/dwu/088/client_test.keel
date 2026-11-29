@@ -5,6 +5,8 @@ import x.amqp.tls.{AmqpTlsConfig, AmqpTlsError, AmqpTlsSession}
 import std.bytes.{ByteBuffer}
 import std.encoding.{hex_decode}
 import std.fmt.{fmt_i64}
+import std.fs.{OsFs}
+import std.io.{Reactor}
 import std.net.{NetErr, TcpListener}
 import std.sync.{Channel}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
@@ -12,6 +14,10 @@ import std.tls.{TlsErr, TlsServerConfig, TlsStream, backend_available}
 
 extern "c" fn keel_net_egress_push_allowlist(policy: *mut EgressPolicy, entries: usize, count: usize) -> bool
 extern "c" fn keel_net_egress_pop(policy: *mut EgressPolicy) -> void
+extern "c" fn mkfifo(path: String, mode: u32) -> i32
+extern "c" fn open(path: String, flags: i32) -> i32
+extern "c" fn close(fd: i32) -> i32
+extern "c" fn unlink(path: String) -> i32
 
 // Runtime storage for keel_net_egress_policy_t from rt_net_public.h.
 @repr(.c)
@@ -445,11 +451,57 @@ fn verify_connect_egress() -> void {
     }
 }
 
+fn verify_blocked_ca_deadline(mgr: TaskMgr) -> void {
+    let root = "tests/dwu/088"
+    let fs = OsFs.open(root) catch |_| { return fail[void]("open CA fixture directory root") }
+    defer fs.destroy()
+    let dir = fs.temp_dir() catch |_| { return fail[void]("create CA fixture directory") }
+    defer { fs.remove(dir) catch |_| { fail[void]("remove CA fixture directory") } }
+    let fifo = root ++ "/" ++ dir ++ "/ca.pem"
+    assert_eq(unsafe { mkfifo(fifo, 384) }, 0) // Owner read and write.
+    defer { assert_eq(unsafe { unlink(fifo) }, 0) }
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| { return fail[void]("bind CA test listener") }
+    defer listener.close()
+    let url = "amqps://127.0.0.1:" ++ fmt_i64(listener.port)
+    // Hold both ends open with no data so OpenSSL blocks in the CA read.
+    let keeper = unsafe { open(fifo, 2) } // O_RDWR
+    assert_msg(keeper >= 0, "hold CA FIFO open")
+    let timer = Reactor.create()
+    defer timer.destroy()
+    let scope = TaskScope.create(mgr, deadline())
+    defer scope.destroy()
+    scope.spawn(move || {
+        defer { assert_eq(unsafe { close(keeper) }, 0) }
+        timer.sleep_ns(2500000000) catch |_| { fail[void]("delay CA FIFO EOF") }
+    }) catch |_| {
+        let _ = unsafe { close(keeper) }
+        return fail[void]("spawn CA FIFO keeper")
+    }
+    let connect_deadline = monotonic_now_ns() + 500000000
+    let config = AmqpTlsConfig.create(fifo).with_deadline_ns(connect_deadline as u64)
+    match BindingClient.connect(url, Some(config), 7, 0) {
+        Err(AmqpTlsError.Tls(TlsErr.TimedOut)) => {},
+        Ok(client) => { client.destroy(); fail[void]("empty CA FIFO connected") },
+        Err(_) => { fail[void]("blocked CA load returned the wrong error") },
+    }
+    let finished = monotonic_now_ns()
+    assert_msg(finished >= connect_deadline && finished < connect_deadline + 1000000000,
+        "connect returned before the blocked CA load finished")
+    let mut peer = listener.accept() catch |_| { return fail[void]("accept CA test connection") }
+    defer peer.close()
+    let eof = peer.recv_owned_bytes(1) catch |_| { return fail[void]("read CA test connection") }
+    defer eof.destroy()
+    assert_msg(eof.is_empty(), "timed-out CA load disconnected its peer")
+    assert_msg(monotonic_now_ns() < connect_deadline + 1000000000, "peer disconnected while the CA load was still blocked")
+    assert_msg(scope.join() == 0, "CA FIFO keeper released")
+}
+
 fn main() -> i64 {
     assert_msg(backend_available(), "OpenSSL 3 backend available for the AMQPS fixture")
     verify_connect_egress()
     let mgr = TaskMgr.isolated(1, 1)
     defer mgr.destroy()
+    verify_blocked_ca_deadline(mgr)
     let ready = Channel.create(1)
     defer ready.destroy()
     for mode in SUCCESS..(STALLED_CONNECT + 1) {

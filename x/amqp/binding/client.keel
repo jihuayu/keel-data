@@ -4,8 +4,10 @@ package x.amqp.binding
 
 import fields
 import wire
+import session
+import tls_setup
 import x.amqp.tls.{AmqpTlsConfig, AmqpTlsError, AmqpTlsFrame, AmqpTlsSession}
-import std.bytes.{ByteBuffer, BytesErr}
+import std.bytes.{ByteBuffer}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns, with_cancel_shield, worker_index}
 import std.tls.{TlsErr}
 
@@ -47,37 +49,13 @@ const I64_MAX: i64 = 9223372036854775807
 pub const BINDING_OPERATION_TIMEOUT_MS: i64 = 30000
 
 struct BindingClientState {
-    session: AmqpTlsSession,
+    session: BindingSession,
     channel: u16,
     active: bool,
 }
 
 struct BindingOperationOutcome[T] {
     result: Result[T, AmqpTlsError],
-}
-
-struct BindingOperationSlot[T] {
-    storage: ByteBuffer,
-}
-
-impl[T] BindingOperationSlot[T] {
-    fn create(value: T) -> Result[BindingOperationSlot[T], AmqpTlsError] {
-        let slot = BindingOperationSlot[T] { storage: try binding_buffer(sizeof[T]()) }
-        slot.set(value)
-        return Ok(slot)
-    }
-
-    fn get(self) -> T {
-        let address = unsafe { self.storage.as_mut_ptr() as *mut T }
-        return unsafe { *address }
-    }
-
-    fn set(self, value: T) -> void {
-        let address = unsafe { self.storage.as_mut_ptr() as *mut T }
-        unsafe { *address = value }
-    }
-
-    fn destroy(self) -> void { self.storage.destroy() }
 }
 
 // Owns an AMQPS session and uses one channel for binding RPCs. Supply a session
@@ -88,8 +66,8 @@ pub struct BindingClient {
 }
 
 impl BindingClient {
-    // The TLS config deadline bounds the TLS and AMQP handshakes and channel
-    // setup. The binding deadline applies to channel setup and later RPCs.
+    // The TLS config deadline bounds the TCP dial, TLS setup, AMQP handshake
+    // and channel setup. The binding deadline applies to channel setup and later RPCs.
     pub fn connect(url: String, config: Option[AmqpTlsConfig], channel: u16,
         binding_deadline_ns: u64,
     ) -> Result[BindingClient, AmqpTlsError] {
@@ -104,10 +82,15 @@ impl BindingClient {
 
         let connect_deadline = binding_clamp_deadline(configured_ns)
         if monotonic_now_ns() >= connect_deadline { return Err(AmqpTlsError.Tls(TlsErr.TimedOut)) }
-        let session = try binding_on_caller(connect_deadline, || { return AmqpTlsSession.connect(url, config) })
+        let session = try binding_on_caller(connect_deadline, || {
+            return binding_connect_session(url, config, connect_deadline)
+        })
         let binding_deadline = binding_deadline_from_u64(binding_deadline_ns)
         let open_deadline = if connect_deadline < binding_deadline { connect_deadline } else { binding_deadline }
-        let mut client = try BindingClient.open_with_deadline(move session, channel, open_deadline as u64)
+        let transport = BindingSession {
+            shared: None, direct: Some(session), heartbeat_secs: session.heartbeat_secs,
+        }
+        let mut client = try BindingClient.open_session(move transport, channel, open_deadline)
         if monotonic_now_ns() >= connect_deadline {
             client.destroy()
             return Err(AmqpTlsError.Tls(TlsErr.TimedOut))
@@ -141,7 +124,13 @@ impl BindingClient {
     pub fn open_with_deadline(move session: AmqpTlsSession, channel: u16,
         deadline_ns: u64,
     ) -> Result[BindingClient, AmqpTlsError] {
-        let deadline = binding_deadline_from_u64(deadline_ns)
+        let transport = BindingSession {
+            shared: Some(session), direct: None, heartbeat_secs: session.heartbeat_secs(),
+        }
+        return BindingClient.open_session(move transport, channel, binding_deadline_from_u64(deadline_ns))
+    }
+
+    fn open_session(move session: BindingSession, channel: u16, deadline: i64) -> Result[BindingClient, AmqpTlsError] {
         let state = binding_buffer(sizeof[BindingClientState]()) catch |e| {
             let mut owned_session = move session
             owned_session.destroy()
@@ -168,7 +157,7 @@ impl BindingClient {
 
     pub fn heartbeat_secs(self) -> u16 {
         let state = binding_state_load(self.state)
-        return state.session.heartbeat_secs()
+        return state.session.heartbeat_secs
     }
 
     // Use at the negotiated heartbeat interval when the connection is idle.
@@ -379,7 +368,7 @@ impl BindingClientState {
     }
 
     fn remote_channel_close(mut self, frame: AmqpTlsFrame) -> Result[AmqpTlsError, AmqpTlsError] {
-        let broker = try decode_channel_close(frame)
+        let broker = try decode_broker_close(frame, "Channel.Close")
         let ack = try binding_method(CHANNEL_CLASS, CHANNEL_CLOSE_OK)
         defer ack.destroy()
         try self.session.send_frame(1, frame.channel, ack)
@@ -493,25 +482,4 @@ fn binding_deadline_result[T](move result: Result[T, AmqpTlsError],
         }
         return Err(e)
     })
-}
-
-fn decode_channel_close(frame: AmqpTlsFrame) -> Result[AmqpTlsError, AmqpTlsError] {
-    let payload = frame.payload
-    if payload.len() < 11 { return Err(AmqpTlsError.Protocol("truncated AMQP Channel.Close")) }
-    let text_size = binding_word(payload, 6, 1) as i64
-    let text_end = 7 + text_size
-    if payload.len() != text_end + 4 { return Err(AmqpTlsError.Protocol("invalid AMQP Channel.Close length")) }
-    let text_bytes = payload.slice_owned(7, text_end) catch |e| { return Err(binding_bytes_error(e)) }
-    defer text_bytes.destroy()
-    let text = text_bytes.to_str() catch |e| {
-        if e == BytesErr.InvalidText { return Err(AmqpTlsError.Protocol("invalid AMQP Channel.Close text")) }
-        return Err(binding_bytes_error(e))
-    }
-    return Ok(AmqpTlsError.Broker(
-        frame.channel,
-        binding_word(payload, 4, 2) as u16,
-        text,
-        binding_word(payload, text_end, 2) as u16,
-        binding_word(payload, text_end + 2, 2) as u16,
-    ))
 }

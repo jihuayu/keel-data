@@ -2,6 +2,7 @@
 
 package x.amqp.binding
 
+import fields
 import x.amqp.tls.{AmqpTlsError, AmqpTlsFrame}
 import std.bytes.{ByteBuffer, Bytes, BytesErr}
 import std.text.scan.{byte_len}
@@ -129,4 +130,25 @@ fn binding_text(out: ByteBuffer, text: String) -> Result[void, AmqpTlsError] {
 fn binding_shortstr(out: ByteBuffer, text: String) -> Result[void, AmqpTlsError] {
     try binding_write(out, byte_len(text) as u64, 1)
     return binding_text(out, text)
+}
+
+fn decode_broker_close(frame: AmqpTlsFrame, method: String) -> Result[AmqpTlsError, AmqpTlsError] {
+    let payload = frame.payload
+    if payload.len() < 11 { return Err(AmqpTlsError.Protocol("truncated AMQP " ++ method)) }
+    let text_size = binding_word(payload, 6, 1) as i64
+    let text_end = 7 + text_size
+    if payload.len() != text_end + 4 { return Err(AmqpTlsError.Protocol("invalid AMQP " ++ method ++ " length")) }
+    let text_bytes = payload.slice_owned(7, text_end) catch |e| { return Err(binding_bytes_error(e)) }
+    defer text_bytes.destroy()
+    let text = text_bytes.to_str() catch |e| {
+        if e == BytesErr.InvalidText { return Err(AmqpTlsError.Protocol("invalid AMQP " ++ method ++ " text")) }
+        return Err(binding_bytes_error(e))
+    }
+    return Ok(AmqpTlsError.Broker(
+        frame.channel,
+        binding_word(payload, 4, 2) as u16,
+        text,
+        binding_word(payload, text_end, 2) as u16,
+        binding_word(payload, text_end + 2, 2) as u16,
+    ))
 }
