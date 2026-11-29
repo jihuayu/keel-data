@@ -2,6 +2,9 @@
 
 package x.obs
 
+import latency_histogram
+import hyperloglog
+
 import x.sql.{SqlHook, SqlExecStart, SqlExecEnd, SqlPoolDepth, SqlPoolAcquire, SqlPoolWait, SqlPoolRecycle,
     SqlErrorEvent, SqlRecycleReason, RecycleAction}
 import std.collections.{Vec}
@@ -26,8 +29,12 @@ pub struct PoolMetricSnapshot {
     pub slow_query_count: i64,
 }
 
-pub fn pool_wait_bucket_limits_ns() -> [8]i64 {
+@no_alloc pub fn pool_wait_bucket_limits_ns() -> [8]i64 {
     return [100000, 1000000, 5000000, 10000000, 50000000, 100000000, 1000000000, 9223372036854775807]
+}
+
+@no_alloc fn obs_threshold_ns(ms: i64) -> i64 {
+    return if ms <= 0 { 0 } else { ms.saturating_mul(1000000) }
 }
 
 struct ObservedPoolDepth {
@@ -44,6 +51,44 @@ pub struct PoolMetrics {
     totals: Vec[PoolMetricSnapshot],
     pools: Vec[ObservedPoolDepth],
     slow_threshold_ns: i64,
+}
+
+pub struct PoolMetricSketches {
+    pub wait_latency_us: LatencyHistogram,
+    pub distinct_values: HyperLogLog,
+}
+
+impl PoolMetricSketches {
+    @no_alloc pub fn create() -> PoolMetricSketches {
+        return PoolMetricSketches {
+            wait_latency_us: LatencyHistogram.create(),
+            distinct_values: HyperLogLog.create(),
+        }
+    }
+
+    // Pool wait durations are reported in nanoseconds. Fractional
+    // microseconds round up to 1 us before entering the histogram.
+    @no_alloc pub fn observe_wait_ns(mut self, value_ns: i64) -> void {
+        self.wait_latency_us.observe_ns(value_ns)
+    }
+
+    @no_alloc pub fn observe_distinct_u64(mut self, value: u64) -> void {
+        self.distinct_values.observe_u64(value)
+    }
+
+    pub fn observe_distinct_str(mut self, value: String) -> void {
+        self.distinct_values.observe_str(value)
+    }
+
+    @no_alloc pub fn merge(mut self, other: PoolMetricSketches) -> void {
+        self.wait_latency_us.merge(other.wait_latency_us)
+        self.distinct_values.merge(other.distinct_values)
+    }
+}
+
+pub struct PoolMetricWaitUpdate {
+    pub total: PoolMetricSnapshot,
+    pub sketches: PoolMetricSketches,
 }
 
 impl PoolMetrics {
@@ -109,7 +154,7 @@ impl PoolMetrics {
     }
 }
 
-fn metrics_add_wait(mut total: PoolMetricSnapshot, nanos: i64) -> PoolMetricSnapshot {
+@no_alloc fn metrics_add_wait(mut total: PoolMetricSnapshot, nanos: i64) -> PoolMetricSnapshot {
     let duration = if nanos < 0 { 0 } else { nanos }
     let limits = pool_wait_bucket_limits_ns()
     let mut bucket = 0
@@ -119,6 +164,14 @@ fn metrics_add_wait(mut total: PoolMetricSnapshot, nanos: i64) -> PoolMetricSnap
     total.wait_duration_total_ns = total.wait_duration_total_ns.saturating_add(duration)
     if duration > total.wait_duration_max_ns { total.wait_duration_max_ns = duration }
     return total
+}
+
+// Opt-in path for callers that own a sketch bundle. The legacy aggregate is
+// updated exactly once and the same duration is recorded in the histogram.
+@no_alloc pub fn metrics_add_wait_with_sketch(mut total: PoolMetricSnapshot, nanos: i64,
+    mut sketches: PoolMetricSketches) -> PoolMetricWaitUpdate {
+    sketches.observe_wait_ns(nanos)
+    return PoolMetricWaitUpdate { total: metrics_add_wait(total, nanos), sketches: sketches }
 }
 
 impl SqlHook for PoolMetrics {

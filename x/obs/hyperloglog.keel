@@ -2,8 +2,9 @@
 
 package x.obs
 
-import std.math.{log}
 import std.text.{byte_at}
+
+extern "c" fn log(value: f64) -> f64
 
 const HLL_PRECISION: i64 = 12
 const HLL_REGISTERS: i64 = 4096
