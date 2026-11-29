@@ -156,9 +156,16 @@ fn sqlite_batch_configure(batch: i64, schema: Schema) -> Result[void, SqliteErro
         let nullable: i32 = if field.nullable { 1 } else { 0 }
         let status = unsafe { keel_sqlite_batch_field(batch, i, kind, nullable,
             field.name, byte_len(field.name), decimal.precision, decimal.scale) }
-        if status != 0 { return Err(sqlite_error(SqliteErrorKind.Mismatch, 20, "invalid SQLite batch schema")) }
+        if status != 0 { return Err(sqlite_batch_field_error(status)) }
     }
     return Ok(void)
+}
+
+fn sqlite_batch_field_error(status: i32) -> SqliteError {
+    if status == 7 {
+        return sqlite_error(SqliteErrorKind.OutOfMemory, 7, "SQLite batch schema allocation failed")
+    }
+    return sqlite_error(SqliteErrorKind.Mismatch, 20, "invalid SQLite batch schema")
 }
 
 fn sqlite_columnar_error(error: ColumnarError) -> SqliteError {
