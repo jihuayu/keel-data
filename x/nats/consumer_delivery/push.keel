@@ -165,7 +165,7 @@ struct PushControl {
     closed: bool,
     failure: Option[DeliveryError],
     expected_consumer_seq: i64,
-    expected_stream_seq: i64,
+    last_stream_seq: i64,
     last_activity_ns: i64,
 }
 
@@ -238,7 +238,7 @@ pub fn subscribe_push(mut client: DeliveryClient, subject: String,
             closed: false,
             failure: None,
             expected_consumer_seq: options.start_consumer_seq,
-            expected_stream_seq: options.start_stream_seq,
+            last_stream_seq: if options.start_stream_seq > 0 { options.start_stream_seq - 1 } else { 0 },
             last_activity_ns: monotonic_now_ns(),
         }),
     })
@@ -299,12 +299,7 @@ impl PushSubscription {
                                 self.fail(error)
                                 return Err(error)
                             }
-                            let last_stream = delivery_last_stream(block) catch |error| {
-                                message.destroy()
-                                self.fail(error)
-                                return Err(error)
-                            }
-                            let gap = self.heartbeat_gap(last_consumer, last_stream)
+                            let gap = self.heartbeat_gap(last_consumer)
                             if let Some(sequence_error) = gap {
                                 message.destroy()
                                 self.fail(sequence_error)
@@ -408,33 +403,16 @@ impl PushSubscription {
         self.client.retire(self.sid)
     }
 
-    fn heartbeat_gap(mut self, last_consumer: Option[i64],
-        last_stream: Option[i64],
-    ) -> Option[DeliveryError] {
+    fn heartbeat_gap(mut self, last_consumer: Option[i64]) -> Option[DeliveryError] {
         let mut control = push_control(self)
-        if last_consumer != None {
-            let last = last_consumer orelse 0
-            if control.expected_consumer_seq > 0 && last >= control.expected_consumer_seq {
-                let expected = control.expected_consumer_seq
-                push_set_control(self, control)
-                return Some(DeliveryError.SequenceGap(expected, last + 1))
-            }
-            if control.expected_consumer_seq == 0 && last > 0 {
-                control.expected_consumer_seq = last.saturating_add(1)
-            }
+        let last = last_consumer orelse { return None }
+        if control.expected_consumer_seq > 0 && last >= control.expected_consumer_seq {
+            return Some(DeliveryError.SequenceGap(control.expected_consumer_seq, last.saturating_add(1)))
         }
-        if last_stream != None {
-            let last = last_stream orelse 0
-            if control.expected_stream_seq > 0 && last >= control.expected_stream_seq {
-                let expected = control.expected_stream_seq
-                push_set_control(self, control)
-                return Some(DeliveryError.SequenceGap(expected, last + 1))
-            }
-            if control.expected_stream_seq == 0 && last > 0 {
-                control.expected_stream_seq = last.saturating_add(1)
-            }
+        if control.expected_consumer_seq == 0 && last > 0 {
+            control.expected_consumer_seq = last.saturating_add(1)
+            push_set_control(self, control)
         }
-        push_set_control(self, control)
         return None
     }
 
@@ -460,9 +438,6 @@ impl PushSubscription {
             if control.expected_consumer_seq > 0 {
                 control.expected_consumer_seq = control.expected_consumer_seq.saturating_add(1)
             }
-            if control.expected_stream_seq > 0 {
-                control.expected_stream_seq = control.expected_stream_seq.saturating_add(1)
-            }
             push_set_control(self, control)
             return None
         }
@@ -476,14 +451,11 @@ impl PushSubscription {
             push_set_control(self, control)
             return Some(DeliveryError.SequenceGap(expected, value.consumer_seq))
         }
-        if control.expected_stream_seq > 0 &&
-            value.stream_seq != control.expected_stream_seq {
-            let expected = control.expected_stream_seq
-            push_set_control(self, control)
-            return Some(DeliveryError.SequenceGap(expected, value.stream_seq))
+        if value.stream_seq <= control.last_stream_seq {
+            return Some(DeliveryError.SequenceGap(control.last_stream_seq.saturating_add(1), value.stream_seq))
         }
         control.expected_consumer_seq = value.consumer_seq.saturating_add(1)
-        control.expected_stream_seq = value.stream_seq.saturating_add(1)
+        control.last_stream_seq = value.stream_seq
         push_set_control(self, control)
         return None
     }

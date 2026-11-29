@@ -25,7 +25,7 @@ const PUSH_SUBJECT: String = "deliver.worker"
 const FC_REPLY: String = "_INBOX.flowcontrol"
 const STALLED_REPLY: String = "_INBOX.stalled"
 const ACK_ONE: String = "$JS.ACK.ORDERS.worker.1.10.1.1700000000000000000.8"
-const ACK_TWO: String = "$JS.ACK.ORDERS.worker.2.11.2.1700000000000000001.7"
+const ACK_TWO: String = "$JS.ACK.ORDERS.worker.2.12.2.1700000000000000001.7"
 const ACK_FOUR: String = "$JS.ACK.ORDERS.worker.4.13.4.1700000000000000003.5"
 const ACK_COUNT_TWO: String = "$JS.ACK.ORDERS.worker.2.21.2.1700000000000000004.6"
 const ACK_COUNT_THREE: String = "$JS.ACK.ORDERS.worker.3.22.3.1700000000000000005.5"
@@ -494,8 +494,8 @@ fn test_ordered() -> void {
         require(false, "ordered second metadata")
         return
     }
-    require(second_meta.consumer_seq == 2 && second_meta.stream_seq == 11,
-        "ordered second delivery",
+    require(second_meta.consumer_seq == 2 && second_meta.stream_seq == 12,
+        "ordered filtered stream sequence jump",
     )
     second.destroy()
     match subscription.next() {
