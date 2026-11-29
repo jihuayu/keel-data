@@ -117,7 +117,7 @@ static void check_negative(void) {
 #define REJECT(change, count, error) do { \
     setup(&f); \
     change; \
-    assert(keel_col_import_checked(&f.schema, &f.array, f.capacities, count) == (error)); \
+    assert(keel_col_import_checked(&f.schema, &f.array, f.capacities, count, 1, 1) == (error)); \
     assert_pending(&f); \
     f.schema.release(&f.schema); \
     f.array.release(&f.array); \
@@ -173,7 +173,7 @@ static void check_negative(void) {
 #undef REJECT
 
     setup(&f);
-    assert(keel_col_import_checked(&f.schema, &f.array, NULL, 5) == COL_ARROW);
+    assert(keel_col_import_checked(&f.schema, &f.array, NULL, 5, 1, 1) == COL_ARROW);
     assert_pending(&f);
     f.schema.release(&f.schema);
     f.array.release(&f.array);
@@ -195,12 +195,43 @@ static void check_truncated_bitmap(void) {
     f.column_buffers[0] = bitmap;
     f.column_buffers[1] = values;
 
-    assert(keel_col_import(&f.schema, &f.array, capacities, 3) == COL_BITMAP);
+    assert(keel_col_import(&f.schema, &f.array, capacities, 3, 1, 1) == COL_BITMAP);
     assert_pending(&f);
     f.schema.release(&f.schema);
     f.array.release(&f.array);
     assert_released(&f);
     puts("columnar C truncated validity bitmap PASS");
+}
+
+static void check_child_bounds(void) {
+    Foreign f;
+    setup(&f);
+    struct ArrowSchema second_field = f.field;
+    second_field.format = "?";
+    struct ArrowSchema *fields[] = {&f.field, &second_field};
+    struct ArrowArray *columns[] = {&f.column, &f.column};
+    const int64_t capacities[] = {0, 1, sizeof(f.views), sizeof(payload) - 1, sizeof(int64_t),
+                                     1, sizeof(f.views), sizeof(payload) - 1, sizeof(int64_t)};
+    f.schema.n_children = f.array.n_children = 2;
+
+    // Both tables and the capacities describe just the first child.
+    assert(keel_col_import_checked(&f.schema, &f.array, capacities, 5, 1, 1) == COL_ARROW);
+    // Enough capacities for both children, but only one table has two slots.
+    f.schema.children = fields;
+    assert(keel_col_import_checked(&f.schema, &f.array, capacities, 9, 2, 1) == COL_ARROW);
+    f.schema.children = f.fields;
+    f.array.children = columns;
+    assert(keel_col_import_checked(&f.schema, &f.array, capacities, 9, 1, 2) == COL_ARROW);
+    // The first view exhausts the capacities. Reject the missing bounds
+    // before inspecting the second field (which would return COL_TYPE).
+    f.schema.children = fields;
+    assert(keel_col_import_checked(&f.schema, &f.array, capacities, 5, 2, 2) == COL_ARROW);
+
+    assert_pending(&f);
+    f.schema.release(&f.schema);
+    f.array.release(&f.array);
+    assert_released(&f);
+    puts("columnar C child table and capacity bounds PASS");
 }
 
 static void check_moves(void) {
@@ -213,7 +244,7 @@ static void check_moves(void) {
     f.validity = 6;
     f.views[2] = f.views[1];
 
-    int64_t batch = keel_col_import_checked(&f.schema, &f.array, f.capacities, 5);
+    int64_t batch = keel_col_import_checked(&f.schema, &f.array, f.capacities, 5, 1, 1);
     assert(batch > 0);
     assert(!f.schema.release && !f.array.release);
     assert(f.releases.schema == 1 && f.releases.field == 1 && f.releases.array == 0);
@@ -273,7 +304,7 @@ static void check_moves(void) {
     const uint8_t padded_bitmap[] = {3, 0};
     f.column_buffers[0] = padded_bitmap;
     f.capacities[1] = sizeof(padded_bitmap);
-    batch = keel_col_import_checked(&f.schema, &f.array, f.capacities, 5);
+    batch = keel_col_import_checked(&f.schema, &f.array, f.capacities, 5, 1, 1);
     assert(batch > 0);
     keel_col_destroy(batch);
     assert_released(&f);
@@ -287,7 +318,7 @@ static void check_oom(void) {
         assert(budget < 16);
         setup(&f);
         allocations_left = budget;
-        batch = keel_col_import(&f.schema, &f.array, f.capacities, 5);
+        batch = keel_col_import(&f.schema, &f.array, f.capacities, 5, 1, 1);
         if (batch > 0) break;
         assert(batch == COL_OOM && live_bytes == 0);
         assert_pending(&f);
@@ -329,6 +360,7 @@ static void check_oom(void) {
 int main(void) {
     check_negative();
     check_truncated_bitmap();
+    check_child_bounds();
     check_moves();
     check_oom();
     return 0;

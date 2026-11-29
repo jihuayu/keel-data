@@ -38,11 +38,14 @@ struct ArrowArray {
 
 int64_t keel_col_export(int64_t batch, struct ArrowSchema *schema, struct ArrowArray *array);
 // Both validated imports take the actual byte capacity of each buffer in
-// order, starting with the root. A NULL buffer has capacity zero.
+// order, starting with the root. A NULL buffer has capacity zero. Supply the
+// actual slot counts of the root schema and array child tables independently.
 int64_t keel_col_import(struct ArrowSchema *schema, struct ArrowArray *array,
-                        const int64_t *sizes, int64_t n_sizes);
+                        const int64_t *sizes, int64_t n_sizes,
+                        int64_t schema_children_len, int64_t array_children_len);
 int64_t keel_col_import_checked(struct ArrowSchema *schema, struct ArrowArray *array,
-                                const int64_t *sizes, int64_t n_sizes);
+                                const int64_t *sizes, int64_t n_sizes,
+                                int64_t schema_children_len, int64_t array_children_len);
 // For producers that guarantee readable tables and buffers of the declared sizes.
 int64_t keel_col_import_trusted(struct ArrowSchema *schema, struct ArrowArray *array);
 

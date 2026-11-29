@@ -158,11 +158,11 @@ int64_t keel_col_export(int64_t handle, struct ArrowSchema *schema, struct Arrow
     return status;
 }
 
-// The table lengths and C strings are part of the C Data producer contract.
-// Independently supplied capacities let us check data buffers before reading.
+// Actual child-table lengths and buffer capacities supplied by the caller.
 typedef struct {
     const int64_t *next;
     int64_t remaining;
+    int64_t schema_children_len, array_children_len;
 } Bounds;
 
 static bool address_ok(const void *address, int64_t count, size_t width, size_t align) {
@@ -299,6 +299,10 @@ static int64_t import_batch(struct ArrowSchema *schema, struct ArrowArray *array
         !col_fits(array->n_children, sizeof(Column))) return COL_ARROW;
     const int64_t *sizes;
     if (!take_bounds(bounds, 1, &sizes)) return COL_ARROW;
+    // Every supported child needs at least a validity and a values slot.
+    if (bounds && (schema->n_children > bounds->schema_children_len ||
+                   array->n_children > bounds->array_children_len ||
+                   array->n_children > bounds->remaining / 2)) return COL_ARROW;
     int64_t status = check_validity(array, sizes);
     if (status) return status;
     if (array->null_count > 0) return COL_BITMAP;
@@ -320,6 +324,10 @@ static int64_t import_batch(struct ArrowSchema *schema, struct ArrowArray *array
     storage->release_foreign = release_import;
     batch->offset = array->offset;
     for (int64_t i = 0; i < array->n_children; ++i) {
+        if (bounds && bounds->remaining < 2) {
+            status = COL_ARROW;
+            break;
+        }
         status = import_column(&storage->columns[i], schema->children[i], array->children[i], end, bounds);
         if (status) break;
     }
@@ -342,15 +350,17 @@ int64_t keel_col_import_trusted(struct ArrowSchema *schema, struct ArrowArray *a
 }
 
 int64_t keel_col_import_checked(struct ArrowSchema *schema, struct ArrowArray *array,
-                                const int64_t *sizes, int64_t n_sizes) {
+                                const int64_t *sizes, int64_t n_sizes,
+                                int64_t schema_children_len, int64_t array_children_len) {
     if (n_sizes < 1 || !address_ok(sizes, n_sizes, sizeof(int64_t), _Alignof(int64_t))) return COL_ARROW;
-    Bounds bounds = {sizes, n_sizes};
+    Bounds bounds = {sizes, n_sizes, schema_children_len, array_children_len};
     return import_batch(schema, array, &bounds);
 }
 
 int64_t keel_col_import(struct ArrowSchema *schema, struct ArrowArray *array,
-                        const int64_t *sizes, int64_t n_sizes) {
-    return keel_col_import_checked(schema, array, sizes, n_sizes);
+                        const int64_t *sizes, int64_t n_sizes,
+                        int64_t schema_children_len, int64_t array_children_len) {
+    return keel_col_import_checked(schema, array, sizes, n_sizes, schema_children_len, array_children_len);
 }
 
 typedef struct {

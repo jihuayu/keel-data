@@ -446,7 +446,7 @@ pub struct ArrowArray {
 
 extern "c" fn keel_col_export(batch: i64, schema: *mut ArrowSchema, array: *mut ArrowArray) -> i64
 extern "c" fn keel_col_import(schema: *mut ArrowSchema, array: *mut ArrowArray,
-    sizes: *mut i64, n_sizes: i64) -> i64
+    sizes: *mut i64, n_sizes: i64, schema_children_len: i64, array_children_len: i64) -> i64
 extern "c" fn keel_col_import_trusted(schema: *mut ArrowSchema, array: *mut ArrowArray) -> i64
 extern "c" fn keel_col_pair_create() -> i64
 extern "c" fn keel_col_pair_schema(handle: i64) -> *mut ArrowSchema
@@ -467,16 +467,17 @@ pub fn export_batch(batch: RecordBatch, schema: *mut ArrowSchema, array: *mut Ar
 // On error, both descriptors still belong to the caller. Supply readable
 // descriptors, pointer tables and strings, and actual buffer capacities in
 // bytes (zero for NULL), starting with root validity and then each child's
-// buffers in order, including the variadic lengths buffer.
+// buffers in order, including the variadic lengths buffer. Supply the actual
+// slot counts of the root schema and array child tables independently.
 pub fn import_batch(schema: *mut ArrowSchema, array: *mut ArrowArray, sizes: *mut i64,
-    n_sizes: i64) -> Result[RecordBatch, ColumnarError] {
-    return col_batch(unsafe { keel_col_import(schema, array, sizes, n_sizes) })
+    n_sizes: i64, schema_children_len: i64, array_children_len: i64) -> Result[RecordBatch, ColumnarError] {
+    return col_batch(unsafe { keel_col_import(schema, array, sizes, n_sizes, schema_children_len, array_children_len) })
 }
 
 // Equivalent to import_batch.
 pub fn import_batch_checked(schema: *mut ArrowSchema, array: *mut ArrowArray, sizes: *mut i64,
-    n_sizes: i64) -> Result[RecordBatch, ColumnarError] {
-    return import_batch(schema, array, sizes, n_sizes)
+    n_sizes: i64, schema_children_len: i64, array_children_len: i64) -> Result[RecordBatch, ColumnarError] {
+    return import_batch(schema, array, sizes, n_sizes, schema_children_len, array_children_len)
 }
 
 // Same ownership as import_batch. The producer must guarantee readable
