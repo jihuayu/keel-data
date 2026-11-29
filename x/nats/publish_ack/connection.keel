@@ -37,6 +37,15 @@ extern "c" fn keel_reactor_wait_fd(
 ) -> i32
 extern "c" fn keel_tls_send_buffer(handle: i64, data: i64, deadline_ns: u64) -> i64
 
+// Prefix of the runtime's keel_cancel_state layout. Only the effective
+// deadline is read, matching the deadline the reactor applies to this task.
+@repr(.c)
+struct JsCancelState {
+    canceled: bool,
+    shielded: bool,
+    deadline_ns: i64,
+}
+
 @cfg(target_os: "macos")
 extern "c" fn send(fd: i32, data: *mut u8, size: usize, flags: i32) -> i64
 @cfg(target_os: "linux")
@@ -646,7 +655,8 @@ impl JsConnection {
             if self.tls != None { return Err(PubAckError.Tls(TlsErr.Canceled)) }
             return Err(PubAckError.Network(NetErr.IoFailed))
         }
-        if deadline_ns != 0 && monotonic_now_ns() >= deadline_ns {
+        let effective_deadline = js_effective_deadline(deadline_ns)
+        if effective_deadline != 0 && monotonic_now_ns() >= effective_deadline {
             return Err(PubAckError.TimedOut)
         }
         return Ok(void)
@@ -723,6 +733,15 @@ fn js_validate_settings(host: String, port: i64, config: NatsConfig) -> Result[v
 fn js_deadline_after_ms(milliseconds: i64) -> i64 {
     let delta = milliseconds * 1000000
     return monotonic_now_ns().checked_add(delta) orelse 1
+}
+
+fn js_effective_deadline(deadline_ns: i64) -> i64 {
+    let cancel = unsafe { keel_cancel_current() }
+    if cancel == 0 { return deadline_ns }
+    let task_deadline = unsafe { ptr_load[JsCancelState](cancel, 0) }.deadline_ns
+    if task_deadline <= 0 { return deadline_ns }
+    if deadline_ns == 0 || task_deadline < deadline_ns { return task_deadline }
+    return deadline_ns
 }
 
 fn js_buffer(size: i64) -> Result[ByteBuffer, PubAckError] {
