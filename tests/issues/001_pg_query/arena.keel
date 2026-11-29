@@ -40,9 +40,43 @@ fn exercise(arena: ArenaMgr) -> Result[void, PgBuildError] {
     return Ok(void)
 }
 
+fn exercise_exhaustion() -> void {
+    let mut creation_failed = false
+    let mut render_failed = false
+    // Sweep across allocation boundaries for builder creation, the traversal
+    // stack, parameter storage, and escaped SQL output.
+    for step in 1..257 {
+        let arena = ArenaMgr.create(step * 16)
+        defer arena.destroy()
+        let builder = PgQueryBuilder.create(arena) catch |error| {
+            assert(error == PgBuildError.OutOfMemory)
+            creation_failed = true
+            continue
+        }
+        let fragment = builder.list([
+            builder.name("column"),
+            builder.literal_text("résumé: 'quoted text' with \\backslashes\\ and enough bytes to grow the output buffer"),
+            builder.param(PgParam.Int(7)),
+        ])
+        let before = arena.used()
+        let built = builder.build(fragment) catch |error| {
+            assert(error == PgBuildError.OutOfMemory)
+            if arena.used() > before { render_failed = true }
+            continue
+        }
+        assert(creation_failed)
+        assert(render_failed)
+        assert_eq(built.sql, "\"column\", E'résumé: ''quoted text'' with \\\\backslashes\\\\ and enough bytes to grow the output buffer', $1")
+        assert_eq(built.params.len(), 1)
+        return
+    }
+    assert_msg(false, "expected the query to build within the budget sweep")
+}
+
 fn main() -> void {
     let bytes = unsafe { keel_rt_audit_live_bytes() }
     let handles = unsafe { keel_rt_audit_live_handles() }
+    exercise_exhaustion()
     for _ in 0..24 {
         let arena = ArenaMgr.create(1024 * 1024)
         defer arena.destroy()

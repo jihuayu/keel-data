@@ -5,8 +5,10 @@ package x.pg.query
 import x.pg.{PgParam}
 import std.bytes.{ByteBuffer, Bytes}
 import std.collections.{Vec}
-import std.encoding.{ByteString}
 import std.mem.{ArenaMgr, ArenaRef}
+import std.text.{byte_address}
+
+extern "c" fn keel_typed_buf_create(elem_size: i64, elem_align: i64, initial_cap: i64) -> i64
 
 pub enum PgBuildError {
     OutOfMemory,
@@ -43,6 +45,18 @@ pub struct PgBuiltQuery {
     pub params: Vec[PgParam],
 }
 
+// Vec has one runtime ABI word. Use the fallible constructor in the active
+// arena scope and copy the handle through an aligned slot into the Vec value.
+fn arena_vec[T](slot: ArenaRef[i64]) -> Result[Vec[T], PgBuildError] {
+    let align = alignof[T]()
+    let stride = ((sizeof[T]() + align - 1) / align) * align
+    let handle = unsafe { keel_typed_buf_create(stride, align, 0) }
+    if handle == 0 { return Err(PgBuildError.OutOfMemory) }
+    let address = slot.address() as i64
+    unsafe { ptr_store[i64](address, 0, handle) }
+    return Ok(unsafe { ptr_load[Vec[T]](address, 0) })
+}
+
 // Builders, fragments and results live until the supplied arena is destroyed.
 // Parameter payloads are borrowed by value and must remain valid through execution.
 pub struct PgQueryBuilder {
@@ -53,9 +67,10 @@ pub struct PgQueryBuilder {
 
 impl PgQueryBuilder {
     pub fn create(arena: ArenaMgr) -> Result[PgQueryBuilder, PgBuildError] {
-        let identity = ArenaRef[u8].try_alloc(arena) orelse { return Err(PgBuildError.OutOfMemory) }
+        let identity = ArenaRef[i64].try_alloc(arena) orelse { return Err(PgBuildError.OutOfMemory) }
         with (mem: arena) {
-            return Ok(PgQueryBuilder { arena: arena, owner: identity.address(), nodes: Vec[QueryNode].new() })
+            let nodes = try arena_vec[QueryNode](identity)
+            return Ok(PgQueryBuilder { arena: arena, owner: identity.address(), nodes: nodes })
         }
     }
 
@@ -137,8 +152,10 @@ impl PgQueryBuilder {
         if fragment.root < 0 { return Err(PgBuildError.InvalidShape) }
         with (mem: self.arena) {
             let bytes = Bytes.create() catch |_| { return Err(PgBuildError.OutOfMemory) }
-            let output = QueryOutput { bytes: bytes, params: Vec[PgParam].new(), bind: bind }
-            let pending = Vec[i64].new()
+            let slot = ArenaRef[i64].try_alloc(self.arena) orelse { return Err(PgBuildError.OutOfMemory) }
+            let params = try arena_vec[PgParam](slot)
+            let pending = try arena_vec[i64](slot)
+            let output = QueryOutput { bytes: bytes, params: params, bind: bind }
             let mut next = fragment.root
             while true {
                 let node = self.nodes.get(next) orelse { return Err(PgBuildError.InvalidShape) }
@@ -189,12 +206,13 @@ impl QueryOutput {
 
     fn quote(self, text: String, quote: u8) -> Result[void, PgBuildError] {
         let identifier = quote == 34
-        if identifier && (text.len == 0 || text.len > 63) { return Err(PgBuildError.InvalidIdentifier) }
+        let size = text.len
+        if identifier && (size == 0 || size > 63) { return Err(PgBuildError.InvalidIdentifier) }
         if !identifier { try self.append("E") }
         try self.byte(quote)
-        let bytes = ByteString.from_str(text)
-        for i in 0..bytes.len() {
-            let byte = bytes.at(i) orelse 0
+        let address = byte_address(text)
+        for i in 0..size {
+            let byte = unsafe { ptr_load[u8](address, i) }
             if byte == 0 {
                 return Err(if identifier { PgBuildError.InvalidIdentifier } else { PgBuildError.InvalidLiteral })
             }
