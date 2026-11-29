@@ -151,6 +151,17 @@ test "counts MySQL placeholders after adjacent minus operators" {
     sqlite.verify_sql("SELECT 1--?", 0) catch |_| { assert(false) }
 }
 
+test "resolves legacy order by aliases case-insensitively" {
+    let data = "{\"version\":1,\"tables\":[{\"schema\":\"\",\"name\":\"widgets\"," ++
+        "\"columns\":[{\"name\":\"id\",\"nullable\":false}]}]}"
+    let schema = SqlSchema.from_json(data) catch |_| { assert(false); return }
+    defer schema.destroy()
+    schema.verify_sql("SELECT id AS WidgetID FROM widgets ORDER BY widgetid", 0)
+        catch |_| { assert(false); return }
+    schema.verify_row_sql[WidgetAliasModel]("SELECT id AS WidgetID FROM widgets ORDER BY widgetid", 0)
+        catch |_| { assert(false); return }
+}
+
 test "rejects ambiguous legacy line comments" {
     let data = "{\"version\":1,\"tables\":[{\"schema\":\"\",\"name\":\"widgets\"," ++
         "\"columns\":[{\"name\":\"id\",\"nullable\":false}]}]}"

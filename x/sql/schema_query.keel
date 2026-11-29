@@ -344,10 +344,19 @@ impl SchemaQuery {
         let next = self.tokens.at(self.tokens.index + 1)
         if next.kind == SqlTokenKind.Symbol && next.text != "," && next.text != ";" { return Ok(false) }
         let name = self.tokens.result_identifier(token)
-        let key = self.schema.dialect.column_key(name)
+        let key = if self.schema.dialect == SqlSchemaDialect.Generic {
+            to_lower(name)
+        } else {
+            self.schema.dialect.column_key(name)
+        }
         let mut found = false
         for column in self.output {
-            if key == self.schema.dialect.column_key(column.name) {
+            let column_key = if self.schema.dialect == SqlSchemaDialect.Generic {
+                to_lower(column.name)
+            } else {
+                self.schema.dialect.column_key(column.name)
+            }
+            if key == column_key {
                 if found { return Err(SqlSchemaErr.AmbiguousColumn(name)) }
                 found = true
             }
