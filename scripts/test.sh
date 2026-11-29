@@ -20,7 +20,7 @@ trap 'rm -rf -- "$scratch"' EXIT
 mkdir "$scratch/project" "$scratch/tmp"
 (
     cd -- "$repo"
-    tar -c --exclude=.keel-cache -f - keel.mod x tests/fixtures
+    tar -c --exclude=.keel-cache -f - keel.mod x tests/fixtures tests/issues/002_sql_row
 ) | tar -x -f - -C "$scratch/project"
 cd -- "$scratch/project"
 export TMPDIR="$scratch/tmp"
@@ -64,6 +64,23 @@ run_fixture x_mysql_protocol_demo
 run_fixture x_s3_demo
 run_fixture x_nats_amqp_demo
 
+issue_dir=tests/issues/002_sql_row
+issue_tests=0
+for fixture in "$issue_dir"/*.keel; do
+    if ! grep -qE '^[[:space:]]*test[[:space:]]' "$fixture"; then
+        continue
+    fi
+    printf '\nRunning %s\n' "$fixture"
+    "$keelc_bin" test "$fixture"
+    printf 'Running %s with memory sanitizer\n' "$fixture"
+    "$keelc_bin" test "$fixture" --sanitize=mem
+    issue_tests=$((issue_tests + 1))
+done
+if [[ $issue_tests -eq 0 ]]; then
+    printf 'No issue 002 tests found in %s\n' "$issue_dir" >&2
+    exit 1
+fi
+
 assert_no_matches() {
     local pattern=$1 status=0
     grep -rnF -- "$pattern" x/ || status=$?
@@ -77,4 +94,4 @@ assert_no_matches() {
 printf '\n'
 assert_no_matches 'std.internal'
 assert_no_matches 'keel/runtime/'
-printf '\nPASS 2 native builds, 20 fixtures, and 2 source scans\n'
+printf '\nPASS 2 native builds, 20 fixtures, %d issue 002 test files in both modes, and 2 source scans\n' "$issue_tests"
