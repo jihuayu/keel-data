@@ -111,3 +111,18 @@ test "loads legacy snapshots without inferring a default from qualified names" {
         _ => assert(false),
     }
 }
+
+test "prefers SQLite temp tables for unqualified names" {
+    let data = "{\"version\":2,\"dialect\":\"sqlite\",\"tables\":[" ++
+        "{\"schema\":\"main\",\"name\":\"widgets\",\"columns\":[{\"name\":\"id\",\"nullable\":false}]}," ++
+        "{\"schema\":\"temp\",\"name\":\"widgets\",\"columns\":[{\"name\":\"id\",\"nullable\":true}]}," ++
+        "{\"schema\":\"main\",\"name\":\"main_only\",\"columns\":[{\"name\":\"id\",\"nullable\":false}]}]}"
+    let schema = SqlSchema.from_json(data) catch |_| { assert(false); return }
+    defer schema.destroy()
+    let temp = schema.resolve(SqlTableName { schema: "", name: "widgets" }) catch |_| { assert(false); return }
+    assert_eq(schema.table_at(temp).name.schema, "temp")
+    let main = schema.resolve(SqlTableName { schema: "main", name: "widgets" }) catch |_| { assert(false); return }
+    assert_eq(schema.table_at(main).name.schema, "main")
+    let fallback = schema.resolve(SqlTableName { schema: "", name: "main_only" }) catch |_| { assert(false); return }
+    assert_eq(schema.table_at(fallback).name.schema, "main")
+}

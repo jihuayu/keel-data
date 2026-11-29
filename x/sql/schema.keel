@@ -117,6 +117,11 @@ impl SqlSchema {
     }
 
     pub fn resolve(self, name: SqlTableName) -> Result[i64, SqlSchemaErr] {
+        if self.dialect == SqlSchemaDialect.Sqlite && name.schema == "" {
+            if let Some(index) = self.exact_index(SqlTableName { schema: "temp", name: name.name }) {
+                return Ok(index)
+            }
+        }
         if self.dialect != SqlSchemaDialect.MySql || name.schema != "" {
             if let Some(index) = self.exact_index(self.default_table_name(name)) { return Ok(index) }
         }
