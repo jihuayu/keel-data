@@ -448,18 +448,35 @@ fn check_metadata_fixtures() -> void {
     duplicate.push(Metadata { name: "x-tag", value: "one" })
     duplicate.push(Metadata { name: "x-tag", value: "two" })
     duplicate.push(Metadata { name: "x-trace-bin", value: base64_encode("abc") })
+    duplicate.push(Metadata { name: "x-multi-bin", value: "AQI, BAUG" })
     let repeated = parse_request_headers(duplicate) catch |_| {
         assert_msg(false, "repeated metadata")
         return
     }
-    require(repeated.extra.len() == 3, "repeated ASCII and binary metadata preserved")
+    require(repeated.extra.len() == 5, "repeated ASCII and split binary metadata preserved")
     require(repeated.extra.index_get(0).value == "one" && repeated.extra.index_get(1).value == "two",
         "repeated metadata order",
+    )
+    require(repeated.extra.index_get(3).name == "x-multi-bin" &&
+        repeated.extra.index_get(3).value == "AQI" &&
+        repeated.extra.index_get(4).value == "BAUG",
+        "comma-joined unpadded binary metadata split",
     )
     repeated.destroy()
 
     require(match metadata("x-good", "value") { Ok(_) => true, _ => false }, "ASCII metadata")
     require(match metadata("x-good-bin", "AQID") { Ok(_) => true, _ => false }, "binary metadata")
+    require(match metadata("x-good-bin", "AQI") { Ok(_) => true, _ => false },
+        "unpadded binary metadata",
+    )
+    require(match metadata("x-multi-bin", "AQI, BAUG") { Ok(_) => true, _ => false },
+        "comma-joined binary metadata",
+    )
+    require(match metadata("x-good-bin", "A") {
+        Err(MetadataError.InvalidBinary) => true,
+        _ => false,
+    }, "invalid unpadded binary metadata",
+    )
     require(match metadata(
         "X-Bad",
         "value",
@@ -479,6 +496,35 @@ fn check_metadata_fixtures() -> void {
         return
     }
     require(binary.value == base64_encode("abc"), "binary metadata base64")
+
+    let response_binary = Vec[Metadata].create()
+    defer response_binary.destroy()
+    response_binary.push(Metadata { name: ":status", value: "200" })
+    response_binary.push(Metadata { name: "content-type", value: "application/grpc" })
+    response_binary.push(Metadata { name: "x-response-bin", value: "AQI,BAUG" })
+    let parsed_response = parse_response_headers(response_binary) catch |_| {
+        assert_msg(false, "response binary metadata")
+        return
+    }
+    require(parsed_response.extra.len() == 2 &&
+        parsed_response.extra.index_get(1).value == "BAUG",
+        "response binary metadata split",
+    )
+    parsed_response.destroy()
+
+    let trailer_binary = Vec[Metadata].create()
+    defer trailer_binary.destroy()
+    trailer_binary.push(Metadata { name: "grpc-status", value: "0" })
+    trailer_binary.push(Metadata { name: "x-trailer-bin", value: "AQI,BAUG" })
+    let parsed_trailer_binary = parse_trailers(trailer_binary) catch |_| {
+        assert_msg(false, "trailer binary metadata")
+        return
+    }
+    require(parsed_trailer_binary.extra.len() == 2 &&
+        parsed_trailer_binary.extra.index_get(0).value == "AQI",
+        "trailer binary metadata split",
+    )
+    parsed_trailer_binary.destroy()
 }
 
 fn check_timeouts() -> void {

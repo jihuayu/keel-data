@@ -122,6 +122,80 @@ fn is_binary_name(name: String) -> bool {
     return ends_with(name, "-bin")
 }
 
+fn metadata_trim_bounds(text: String, start: i64, end: i64) -> (i64, i64) {
+    let mut first = start
+    while first < end {
+        let ch = metadata_byte(text, first)
+        if ch != 32 && ch != 9 { break }
+        first += 1
+    }
+    let mut last = end
+    while last > first {
+        let ch = metadata_byte(text, last - 1)
+        if ch != 32 && ch != 9 { break }
+        last -= 1
+    }
+    return (first, last)
+}
+
+fn binary_base64_value_valid(value: String) -> bool {
+    if value.len == 0 { return true }
+    let mut padding = 0
+    let mut index = value.len
+    while index > 0 {
+        if metadata_byte(value, index - 1) != 61 { break }
+        padding += 1
+        if padding > 2 { return false }
+        index -= 1
+    }
+    let data_len = value.len - padding
+    if data_len == 0 || data_len % 4 == 1 { return false }
+    if padding > 0 {
+        if value.len % 4 != 0 { return false }
+        let _ = base64_decode(value) catch |_| { return false }
+        return true
+    }
+    if data_len % 4 == 0 {
+        let _ = base64_decode(value) catch |_| { return false }
+        return true
+    }
+    let padded = if data_len % 4 == 2 { value ++ "==" } else { value ++ "=" }
+    let _ = base64_decode(padded) catch |_| { return false }
+    return true
+}
+
+fn binary_metadata_values_valid(value: String) -> bool {
+    if value.len == 0 { return true }
+    let mut start = 0
+    while start <= value.len {
+        let comma = find_byte_offset(value, ",", start) orelse value.len
+        let (first, last) = metadata_trim_bounds(value, start, comma)
+        if first == last || !binary_base64_value_valid(metadata_slice(value, first, last)) {
+            return false
+        }
+        if comma == value.len { return true }
+        start = comma + 1
+    }
+    return false
+}
+
+fn push_binary_metadata(
+    headers: Vec[Metadata],
+    name: String,
+    value: String,
+) -> Result[void, MetadataError] {
+    if !binary_metadata_values_valid(value) { return Err(MetadataError.InvalidBinary) }
+    let mut start = 0
+    while start <= value.len {
+        let comma = find_byte_offset(value, ",", start) orelse value.len
+        let (first, last) = metadata_trim_bounds(value, start, comma)
+        headers.push(Metadata { name: name, value: metadata_slice(value, first, last) })
+        if comma == value.len { break }
+        start = comma + 1
+    }
+    return Ok(void)
+}
+
 fn reserved_name(name: String) -> bool {
     return name == "connection" || name == "content-length" || name == "transfer-encoding" ||
     name == "host" || name == "upgrade" || name == "keep-alive" ||
@@ -135,8 +209,7 @@ pub fn metadata(name: String, value: String) -> Result[Metadata, MetadataError] 
         return Err(MetadataError.InvalidHeaderName)
     }
     if is_binary_name(name) {
-        let raw = base64_decode(value) catch |_| { return Err(MetadataError.InvalidBinary) }
-        let _ = raw
+        if !binary_metadata_values_valid(value) { return Err(MetadataError.InvalidBinary) }
     } else if !is_ascii_value(value) {
         return Err(MetadataError.InvalidHeaderValue)
     }
@@ -354,12 +427,10 @@ pub fn parse_request_headers(headers: Vec[Metadata]) -> Result[RequestMetadata, 
                 if !valid_encoding(header.value) { extra.destroy(); return Err(MetadataError.UnsupportedEncoding) }
                 accept = header.value
             } else if is_binary_name(header.name) {
-                let raw = base64_decode(header.value) catch |_| {
+                push_binary_metadata(extra, header.name, header.value) catch |error| {
                     extra.destroy()
-                    return Err(MetadataError.InvalidBinary)
+                    return Err(error)
                 }
-                let _ = raw
-                try push_header(extra, header.name, header.value)
             } else {
                 if !is_ascii_value(header.value) { extra.destroy(); return Err(MetadataError.InvalidHeaderValue) }
                 try push_header(extra, header.name, header.value)
@@ -444,12 +515,10 @@ pub fn parse_response_headers(headers: Vec[Metadata]) -> Result[ResponseMetadata
                 if !valid_encoding(header.value) { extra.destroy(); return Err(MetadataError.UnsupportedEncoding) }
                 accept = header.value
             } else if is_binary_name(header.name) {
-                let raw = base64_decode(header.value) catch |_| {
+                push_binary_metadata(extra, header.name, header.value) catch |error| {
                     extra.destroy()
-                    return Err(MetadataError.InvalidBinary)
+                    return Err(error)
                 }
-                let _ = raw
-                try push_header(extra, header.name, header.value)
             } else if header.name == "te" {
                 extra.destroy()
                 return Err(MetadataError.InvalidHeaderName)
@@ -554,12 +623,10 @@ pub fn parse_trailers(headers: Vec[Metadata]) -> Result[Trailers, MetadataError]
             if message != "" { extra.destroy(); return Err(MetadataError.DuplicateHeader) }
             message = try percent_decode(header.value)
         } else if is_binary_name(header.name) {
-            let raw = base64_decode(header.value) catch |_| {
+            push_binary_metadata(extra, header.name, header.value) catch |error| {
                 extra.destroy()
-                return Err(MetadataError.InvalidBinary)
+                return Err(error)
             }
-            let _ = raw
-            try push_header(extra, header.name, header.value)
         } else {
             if header.name == "te" || header.name == "grpc-encoding" ||
             header.name == "grpc-accept-encoding" || header.name == "grpc-timeout" {
