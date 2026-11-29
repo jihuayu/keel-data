@@ -150,3 +150,15 @@ test "counts MySQL placeholders after adjacent minus operators" {
     defer sqlite.destroy()
     sqlite.verify_sql("SELECT 1--?", 0) catch |_| { assert(false) }
 }
+
+test "rejects ambiguous legacy line comments" {
+    let data = "{\"version\":1,\"tables\":[{\"schema\":\"\",\"name\":\"widgets\"," ++
+        "\"columns\":[{\"name\":\"id\",\"nullable\":false}]}]}"
+    let schema = SqlSchema.from_json(data) catch |_| { assert(false); return }
+    defer schema.destroy()
+    match schema.verify_sql("SELECT 1--?", 0) {
+        Err(SqlSchemaErr.Unsupported(offset)) => assert_eq(offset, 8),
+        _ => assert(false),
+    }
+    schema.verify_sql("SELECT 1-- ?", 0) catch |_| { assert(false) }
+}

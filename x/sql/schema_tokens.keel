@@ -122,10 +122,14 @@ impl SqlTokens {
 
 fn sql_digit(ch: i64) -> bool { return ch >= 48 && ch <= 57 }
 
+fn sql_mysql_comment_after_dashes(following: i64) -> bool {
+    return (following >= 0 && following <= 32) || following == 127
+}
+
 fn sql_line_comment(dialect: SqlSchemaDialect, ch: i64, next: i64, following: i64) -> bool {
     let dashes = ch == 45 && next == 45
     if dialect != SqlSchemaDialect.MySql { return dashes }
-    return ch == 35 || (dashes && ((following >= 0 && following <= 32) || following == 127))
+    return ch == 35 || (dashes && sql_mysql_comment_after_dashes(following))
 }
 
 fn sql_block_comment(statement: String, start: i64) -> Result[i64, SqlSchemaErr] {
@@ -164,7 +168,12 @@ pub fn sql_schema_tokens_for(statement: String, dialect: SqlSchemaDialect) -> Re
         let mut kind = SqlTokenKind.Symbol
         let mut text = ""
         if query_space(ch) { continue }
-        if sql_line_comment(dialect, ch, next, byte_at(statement, pos + 1)) {
+        let following = byte_at(statement, pos + 1)
+        if dialect == SqlSchemaDialect.Generic && ch == 45 && next == 45 &&
+            !sql_mysql_comment_after_dashes(following) {
+            return Err(SqlSchemaErr.Unsupported(start))
+        }
+        if sql_line_comment(dialect, ch, next, following) {
             while pos < statement.len && byte_at(statement, pos) != 10 { pos += 1 }
             continue
         }

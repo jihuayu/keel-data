@@ -45,9 +45,11 @@ exactly.
 The verifier counts `?` placeholders or checks contiguous `$1` through
 `$N` markers, including repeated and reordered markers. It ignores markers
 inside quoted strings and supported comments. MySQL recognizes `#` comments
-and requires whitespace or a control character after `--`. An outer join makes projected
-columns from the unmatched side nullable. An ungrouped SQLite query using a
-built-in aggregate also makes source columns nullable on empty input.
+and requires whitespace or a control character after `--`. Legacy generic
+snapshots reject `--` forms that MySQL would treat as operators because their
+comment interpretation requires a concrete dialect. An outer join makes
+projected columns from the unmatched side nullable. An ungrouped SQLite query
+using a built-in aggregate also makes source columns nullable on empty input.
 Computed expressions are generally
 treated as nullable, and a WHERE filter does not narrow a nullable column's
 type. Give computed result fields explicit aliases. CTEs, subqueries, set
