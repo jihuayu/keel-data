@@ -1,6 +1,9 @@
 //! JetStream management requests against plain and TLS loopback NATS brokers.
 
+package x.nats
+
 import x.nats.{NatsConfig, NatsError}
+import x.nats.jetstream_admin.core_request
 import x.nats.jetstream_admin.{
     ConsumerConfig, JetStreamAdmin, JsApiErrorKind, JsError, PurgeRequest,
     StorageType, StreamConfig,
@@ -11,7 +14,7 @@ import std.fmt.{fmt_i64}
 import std.json.{json_get_i64, json_get_raw, json_get_string}
 import std.net.{NetErr, TcpListener, TcpStream, tcp_listen_loopback}
 import std.sync.{Completion}
-import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import std.task.{TaskMgr, TaskScope, cancel_current, monotonic_now_ns}
 import std.text.{parse_i64}
 import std.text.scan.{byte_len, byte_slice, ends_with, starts_with}
 import std.tls.{TlsServerConfig, TlsStream, backend_available}
@@ -157,7 +160,11 @@ fn account_reply(wire: BrokerWire) -> Result[BrokerRequest, NetErr] {
     try wire.send("PING\r\n")
     require(try wire.line() == "PONG", "NATS server heartbeat")
     try wire.send(frame(request.inbox, "999", INVALID_CONFIG) ++
-        frame("_INBOX.stale", "998", STREAM_NOT_FOUND))
+        frame("_INBOX.stale", "998", STREAM_NOT_FOUND) ++
+        frame("_INBOX.wrong", request.sid, INVALID_CONFIG))
+    let header = "NATS/1.0 503\r\n\r\n"
+    let size = fmt_i64(byte_len(header))
+    try wire.send("HMSG _INBOX.wrong " ++ request.sid ++ " " ++ size ++ " " ++ size ++ "\r\n" ++ header ++ "\r\n")
     try reply(wire, request, ACCOUNT)
     return Ok(request)
 }
@@ -276,7 +283,9 @@ enum BrokerMode { Full, TlsRoundTrip, Timeout, PartialTimeout, ControlFlood, Ove
 
 fn control_flood(wire: BrokerWire) -> Result[void, NetErr] {
     let start = monotonic_now_ns()
-    let burst = "PING\r\nPONG\r\n"
+    let mut buffered = "+OK\r\n"
+    for _ in 0..10 { buffered = buffered ++ buffered }
+    let burst = "PING\r\n" ++ buffered
     while monotonic_now_ns() - start < 3000000000 {
         wire.send(burst) catch |_| { return Ok(void) }
     }
@@ -577,7 +586,52 @@ fn run_fixture(secure: bool, mode: BrokerMode) -> Result[void, JsError] {
     return Ok(void)
 }
 
+fn check_buffered_control(canceled: bool) -> void {
+    let chunk = Bytes.owned_from_str("PONG\r\n+OK\r\n") catch |_| {
+        require(false, "buffered control fixture allocation")
+        return
+    }
+    defer chunk.destroy()
+    // Both frames are already in the wire reader. A socket read would fail.
+    let mut wire = NatsWire { stream: TcpStream { fd: -1 }, chunk: Some(chunk), offset: 0, read_deadline_ns: 0 }
+    let future = monotonic_now_ns() + 5000000000
+    let first = wire.admin_line(future) catch |_| {
+        require(false, "first buffered control frame")
+        return
+    }
+    first.destroy()
+    require(wire.offset == 6, "second control frame is buffered")
+
+    let mut deadline = monotonic_now_ns()
+    let mut expected = NatsError.RequestTimeout
+    if canceled {
+        deadline = future
+        expected = NatsError.Network(NetErr.IoFailed)
+        cancel_current()
+    }
+    let result = wire.admin_line(deadline) catch |error| {
+        require(error == expected && wire.offset == 6, "stop before consuming a buffered control frame")
+        return
+    }
+    result.destroy()
+    require(false, "buffered control frame bypassed deadline or cancellation")
+}
+
+fn buffered_controls() -> void {
+    check_buffered_control(false)
+    let manager = TaskMgr.isolated(1, 0)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
+    defer scope.destroy()
+    scope.spawn(move || { check_buffered_control(true) }) catch |_| {
+        require(false, "buffered control cancellation task")
+        return
+    }
+    let _status = scope.join()
+}
+
 fn main() -> i32 {
+    buffered_controls()
     require(match connect(0, false, 0) { Err(JsError.Invalid(_)) => true, _ => false }, "invalid core timeout")
     require(match connect(0, true, 2147483648) { Err(JsError.Invalid(_)) => true, _ => false }, "invalid TLS timeout")
     require(backend_available(), "TLS backend available")

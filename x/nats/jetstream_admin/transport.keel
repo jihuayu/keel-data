@@ -2,6 +2,7 @@
 
 package x.nats.jetstream_admin
 
+import core_request
 import json
 
 import std.bytes.{Bytes, ByteBuffer}
@@ -63,7 +64,6 @@ struct JsExchange {
 fn js_core_error(error: NatsError) -> JsError {
     if is_canceled() { return JsError.Canceled }
     if error == NatsError.RequestTimeout { return JsError.Timeout }
-    if error == NatsError.NoResponders { return JsError.NoResponders }
     return JsError.Core(error)
 }
 
@@ -110,11 +110,12 @@ struct JsCoreConnection {
 }
 
 impl JsCoreConnection {
-    fn request(mut self, subject: String, _inbox: String, payload: ByteBuffer,
+    fn request(mut self, subject: String, inbox: String, payload: ByteBuffer,
         deadline_ns: i64,
     ) -> Result[ByteBuffer, JsError] {
-        try js_check_wait(deadline_ns)
-        let reply = self.client.request(subject, payload) catch |error| { return Err(js_core_error(error)) }
+        let reply = self.client.admin_request(subject, inbox, payload, deadline_ns) catch |error| {
+            return Err(js_core_error(error))
+        }
         return js_take_reply(reply.payload, reply.headers)
     }
 }
@@ -231,7 +232,9 @@ impl JetStreamAdmin {
                 return Err(error)
             }
             defer buffer.destroy()
-            if status == 0 && !canceled { return Ok(buffer.to_str() catch |error| { return Err(JsError.Bytes(error)) }) }
+            if status == 0 && !canceled && !elapsed {
+                return Ok(buffer.to_str() catch |error| { return Err(JsError.Bytes(error)) })
+            }
         }
         self.destroy()
         if canceled { return Err(JsError.Canceled) }
@@ -243,7 +246,7 @@ impl JetStreamAdmin {
 fn js_run_exchange(manager: TaskMgr, exchange: Vec[JsExchange], transport: JsTransport,
     subject: String, inbox: String, payload: ByteBuffer, deadline: i64,
 ) -> Result[i64, JsError] {
-    // The scope supplies the TLS client's I/O deadline. Joining retires
+    // The scope supplies the deadline to socket waits. Joining retires
     // the worker's access before the caller releases the transport.
     let scope = TaskScope.create(manager, deadline)
     defer scope.destroy()
