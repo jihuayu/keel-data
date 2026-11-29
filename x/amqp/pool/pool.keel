@@ -10,7 +10,7 @@ import std.net.{NetErr, TcpStream}
 import std.sync.{CoMutex, Completion, SyncErr}
 import std.task.{is_canceled, monotonic_now_ns}
 import std.text.scan.{byte_at, byte_len}
-import std.tls.{TlsErr, TlsStream}
+import std.tls.{TlsClientConfig, TlsErr, TlsStream}
 import x.amqp.confirms.{ConfirmError, ConfirmOutcome, ConfirmTracker, PublishConfirmation, ReturnedPublish}
 import x.amqp.tls.{AmqpEndpoint, AmqpTlsConfig, AmqpTlsError, AmqpTlsFrame, amqp_select_tls}
 
@@ -19,9 +19,9 @@ extern "c" fn keel_atomic_i64_fetch_add(address: usize, delta: i64, order: i32) 
 extern "c" fn keel_bytes_valid_text(handle: i64) -> i32
 extern "c" fn keel_bytes_borrow_cstr(handle: i64, start: i64) -> String
 
-extern "c" fn keel_current_frame() -> *mut PoolContextFrame
-extern "c" fn keel_task_io_cancel() -> *mut void
-extern "c" fn keel_cancel_init(state: *mut PoolCancelState, parent: *mut PoolCancelState, deadline_ns: i64) -> void
+extern "c" fn keel_current_frame_slot() -> *mut *mut PoolContextFrame
+extern "c" fn keel_task_io_cancel() -> usize
+extern "c" fn keel_cancel_init_shielded(state: *mut PoolCancelState, deadline_ns: i64) -> void
 extern "c" fn keel_cancel_trigger(state: *mut PoolCancelState) -> void
 
 // The runtime's socket operations use the current context cancellation token.
@@ -40,12 +40,21 @@ struct PoolCancelState {
     canceled: bool,
     shielded: bool,
     deadline_ns: i64,
-    parent: *mut PoolCancelState,
+    parent: usize,
     children: [16]usize,
     child_count: usize,
     wait_head: *mut void,
     wait_tail: *mut void,
     wait_count: usize,
+}
+
+extern "c" fn keel_task_shield_state() -> PoolShieldState
+extern "c" fn keel_task_restore_shield(state: PoolShieldState) -> void
+
+@repr(.c)
+struct PoolShieldState {
+    deadline_ns: u64,
+    depth: u32,
 }
 
 extern "c" fn poll(fds: *mut PoolPollFd, count: u32, timeout_ms: i32) -> i32
@@ -328,6 +337,28 @@ impl PoolFields {
         return Ok(data.to_str() catch |error| { return Err(pool_bytes(error)) })
     }
 
+    fn contains_token(mut self, token: String) -> Result[bool, AmqpPoolError] {
+        let size = (try self.number(4)) as i64
+        let start = self.pos
+        try self.advance(size)
+        let width = byte_len(token)
+        if size < width { return Ok(false) }
+        for index in start..(self.pos - width + 1) {
+            if index != start && self.data.at(index - 1) != Some(32 as u8) { continue }
+            let end = index + width
+            if end != self.pos && self.data.at(end) != Some(32 as u8) { continue }
+            let mut equal = true
+            for offset in 0..width {
+                if self.data.at(index + offset) != Some(byte_at(token, offset) as u8) {
+                    equal = false
+                    break
+                }
+            }
+            if equal { return Ok(true) }
+        }
+        return Ok(false)
+    }
+
     fn owned_shortstr(mut self, storage: ByteBuffer) -> Result[String, AmqpPoolError] {
         let size = (try self.number(1)) as i64
         let start = self.pos
@@ -557,7 +588,7 @@ fn pool_expect_connection_method(session: PoolSession, class_id: u16, method_id:
     return Err(AmqpPoolError.Closed)
 }
 
-fn pool_connect(endpoint: AmqpEndpoint, config: AmqpPoolConfig,
+fn pool_connect(endpoint: AmqpEndpoint, config: AmqpPoolConfig, tls_config: Option[TlsClientConfig],
     deadline_ns: i64,
 ) -> Result[PoolSession, AmqpPoolError] {
     let default_login = endpoint.username == "" && endpoint.password == ""
@@ -568,7 +599,6 @@ fn pool_connect(endpoint: AmqpEndpoint, config: AmqpPoolConfig,
         byte_len(user) + byte_len(password) > config.frame_max - 128 {
         return Err(AmqpPoolError.Invalid("invalid AMQP connection settings"))
     }
-    let tls_config = amqp_select_tls(endpoint, config.tls) catch |error| { return Err(pool_tls_error(error)) }
     let connect_deadline = deadline_ns
     let mut stream = TcpStream.connect(endpoint.host, endpoint.port) catch |error| {
         return Err(AmqpPoolError.Network(error))
@@ -601,10 +631,10 @@ fn pool_connect(endpoint: AmqpEndpoint, config: AmqpPoolConfig,
         return Err(AmqpPoolError.Protocol("expected AMQP 0-9-1 Start"))
     }
     try fields.skip_string(4)
-    let mechanisms = try fields.string(4)
-    let locales = try fields.string(4)
+    let plain = try fields.contains_token("PLAIN")
+    let english = try fields.contains_token("en_US")
     try fields.done()
-    if !pool_contains_token(mechanisms, "PLAIN") || !pool_contains_token(locales, "en_US") {
+    if !plain || !english {
         return Err(AmqpPoolError.Protocol("broker did not offer PLAIN and en_US"))
     }
 
@@ -677,27 +707,6 @@ fn pool_send_all(session: PoolSession, data: ByteBuffer,
         offset += sent
     }
     return Ok(void)
-}
-
-fn pool_contains_token(text: String, token: String) -> bool {
-    let wrapped = " " ++ text ++ " "
-    let needle = " " ++ token ++ " "
-    let size = byte_len(wrapped)
-    let needle_size = byte_len(needle)
-    if needle_size > size { return false }
-    let mut start = 0
-    while start + needle_size <= size {
-        let mut matched = true
-        for offset in 0..needle_size {
-            if byte_at(wrapped, start + offset) != byte_at(needle, offset) {
-                matched = false
-                break
-            }
-        }
-        if matched { return true }
-        start += 1
-    }
-    return false
 }
 
 enum PoolPhase { Open, Closing, Closed, }
@@ -790,6 +799,9 @@ enum PoolCapacity {
 struct AmqpPoolState {
     arena: ArenaMgr,
     config: AmqpPoolConfig,
+    endpoint: AmqpEndpoint,
+    tls: Option[TlsClientConfig],
+    dial_settings: ByteBuffer,
     phase: PoolPhase,
     conns: Vec[ConnEntry],
     conn_waiters: Vec[PoolWaiter],
@@ -906,57 +918,80 @@ fn pool_connection_healthy(config: AmqpPoolConfig, runtime: ConnRuntime) -> bool
         monotonic_now_ns() - runtime.last_read_ns < (runtime.heartbeat_secs as i64) * 2000000000
 }
 
-struct PoolIoOutcome[T] {
-    result: Result[T, AmqpPoolError],
-    invalidated: bool,
+struct PoolIo {
+    pool: AmqpPool,
+    slot: i64,
+    generation: u64,
+    previous: *mut PoolCancelState,
+    shield: PoolShieldState,
+    storage: ByteBuffer,
 }
 
-fn pool_in_io_context[T](token: *mut PoolCancelState, operation: fn() -> Result[T, AmqpPoolError]) -> Result[T, AmqpPoolError] {
-    let frame = unsafe { keel_current_frame() }
-    let mut current = unsafe { *frame }
-    let previous = current.cancel_state
-    current.cancel_state = token
-    unsafe { *frame = current }
-    defer {
-        let mut restored = unsafe { *frame }
-        restored.cancel_state = previous
-        unsafe { *frame = restored }
+impl PoolIo {
+    // Restore the caller's context before taking the pool gate again.
+    // The close path can only cancel this token while it is registered.
+    fn finish(self) -> bool {
+        let frame = unsafe { *keel_current_frame_slot() }
+        let mut current = unsafe { *frame }
+        current.cancel_state = self.previous
+        unsafe { *frame = current }
+        if self.shield.depth != 0 { unsafe { keel_task_restore_shield(self.shield) } }
+
+        let state = self.pool.lock()
+        let mut owner = state.conns.index_get(self.slot)
+        owner.io = None
+        state.conns.set(self.slot, owner)
+        pool_notify_waiters(state)
+        let invalidated = owner.generation != self.generation
+        let storage = self.storage
+        storage.destroy()
+        return invalidated
     }
-    return operation()
 }
 
-// The pool mutex protects the registration and the generation check. While
-// I/O runs, eviction cancels the token and leaves socket disposal to this
-// operation. A retired slot stays unavailable until its I/O has returned.
-fn pool_run_io[T](pool: AmqpPool, slot: i64, deadline_ns: i64,
-    operation: fn() -> Result[T, AmqpPoolError],
-) -> PoolIoOutcome[T] {
-    if is_canceled() { return PoolIoOutcome[T] { result: Err(AmqpPoolError.Canceled), invalidated: false } }
-    if pool_expired(deadline_ns) { return PoolIoOutcome[T] { result: Err(AmqpPoolError.TimedOut), invalidated: false } }
+// The pool mutex protects registration and the generation check. While I/O
+// runs, eviction cancels its token and leaves socket disposal to the owner.
+// A retired slot stays unavailable until its I/O has returned.
+fn pool_begin_io(pool: AmqpPool, slot: i64, deadline_ns: i64) -> Result[PoolIo, AmqpPoolError] {
+    if is_canceled() { return Err(AmqpPoolError.Canceled) }
+    if pool_expired(deadline_ns) { return Err(AmqpPoolError.TimedOut) }
     let state = pool_state_load(pool.state)
     let mut entry = state.conns.index_get(slot)
     assert_msg(!entry.has_io(), "AMQP transport already in use")
-    let storage = pool_buffer(sizeof[PoolCancelState]()) catch |error| {
-        return PoolIoOutcome[T] { result: Err(error), invalidated: false }
-    }
-    defer storage.destroy()
+    let storage = try pool_buffer(sizeof[PoolCancelState]())
     let token = unsafe { storage.as_mut_ptr() as *mut PoolCancelState }
-    let parent = unsafe { keel_task_io_cancel() as *mut PoolCancelState }
-    unsafe { keel_cancel_init(token, parent, deadline_ns) }
-    let generation = entry.generation
+    let frame = unsafe { *keel_current_frame_slot() }
+    let mut current = unsafe { *frame }
+    let previous = current.cancel_state
+    let shield = unsafe { keel_task_shield_state() }
+    let parent = unsafe { keel_task_io_cancel() }
+    // The deadline is the second 64-bit word of the runtime token. The
+    // parent's deadline is immutable while this operation is registered.
+    let inherited = if parent == 0 { 0 } else { unsafe { ptr_load[i64](parent as i64, 1) } }
+    let deadline = pool_min_deadline(deadline_ns, inherited)
+    unsafe { keel_cancel_init_shielded(token, deadline) }
+    if shield.depth == 0 {
+        let mut initialized = unsafe { *token }
+        initialized.shielded = false
+        initialized.parent = parent
+        unsafe { *token = initialized }
+    }
     entry.io = Some(token)
     state.conns.set(slot, entry)
     pool.unlock()
 
-    let result = pool_in_io_context[T](token, operation)
-
-    let current = pool.lock()
-    let mut owner = current.conns.index_get(slot)
-    owner.io = None
-    current.conns.set(slot, owner)
-    pool_notify_waiters(current)
-    let invalidated = owner.generation != generation
-    return PoolIoOutcome[T] { result: move result, invalidated: invalidated }
+    // An existing Keel shield normally takes precedence over the context
+    // token. Carry its deadline and shielding into the pool's own token so
+    // close can still cancel the registered operation.
+    if shield.depth != 0 {
+        unsafe { keel_task_restore_shield(PoolShieldState { deadline_ns: 0, depth: 0 }) }
+    }
+    current.cancel_state = token
+    unsafe { *frame = current }
+    return Ok(PoolIo {
+        pool: pool, slot: slot, generation: entry.generation, previous: previous,
+        shield: shield, storage: storage,
+    })
 }
 
 fn pool_io_error(error: AmqpPoolError, deadline_ns: i64) -> AmqpPoolError {
@@ -974,14 +1009,14 @@ fn conn_runtime_send(pool: AmqpPool, slot: i64, kind: i64, channel: u16,
     if runtime.broken { return Err(AmqpPoolError.Closed) }
     let session = runtime.session orelse { return Err(AmqpPoolError.Closed) }
     let deadline = pool_min_deadline(deadline_ns, pool_deadline_after(state.config.operation_timeout_ms))
-    let outcome = pool_run_io[void](pool, slot, deadline, || {
-        return session.send_frame(kind, channel, payload, deadline)
-    })
-    if outcome.invalidated {
+    let io = try pool_begin_io(pool, slot, deadline)
+    let sent = session.send_frame(kind, channel, payload, deadline)
+    if io.finish() {
         session.destroy()
+        sent catch |_| {}
         return Err(AmqpPoolError.Closed)
     }
-    outcome.result catch |error| {
+    sent catch |error| {
         runtime.broken = true
         conn_runtime_store(reference, runtime)
         return Err(pool_io_error(error, deadline))
@@ -996,15 +1031,14 @@ fn conn_runtime_read(pool: AmqpPool, slot: i64, deadline_ns: i64) -> Result[Amqp
     if runtime.broken { return Err(AmqpPoolError.Closed) }
     let session = runtime.session orelse { return Err(AmqpPoolError.Closed) }
     let deadline = pool_min_deadline(deadline_ns, pool_deadline_after(state.config.operation_timeout_ms))
-    let outcome = pool_run_io[AmqpTlsFrame](pool, slot, deadline, || {
-        return session.read_frame(deadline)
-    })
-    if outcome.invalidated {
+    let io = try pool_begin_io(pool, slot, deadline)
+    let received = session.read_frame(deadline)
+    if io.finish() {
         session.destroy()
-        if let Ok(frame) = outcome.result { frame.destroy() }
+        if let Ok(frame) = received { frame.destroy() }
         return Err(AmqpPoolError.Closed)
     }
-    let frame = outcome.result catch |error| {
+    let frame = received catch |error| {
         runtime.broken = true
         conn_runtime_store(reference, runtime)
         return Err(pool_io_error(error, deadline))
@@ -1055,10 +1089,10 @@ fn pool_install_runtime(reference: ArenaRef[ConnRuntime], mut runtime: ConnRunti
     conn_runtime_store(reference, runtime)
 }
 
-fn pool_dial(config: AmqpPoolConfig, endpoint: AmqpEndpoint,
+fn pool_dial(config: AmqpPoolConfig, endpoint: AmqpEndpoint, tls: Option[TlsClientConfig],
     deadline_ns: i64,
 ) -> Result[ConnRuntime, AmqpPoolError] {
-    let session = try pool_connect(endpoint, config, deadline_ns)
+    let session = try pool_connect(endpoint, config, tls, deadline_ns)
     let channels = Vec[ChannelEntry].try_owned_with_capacity(0) orelse {
         session.destroy()
         return Err(AmqpPoolError.OutOfMemory)
@@ -1068,6 +1102,22 @@ fn pool_dial(config: AmqpPoolConfig, endpoint: AmqpEndpoint,
         heartbeat_secs: session.heartbeat_secs, last_read_ns: monotonic_now_ns(),
         broken: false, channels: channels,
     })
+}
+
+struct PoolDialOutcome {
+    result: Result[ConnRuntime, AmqpPoolError],
+    invalidated: bool,
+}
+
+fn pool_dial_slot(pool: AmqpPool, slot: i64, config: AmqpPoolConfig,
+    endpoint: AmqpEndpoint, tls: Option[TlsClientConfig], deadline_ns: i64,
+) -> PoolDialOutcome {
+    let io = pool_begin_io(pool, slot, deadline_ns) catch |error| {
+        return PoolDialOutcome { result: Err(error), invalidated: false }
+    }
+    let result = pool_dial(config, endpoint, tls, deadline_ns)
+    let invalidated = io.finish()
+    return PoolDialOutcome { result: move result, invalidated: invalidated }
 }
 
 fn pool_dial_deadline(config: AmqpPoolConfig, deadline_ns: i64) -> i64 {
@@ -1085,19 +1135,40 @@ fn pool_initial_entry(config: AmqpPoolConfig) -> ConnEntry {
     }
 }
 
+fn pool_store_dial_text(storage: ByteBuffer, value: String) -> Result[String, AmqpPoolError] {
+    let offset = storage.len()
+    try pool_text(storage, value)
+    try pool_write(storage, 0, 1)
+    return Ok(unsafe { keel_bytes_borrow_cstr(storage.runtime_handle(), offset) })
+}
+
 impl AmqpPool {
     pub fn open(config: AmqpPoolConfig) -> Result[AmqpPool, AmqpPoolError] {
         if !config.valid() {
             return Err(AmqpPoolError.Invalid("invalid AMQP pool configuration"))
         }
-        let endpoint = AmqpEndpoint.parse(config.url) catch |error| {
+        let mut endpoint = AmqpEndpoint.parse(config.url) catch |error| {
             return Err(pool_tls_error(error))
         }
-        let selected = amqp_select_tls(endpoint, config.tls) catch |error| {
+        let mut selected = amqp_select_tls(endpoint, config.tls) catch |error| {
             return Err(pool_tls_error(error))
         }
         if endpoint.secure && selected == None {
             return Err(AmqpPoolError.Invalid("amqps:// pool requires TLS configuration"))
+        }
+        let mut size = byte_len(endpoint.host) + byte_len(endpoint.username) +
+            byte_len(endpoint.password) + byte_len(endpoint.vhost) + 4
+        if let Some(tls) = selected { size += byte_len(tls.hostname) + byte_len(tls.ca_file) + 2 }
+        let dial_settings = try pool_buffer(size)
+        errdefer dial_settings.destroy()
+        endpoint.host = try pool_store_dial_text(dial_settings, endpoint.host)
+        endpoint.username = try pool_store_dial_text(dial_settings, endpoint.username)
+        endpoint.password = try pool_store_dial_text(dial_settings, endpoint.password)
+        endpoint.vhost = try pool_store_dial_text(dial_settings, endpoint.vhost)
+        if let Some(mut tls) = selected {
+            tls.hostname = try pool_store_dial_text(dial_settings, tls.hostname)
+            tls.ca_file = try pool_store_dial_text(dial_settings, tls.ca_file)
+            selected = Some(tls)
         }
         let state_bytes = config.max_connections.saturating_mul(65536).saturating_add(65536)
         let arena = ArenaMgr.try_create(state_bytes) orelse {
@@ -1145,7 +1216,7 @@ impl AmqpPool {
             return Err(AmqpPoolError.OutOfMemory)
         }
         pool_state_store(state_reference, AmqpPoolState {
-            arena: arena, config: config,
+            arena: arena, config: config, endpoint: endpoint, tls: selected, dial_settings: dial_settings,
             phase: PoolPhase.Open, conns: conns, conn_waiters: conn_waiters,
             channel_waiters: channel_waiters, next_waiter_id: 0,
             next_connection_id: 0, active_connections: 0, active_channels: 0,
@@ -1737,10 +1808,7 @@ fn pool_open_connection(pool: AmqpPool, mut state: AmqpPoolState, slot: i64,
     state.conns.set(slot, entry)
     let config = state.config
     let dial_deadline = pool_dial_deadline(config, deadline_ns)
-    let attempt = pool_run_io[ConnRuntime](pool, slot, dial_deadline, || {
-        let endpoint = AmqpEndpoint.parse(config.url) catch |error| { return Err(pool_tls_error(error)) }
-        return pool_dial(config, endpoint, dial_deadline)
-    })
+    let attempt = pool_dial_slot(pool, slot, config, state.endpoint, state.tls, dial_deadline)
     state = pool_state_load(pool.state)
     entry = state.conns.index_get(slot)
     if attempt.invalidated || state.phase != PoolPhase.Open {
@@ -2998,11 +3066,13 @@ impl AmqpPool {
                 runtime.channels.destroy()
             }
         }
+        let dial_settings = state.dial_settings
         let channel_waiters = state.channel_waiters
         let conn_waiters = state.conn_waiters
         let conns = state.conns
         let arena = self.arena
         let gate = self.mutex()
+        dial_settings.destroy()
         channel_waiters.destroy()
         conn_waiters.destroy()
         conns.destroy()

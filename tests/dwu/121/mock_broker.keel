@@ -25,6 +25,8 @@ pub const SCENARIO_MANDATORY_RETURN: i64 = 10
 pub const SCENARIO_DROP_IDLE: i64 = 11
 
 pub const ROLE_ACCEPT: i64 = 1
+pub const ROLE_ACCEPT_REPEATED: i64 = 2
+pub const RECONNECT_ITERATIONS: i64 = 2300
 
 pub fn entry_code(scenario: i64, role: i64) -> i64 {
     return scenario * 10 + role
@@ -450,8 +452,15 @@ fn mock_serve(stream: MockStream, scenario: i64) -> Result[void, MockError] {
 pub fn broker_entry(mode: i64, arg: i64) -> void {
     let scenario = mode / 10
     let role = mode % 10
-    if role != ROLE_ACCEPT { return }
     let listener = TcpListener { fd: arg, port: 0 }
+    if role == ROLE_ACCEPT_REPEATED {
+        for _iteration in 0..RECONNECT_ITERATIONS { mock_accept(listener, scenario) }
+    } else if role == ROLE_ACCEPT {
+        mock_accept(listener, scenario)
+    }
+}
+
+fn mock_accept(listener: TcpListener, scenario: i64) -> void {
     let mut tcp = listener.accept() catch |_| { return }
     if scenario == SCENARIO_TLS_STALL {
         mock_pause(600)

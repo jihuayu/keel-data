@@ -322,6 +322,40 @@ fn test_replacement_after_recovery(mgr: TaskMgr) -> void {
     channel.release() catch |_| {}
 }
 
+fn test_repeated_reconnects(mgr: TaskMgr) -> void {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| {
+        return fail[void]("bind repeated reconnect broker")
+    }
+    defer listener.close()
+    let brokers = TaskScope.create(mgr, monotonic_now_ns() + 60000000000)
+    defer brokers.destroy()
+    brokers.spawn(entry_code(SCENARIO_PLAIN, ROLE_ACCEPT_REPEATED), listener.fd)
+        catch |_| { return fail[void]("start repeated reconnect broker") }
+    let mut config = AmqpPoolConfig.create(plain_url(listener), 1, 1)
+    config.health_check_on_acquire = false
+    config.reconnect_backoff_ms = 0
+    config.max_reconnect_backoff_ms = 0
+    let pool = open_configured(config)
+    defer { pool.destroy() catch |_| { fail[void]("destroy reconnect stress pool") } }
+    let mut previous: u64 = 18446744073709551615
+    for _iteration in 0..RECONNECT_ITERATIONS {
+        let channel = pool.acquire_channel(deadline()) catch |_| {
+            return fail[void]("repeated reconnect still has channel storage")
+        }
+        let current = channel.connection_id()
+        assert_msg(current != previous && channel.channel_id() == 1, "replacement has a fresh socket")
+        channel.release() catch |_| { fail[void]("release repeated reconnect channel") }
+        let connection = pool.acquire_connection(deadline()) catch |_| {
+            return fail[void]("checkout socket for eviction")
+        }
+        assert_msg(connection.connection_id() == current, "evict the socket that allocated the channel")
+        connection.mark_broken() catch |_| { fail[void]("evict socket for next reconnect") }
+        previous = current
+    }
+    assert_eq(pool.stats().connections, 0)
+    assert_eq(brokers.join(), 0)
+}
+
 fn test_bounded_retry(mgr: TaskMgr) -> void {
     let mut probe = TcpListener.bind("127.0.0.1", 0) catch |_| {
         return fail[void]("reserve down port")
@@ -415,6 +449,7 @@ fn main() -> void {
     }
     test_stale_lease_after_destroy(mgr)
     test_replacement_after_recovery(mgr)
+    test_repeated_reconnects(mgr)
     test_bounded_retry(mgr)
     test_drain_inflight_dial(mgr)
     println("AMQP pool drain PASS")
