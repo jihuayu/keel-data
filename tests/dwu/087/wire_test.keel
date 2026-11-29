@@ -4,7 +4,7 @@ import std.bytes.{ByteBuffer}
 import std.encoding.{hex_decode}
 import std.text.{repeat}
 import x.amqp.exchange.{ExchangeBindOpts, ExchangeDeclareOpts, ExchangeDeleteOpts, ExchangeRequest, ExchangeType,
-    exchange_decode_channel_close}
+    exchange_alternate_exchange, exchange_decode_channel_close}
 import x.amqp.tls.{AmqpTlsError, AmqpTlsFrame}
 
 fn fail[T](message: String) -> T {
@@ -98,7 +98,14 @@ fn main() -> i64 {
     check_invalid(ExchangeRequest.Delete(max_name ++ "b", ExchangeDeleteOpts.create()), "reject oversized name")
     check_invalid(ExchangeRequest.Bind("", "src", "", ExchangeBindOpts.create()), "reject empty destination")
     check_invalid(ExchangeRequest.Unbind("dest", "", "", ExchangeBindOpts.create()), "reject empty source")
+    check_invalid(ExchangeRequest.Delete("des\rt", ExchangeDeleteOpts.create()), "reject carriage return in name")
+    check_invalid(ExchangeRequest.Bind("dest", "sr\nc", "", ExchangeBindOpts.create()), "reject line feed in source")
     check_invalid(ExchangeRequest.Bind("dest", "src", repeat("x", 256), ExchangeBindOpts.create()), "reject oversized key")
+    match exchange_alternate_exchange("fall\nback", None) {
+        Err(AmqpTlsError.Invalid(_)) => {},
+        Ok(data) => { data.destroy(); fail[void]("reject line feed in alternate-exchange name") },
+        Err(_) => { fail[void]("unexpected alternate-exchange error") },
+    }
     let bad = from_hex("0178")
     defer bad.destroy()
     check_invalid(ExchangeRequest.Bind("dest", "src", "", ExchangeBindOpts { nowait: false, arguments: Some(bad) }),
