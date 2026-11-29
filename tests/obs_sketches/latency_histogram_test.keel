@@ -77,6 +77,26 @@ test "binary64 quantile above an exact rank boundary selects the next bucket" {
     require_error(histogram.quantile(0.28), 1_000, "binary64 rank above 7/25")
 }
 
+test "saturated totals preserve quantile ranks above half" {
+    let mut histogram = LatencyHistogram.create()
+    for _ in 0..4_096 { histogram.observe_us(1) }
+    for _ in 0..4_096 { histogram.observe_us(1_000) }
+    for _ in 0..51 {
+        let copy = histogram
+        histogram.merge(copy)
+    }
+    for _ in 0..4_096 { histogram.observe_us(1) }
+    for _ in 0..4_096 { histogram.observe_us(1_000) }
+
+    // Each bucket holds 2^63 + 4,096 observations. Rank ceil(q * total)
+    // for q just above one half lies in the upper bucket even though the
+    // saturated u64 total cannot represent the exact combined weight.
+    let saturated_count: u64 = 0xffffffffffffffff
+    assert_eq(histogram.count(), saturated_count)
+    assert_msg(histogram.saturated(), "saturated total is reported")
+    assert_eq(histogram.quantile(0.5000000000000001), 1_000)
+}
+
 test "tail quantiles across orders of magnitude" {
     let mut histogram = LatencyHistogram.create()
     // 80% 10 us, 15% 1,000 us, 4.5% 100,000 us, 0.499% 1,000,000 us,

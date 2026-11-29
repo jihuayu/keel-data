@@ -104,13 +104,13 @@ impl LatencyHistogram {
         if q != q || self.count == 0 { return 0 }
         if q <= 0.0 { return self.min() }
         if q >= 1.0 { return self.max() }
-        let mut stored: u64 = 0
+        let mut stored: u128 = 0
         let mut capped: u64 = 0
         for weight in self.buckets {
-            stored += weight as u64
+            stored += weight as u128
             if weight == LATENCY_BUCKET_MAX { capped += 1 }
         }
-        let total = stored.saturating_add(self.overflow)
+        let total = stored + self.overflow as u128
         if total == 0 { return 0 }
         let extra_each: u64 = if capped == 0 { 0 } else { self.overflow / capped }
         let extra_remainder: u64 = if capped == 0 { 0 } else { self.overflow % capped }
@@ -118,21 +118,21 @@ impl LatencyHistogram {
         if rank == 0 { rank = 1 }
         if rank > total { rank = total }
 
-        let mut cumulative: u64 = 0
+        let mut cumulative: u128 = 0
         let mut lower = LATENCY_HISTOGRAM_MIN_US
         let mut capped_seen: u64 = 0
         let mut index = 0
         while index < LATENCY_HISTOGRAM_BUCKETS {
             let weight = self.buckets[index]
-            let mut effective = weight as u64
+            let mut effective = weight as u128
             if weight == LATENCY_BUCKET_MAX && capped != 0 {
-                effective = effective.saturating_add(extra_each)
+                effective += extra_each as u128
                 if capped_seen == 0 {
-                    effective = effective.saturating_add(extra_remainder)
+                    effective += extra_remainder as u128
                 }
                 capped_seen += 1
             }
-            cumulative = cumulative.saturating_add(effective)
+            cumulative += effective
             if cumulative >= rank {
                 let mut representative = latency_representative(lower)
                 if representative < self.min_us as i64 { representative = self.min_us as i64 }
@@ -193,7 +193,7 @@ impl LatencyHistogram {
 // mantissa and exponent. A floating-point ratio cannot distinguish values
 // that round to the same binary64, such as 7/25 and the next representable
 // value above it.
-@no_alloc fn latency_rank(q: f64, total: u64) -> u64 {
+@no_alloc fn latency_rank(q: f64, total: u128) -> u128 {
     let mut scaled = q
     let mut shift: i64 = 52
     while scaled < 1.0 {
@@ -201,14 +201,14 @@ impl LatencyHistogram {
         shift += 1
     }
     let mantissa = (scaled * 4_503_599_627_370_496.0) as u128
-    let product = mantissa * total as u128
+    let product = mantissa * total
     if shift >= 128 { return 1 }
     let shift_bits = shift as u128
     let quotient = product >> shift_bits
     if (quotient << shift_bits) != product {
-        return (quotient as u64).saturating_add(1)
+        return quotient + 1
     }
-    return quotient as u64
+    return quotient
 }
 
 @no_alloc fn latency_representative(lower: i64) -> i64 {
