@@ -2,6 +2,12 @@
 
 package x.nats.jetstream_admin
 
+import json
+import stream
+import consumer
+import page
+import transport
+
 import std.json.{JsonBuilder, JsonCursor}
 
 const JS_INFO: String = "$JS.API.INFO"

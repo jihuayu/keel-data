@@ -2,6 +2,9 @@
 
 package x.nats.jetstream_admin
 
+import json
+import stream
+
 import std.collections.{Vec}
 import std.json.{JsonBuilder, JsonCursor}
 import std.text.scan.{byte_len}

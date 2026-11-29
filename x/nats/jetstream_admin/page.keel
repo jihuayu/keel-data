@@ -2,6 +2,10 @@
 
 package x.nats.jetstream_admin
 
+import json
+import stream
+import consumer
+
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
 import std.json.{JsonCursor}

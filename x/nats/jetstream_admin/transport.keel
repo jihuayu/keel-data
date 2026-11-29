@@ -2,6 +2,8 @@
 
 package x.nats.jetstream_admin
 
+import json
+
 import std.bytes.{Bytes, ByteBuffer}
 import std.collections.{Vec}
 import std.crypto.{random_hex}

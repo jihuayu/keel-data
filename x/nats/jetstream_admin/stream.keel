@@ -2,6 +2,8 @@
 
 package x.nats.jetstream_admin
 
+import json
+
 import std.collections.{Vec}
 import std.json.{JsonBuilder, JsonCursor, json_get_raw}
 import std.text.{replace_all}
