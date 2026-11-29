@@ -158,6 +158,7 @@ impl Client {
             send_closed: false,
             data_ended: false,
             finished: false,
+            missing_status: false,
             locally_cancelled: false,
             status: StatusCode.Ok,
             message: "",
@@ -238,6 +239,7 @@ pub struct Call {
     send_closed: bool,
     data_ended: bool,
     finished: bool,
+    missing_status: bool,
     locally_cancelled: bool,
     status: StatusCode,
     message: String,
@@ -257,6 +259,7 @@ impl Call {
     }
 
     fn outcome(self) -> Result[Option[ByteBuffer], GrpcError] {
+        if self.missing_status { return Err(GrpcError.MissingStatus) }
         if self.status == StatusCode.Ok { return Ok(None) }
         if self.locally_cancelled { return Err(GrpcError.Cancelled) }
         return Err(GrpcError.Remote(self.status, self.message))
@@ -306,6 +309,7 @@ impl Call {
             if self.finished { return self.outcome() }
             if self.data_ended {
                 self.finished = true
+                self.missing_status = true
                 return Err(GrpcError.MissingStatus)
             }
             let event = self.transport.recv_event() catch |error| {
@@ -340,6 +344,7 @@ impl Call {
                         response.destroy()
                         if end_stream {
                             self.finished = true
+                            self.missing_status = true
                             return Err(GrpcError.MissingStatus)
                         }
                     } else {

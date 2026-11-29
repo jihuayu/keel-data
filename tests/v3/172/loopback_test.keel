@@ -5,13 +5,14 @@ import std.collections.{Vec}
 import std.fmt.{fmt_i64}
 import std.io.{Reactor}
 import std.mem.{ArenaMgr}
+import std.net.{TcpListener}
 import std.task.{TaskMgr, monotonic_now_ns}
 
 import interop.{EchoRequest, EchoResponse}
 import protobuf.{ProtoError, ProtoString}
 import rpc.grpc.{
     Client, ClientConfig, GrpcError, Metadata, MetadataError, Server, ServerCall, StatusCode,
-    Http2Error, binary_metadata, metadata, status_name,
+    Http2Config, Http2Error, Http2Event, Http2Transport, binary_metadata, metadata, status_name,
 }
 
 const UNARY: String = "/keel.contracts.data.v1.InteropService/Unary"
@@ -598,6 +599,73 @@ fn test_backpressure(port: i64) -> void {
     call.close()
 }
 
+fn serve_missing_status(mut listener: TcpListener) -> void {
+    let mut transport = Http2Transport.accept(listener, Http2Config.create()) catch |_| {
+        listener.close()
+        return
+    }
+    let mut done = false
+    while !done {
+        let event = transport.recv_event() catch |_| { break }
+        match event {
+            Http2Event.Headers(headers, _end) => headers.destroy(),
+            Http2Event.Data(data, end_stream) => {
+                data.destroy()
+                done = end_stream
+            },
+            Http2Event.Reset(_) => { done = true },
+            Http2Event.Closed => { done = true },
+        }
+    }
+    let headers = Vec[Metadata].create()
+    headers.push(Metadata { name: ":status", value: "200" })
+    headers.push(Metadata { name: "content-type", value: "application/grpc+proto" })
+    transport.send_headers(headers, true) catch |_| {}
+    headers.destroy()
+    transport.close()
+    listener.close()
+}
+
+fn test_missing_status_replay() -> void {
+    let listener = TcpListener.bind("127.0.0.1", 0) catch |_| {
+        require(false, "missing-status listener")
+        return
+    }
+    let port = listener.port
+    let tasks = TaskMgr.isolated(1, 1)
+    defer tasks.destroy()
+    tasks.spawn(move || { serve_missing_status(listener) }) catch |_| {
+        require(false, "missing-status server spawn")
+        return
+    }
+    let client = Client.connect("127.0.0.1", port) catch |_| {
+        require(false, "missing-status client")
+        return
+    }
+    let mut call = client.start_call(MISSING, 5000000000, Vec[Metadata].create()) catch |_| {
+        require(false, "missing-status start")
+        return
+    }
+    let empty = Bytes.owned_with_capacity(0) catch |_| {
+        require(false, "missing-status request")
+        call.close()
+        return
+    }
+    call.send(empty) catch |_| { require(false, "missing-status send") }
+    empty.destroy()
+    call.close_send() catch |_| {}
+    match call.recv() {
+        Err(GrpcError.MissingStatus) => {},
+        _ => require(false, "first missing-status receive"),
+    }
+    match call.recv() {
+        Err(GrpcError.MissingStatus) => {},
+        _ => require(false, "missing-status replay"),
+    }
+    call.close()
+    require(tasks.join(monotonic_now_ns() + 5000000000), "missing-status server joined")
+}
+
 fn main() -> i64 {
     let server = Server.bind("127.0.0.1", 0) catch |_| {
         require(false, "server bind")
@@ -619,6 +687,7 @@ fn main() -> i64 {
     test_cancel(port)
     test_backpressure(port)
     require(tasks.join(monotonic_now_ns() + 10000000000), "server joined")
-    println("DWU 172 gRPC loopback PASS (unary, 3 streaming shapes, deadline, cancel, backpressure)")
+    test_missing_status_replay()
+    println("DWU 172 gRPC loopback PASS (unary, 3 streaming shapes, deadline, cancel, backpressure, terminal)")
     return 0
 }
