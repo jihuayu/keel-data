@@ -1739,9 +1739,10 @@ fn pool_take_grant(pool: AmqpPool, queue: Vec[PoolWaiter], index: i64) -> Result
     if live {
         let connection = state.conns.index_get(grant.connection_slot)
         let reference = connection.runtime orelse { return Err(AmqpPoolError.InvalidLease) }
-        // A sibling may have started I/O after this grant was recorded. Its
-        // transport remains owned by this generation until it finishes.
-        if !connection.has_io() && !pool_connection_healthy(state.config, conn_runtime_load(reference)) {
+        // Keep the reservation until any sibling I/O finishes. A concurrent
+        // read can consume the bytes between poll and the health check's peek.
+        if state.config.health_check_on_acquire && connection.has_io() { return Ok(None) }
+        if !pool_connection_healthy(state.config, conn_runtime_load(reference)) {
             state = pool_evict_connection(state, grant.connection_slot)
             pool_state_store(pool.state, state)
         } else {
@@ -1964,13 +1965,11 @@ fn pool_acquire(pool: AmqpPool, mode: PoolRequestMode, deadline_ns: i64) -> Resu
         pool_offer_cached(pool, queue)
         let index = pool_request_index(queue, id)
         if pool_expired(deadline) { return Err(AmqpPoolError.TimedOut) }
+        let mut wake_deadline = deadline
         if queue.index_get(index).grant != None {
             if let Some(grant) = try pool_take_grant(pool, queue, index) { return Ok(grant) }
-            continue
-        }
-
-        let mut wake_deadline = deadline
-        if index == pool_request_head(queue) {
+            if queue.index_get(index).grant == None { continue }
+        } else if index == pool_request_head(queue) {
             let capacity = pool_find_capacity(pool_state_load(pool.state), mode)
             match capacity {
                 PoolCapacity.Wait(next_attempt) => { wake_deadline = pool_min_deadline(deadline, next_attempt) },
