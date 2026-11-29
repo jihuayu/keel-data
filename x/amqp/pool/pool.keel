@@ -715,6 +715,7 @@ struct ChannelRuntime {
     active: bool,
     confirm: bool,
     tracker: Option[ConfirmTracker],
+    unread_confirms: i64, // Pending publishes and settled results still in the tracker.
     returning: Option[PoolPendingReturn],
     returned: Option[Vec[PoolRecordedReturn]],
 }
@@ -1088,6 +1089,7 @@ fn channel_tracker_destroy(reference: ArenaRef[ChannelRuntime]) -> void {
     let mut runtime = channel_runtime_load(reference)
     if let Some(tracker) = runtime.tracker { tracker.destroy() }
     runtime.tracker = None
+    runtime.unread_confirms = 0
     runtime.confirm = false
     runtime.active = false
     runtime = pool_clear_returns(runtime)
@@ -1460,7 +1462,8 @@ fn pool_reserve_channel(state: AmqpPoolState, connection_slot: i64) -> Result[i6
     if pool_conn_open_channels(runtime) >= limit { return Err(AmqpPoolError.Exhausted) }
     let id = pool_next_channel_id(runtime, limit) orelse { return Err(AmqpPoolError.Exhausted) }
     let channel = ChannelRuntime {
-        id: id, active: true, confirm: false, tracker: None, returning: None, returned: None,
+        id: id, active: true, confirm: false, tracker: None, unread_confirms: 0,
+        returning: None, returned: None,
     }
     for index in 0..runtime.channels.len() {
         let mut entry = runtime.channels.index_get(index)
@@ -2641,6 +2644,7 @@ fn pool_release_channel_lease(pool: AmqpPool, connection_slot: i64,
                     }
                     let mut updated = channel_runtime_load(entry.runtime)
                     updated.tracker = Some(tracker)
+                    updated.unread_confirms = 0
                     channel_runtime_store(entry.runtime, pool_clear_returns(updated))
                 }
             }
@@ -2811,6 +2815,7 @@ impl ChannelLease {
                 return Err(pool_confirm_error(error))
             }
             channel.tracker = Some(tracker)
+            channel.unread_confirms += 1
             channel_runtime_store(entry.runtime, channel)
         }
         conn_runtime_send(self.pool, self.connection_slot, 1, self.channel_id, method, operation_deadline) catch |error| {
@@ -2901,12 +2906,14 @@ impl ChannelLease {
                 return Err(pool_confirm_error(error))
             }
             channel.tracker = Some(tracker)
-            channel_runtime_store(entry.runtime, channel)
             if let Some(result) = taken {
+                channel.unread_confirms -= 1
+                channel_runtime_store(entry.runtime, channel)
                 let owned = pool_materialize_return(channel, result)
                 self.pool.unlock()
                 return Ok(owned)
             }
+            channel_runtime_store(entry.runtime, channel)
             let _ = try pool_poll_for_lease(self, state, deadline)
         }
         return Err(AmqpPoolError.Closed)
@@ -2932,20 +2939,18 @@ impl ChannelLease {
                 let _ = try pool_poll_for_lease(self, state, deadline)
                 continue
             }
-            let results = Vec[PublishConfirmation].try_owned_with_capacity(0) orelse {
+            let mut channel = found.runtime
+            // Once every publish has settled, each unread sequence yields one result.
+            let results = Vec[PublishConfirmation].try_owned_with_capacity(channel.unread_confirms) orelse {
                 self.pool.unlock()
                 return Err(AmqpPoolError.OutOfMemory)
             }
-            // The tracker's bounded result window is at most twice its inflight limit.
-            while true {
-                if !results.try_reserve(results.len() + 1) {
-                    results.destroy()
-                    self.pool.unlock()
-                    return Err(AmqpPoolError.OutOfMemory)
-                }
+            for _index in 0..channel.unread_confirms {
                 let result = tracker.take_next() orelse { break }
-                results.push(pool_materialize_return(found.runtime, result))
+                results.push(pool_materialize_return(channel, result))
             }
+            channel.unread_confirms -= results.len()
+            channel_runtime_store(found.entry.runtime, channel)
             self.pool.unlock()
             return Ok(results)
         }

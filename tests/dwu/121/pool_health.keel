@@ -173,6 +173,9 @@ fn test_mandatory_return(mgr: TaskMgr) -> void {
         "empty mandatory publish is settled")
     let empty_return = empty_result.returned orelse { return fail[void]("missing empty return") }
     assert_msg(empty_return.body_size == 0, "empty return finishes at the header")
+    let drained = channel.wait_for_all(deadline()) catch |_| { return fail[void]("read drained confirm batch") }
+    defer drained.destroy()
+    assert_eq(drained.len(), 0)
     channel.release() catch |_| { fail[void]("release mandatory publisher") }
     assert_msg(returned.reply_code == 312 && returned.reply_text == "NO_ROUTE" &&
         returned.exchange == "" && returned.routing_key == "key" && returned.body_size == 1,
