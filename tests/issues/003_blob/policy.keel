@@ -1,0 +1,82 @@
+package main
+
+import std.bytes.{Bytes}
+import std.resilience.{RetryPolicy}
+import std.task.{monotonic_now_ns}
+import x.blob.{BlobErr, BlobOperator, BlobPolicy, BlobPolicyConfig, ChaosBlob, ChaosConfig, MemBlob}
+
+fn hedge_policy() -> void {
+    let mem = MemBlob.create()
+    defer mem.destroy()
+    let data = Bytes.owned_from_str("abcdef") catch |_| { assert_msg(false, "input"); return }
+    defer data.destroy()
+    let _ = mem.put("object", data) catch |_| { assert_msg(false, "put object"); return }
+
+    let mut faults = ChaosConfig.create(2)
+    faults.latency_per_million = 500000
+    faults.latency_ns = 500000000
+    let chaos = ChaosBlob.create(mem, faults)
+    defer chaos.destroy()
+    let mut config = BlobPolicyConfig.create()
+    config.max_concurrent = 2
+    config.hedge_after_ns = 10000000
+    let policy = BlobPolicy.create(chaos, config)
+    defer policy.destroy()
+
+    let start = monotonic_now_ns()
+    let output = policy.read_range("object", 1, 3) catch |_| { assert_msg(false, "hedged range"); return }
+    defer output.destroy()
+    assert_eq(output.to_str() catch |_| { "" }, "bcd")
+    let stats = policy.stats()
+    assert_eq(stats.hedges_started, 1)
+    assert_eq(stats.hedges_won, 1)
+    assert_eq(stats.peak_active, 2)
+    assert_eq(stats.active, 0)
+    assert_msg(monotonic_now_ns() - start < faults.latency_ns, "slow loser delayed the hedge result")
+}
+
+fn retry_and_rate_policy() -> void {
+    let mem = MemBlob.create()
+    defer mem.destroy()
+    let data = Bytes.owned_from_str("abc") catch |_| { assert_msg(false, "input"); return }
+    defer data.destroy()
+    let _ = mem.put("object", data) catch |_| { assert_msg(false, "put object"); return }
+
+    let mut faults = ChaosConfig.create(2)
+    faults.rate_limit_per_million = 500000
+    let chaos = ChaosBlob.create(mem, faults)
+    defer chaos.destroy()
+    let mut config = BlobPolicyConfig.create()
+    config.retry = RetryPolicy.create(2, 1, 1)
+    let retrying = BlobPolicy.create(chaos, config)
+    defer retrying.destroy()
+    let dst: []mut u8 = [0, 0, 0]
+    let got = retrying.read_range_into("object", 0, dst) catch |_| { assert_msg(false, "retry"); return }
+    assert_eq(got as i64, 3)
+    assert_eq(dst[0] as i64, 97)
+    assert_eq(retrying.stats().admitted, 2)
+    assert_eq(retrying.stats().retries, 1)
+
+    config.burst = 1
+    config.rate_per_sec = 0
+    let limited = BlobPolicy.create(mem, config)
+    defer limited.destroy()
+    let _ = limited.stat("object") catch |_| { assert_msg(false, "initial token"); return }
+    match limited.stat("object") {
+        Err(BlobErr.RateLimited) => {},
+        _ => assert_msg(false, "bucket allowed more than one request"),
+    }
+    let stats = limited.stats()
+    assert_eq(stats.admitted, 1)
+    assert_eq(stats.throttled, 2)
+    assert_eq(stats.retries, 1)
+    assert_eq(stats.active, 0)
+}
+
+fn main() -> void {
+    hedge_policy()
+    retry_and_rate_policy()
+}
+
+test "tail-cut hedged read" { hedge_policy() }
+test "bounded retries and token bucket" { retry_and_rate_policy() }

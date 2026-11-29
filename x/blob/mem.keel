@@ -26,8 +26,8 @@ fn mem_release(object: MemObject) -> void {
         let text = object.text
         let count = object.refs
         data.destroy()
-        text.destroy()
         count.destroy()
+        text.destroy()
     }
 }
 
@@ -69,11 +69,10 @@ fn mem_put(self: MemBlob, key: String, data: Bytes, opts: PutOpts) -> Result[Str
         copy.destroy()
         return Err(BlobErr.Corrupt)
     }
-    let refs = Mutex[i64].create(1)
     with (mem: text) {
         let object = MemObject {
             data: copy, etag: blob_copy_text(etag), content_type: blob_copy_text(opts.content_type),
-            text: text, refs: refs,
+            text: text, refs: Mutex[i64].create(1),
         }
         // HashMap.insert retains the old key on overwrite.
         if let Some(old) = state.objects.remove(key) { mem_release(old) }
