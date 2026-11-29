@@ -768,6 +768,7 @@ struct ConnWaiter {
     deadline_ns: i64,
     signal: Completion,
     grant: i64,
+    grant_generation: u64,
 }
 
 struct ChannelWaiter {
@@ -776,6 +777,7 @@ struct ChannelWaiter {
     signal: Completion,
     confirms: bool,
     grant_connection: i64,
+    grant_connection_generation: u64,
     grant_channel: i64,
     grant_generation: u64,
 }
@@ -1342,6 +1344,7 @@ fn pool_conn_handoff(mut state: AmqpPoolState) -> AmqpPoolState {
         state.conns.set(selected, entry)
         state.active_connections += 1
         waiter.grant = selected
+        waiter.grant_generation = entry.generation
         state.conn_waiters.set(index, waiter)
         waiter.signal.complete()
     }
@@ -1401,6 +1404,7 @@ fn pool_channel_handoff(mut state: AmqpPoolState) -> AmqpPoolState {
         }
         state.active_channels += 1
         waiter.grant_connection = found_connection
+        waiter.grant_connection_generation = connection.generation
         waiter.grant_channel = found_channel
         state.channel_waiters.set(index, waiter)
         waiter.signal.complete()
@@ -1799,9 +1803,10 @@ fn conn_runtime_destroy_value(mut runtime: ConnRuntime) -> void {
     runtime.broken = true
 }
 
-fn pool_reset_conn_grant(mut state: AmqpPoolState, slot: i64) -> AmqpPoolState {
+fn pool_reset_conn_grant(mut state: AmqpPoolState, slot: i64, generation: u64) -> AmqpPoolState {
+    if slot < 0 || slot >= state.conns.len() { return state }
     let entry = state.conns.index_get(slot)
-    if entry.phase != ConnPhase.Exclusive { return state }
+    if entry.phase != ConnPhase.Exclusive || entry.generation != generation { return state }
     let healthy = match entry.runtime {
         Some(reference) => conn_runtime_is_open(conn_runtime_load(reference)),
         None => false,
@@ -1836,7 +1841,7 @@ fn pool_wait_connection(pool: AmqpPool, deadline_ns: i64) -> Result[ConnectionLe
     let id = state.next_waiter_id
     state.next_waiter_id = id.wrapping_add(1)
     state.conn_waiters.push(ConnWaiter {
-        id: id, deadline_ns: deadline_ns, signal: signal, grant: WAIT_PENDING,
+        id: id, deadline_ns: deadline_ns, signal: signal, grant: WAIT_PENDING, grant_generation: 0,
     })
     pool_state_store(pool.state, state)
     pool.unlock()
@@ -1862,9 +1867,9 @@ fn pool_wait_connection(pool: AmqpPool, deadline_ns: i64) -> Result[ConnectionLe
     let canceled = is_canceled() || wait_canceled
     let timed_out = pool_expired(deadline_ns) || wait_timed_out ||
         waiter.grant == WAIT_EXPIRED
-    if waiter.grant >= 0 {
+    if waiter.grant >= 0 && waiter.grant < state.conns.len() {
         if canceled || timed_out {
-            state = pool_reset_conn_grant(state, waiter.grant)
+            state = pool_reset_conn_grant(state, waiter.grant, waiter.grant_generation)
             state = pool_conn_handoff(state)
             state = pool_channel_handoff(state)
             pool_state_store(pool.state, state)
@@ -1874,7 +1879,8 @@ fn pool_wait_connection(pool: AmqpPool, deadline_ns: i64) -> Result[ConnectionLe
             return Err(AmqpPoolError.TimedOut)
         }
         let entry = state.conns.index_get(waiter.grant)
-        if entry.phase != ConnPhase.Exclusive {
+        if state.phase != PoolPhase.Open || entry.phase != ConnPhase.Exclusive ||
+            entry.generation != waiter.grant_generation {
             pool_state_store(pool.state, state)
             pool.unlock()
             signal.destroy()
@@ -2159,23 +2165,27 @@ impl ConnectionLease {
     }
 }
 
-fn pool_channel_reset_grant(mut state: AmqpPoolState, connection_slot: i64,
-    channel_slot: i64,
-) -> AmqpPoolState {
-    let connection = state.conns.index_get(connection_slot)
-    if connection.phase != ConnPhase.Active { return state }
-    if let Some(reference) = connection.runtime {
-        let mut runtime = conn_runtime_load(reference)
-        if channel_slot < runtime.channels.len() {
-            let mut entry = runtime.channels.index_get(channel_slot)
-            if entry.phase == ChannelPhase.Leased {
-                entry.phase = ChannelPhase.Open
-                runtime.channels.set(channel_slot, entry)
-                if state.active_channels > 0 { state.active_channels -= 1 }
-                conn_runtime_store(reference, runtime)
-            }
-        }
-    }
+fn pool_channel_grant_entry(state: AmqpPoolState, waiter: ChannelWaiter) -> Option[ChannelEntry] {
+    if waiter.grant_connection < 0 || waiter.grant_connection >= state.conns.len() { return None }
+    let connection = state.conns.index_get(waiter.grant_connection)
+    if connection.phase != ConnPhase.Active ||
+        connection.generation != waiter.grant_connection_generation { return None }
+    let reference = connection.runtime orelse { return None }
+    let runtime = conn_runtime_load(reference)
+    if waiter.grant_channel < 0 || waiter.grant_channel >= runtime.channels.len() { return None }
+    let entry = runtime.channels.index_get(waiter.grant_channel)
+    if entry.phase != ChannelPhase.Leased || entry.generation != waiter.grant_generation { return None }
+    return Some(entry)
+}
+
+fn pool_channel_reset_grant(mut state: AmqpPoolState, waiter: ChannelWaiter) -> AmqpPoolState {
+    let mut entry = pool_channel_grant_entry(state, waiter) orelse { return state }
+    let connection = state.conns.index_get(waiter.grant_connection)
+    let reference = connection.runtime orelse { return state }
+    let runtime = conn_runtime_load(reference)
+    entry.phase = ChannelPhase.Open
+    runtime.channels.set(waiter.grant_channel, entry)
+    state.active_channels -= 1
     return state
 }
 
@@ -2204,7 +2214,8 @@ fn pool_wait_channel(pool: AmqpPool, confirms: bool,
     state.next_waiter_id = id.wrapping_add(1)
     state.channel_waiters.push(ChannelWaiter {
         id: id, deadline_ns: deadline_ns, signal: signal, confirms: confirms,
-        grant_connection: WAIT_PENDING, grant_channel: NO_INDEX, grant_generation: 0,
+        grant_connection: WAIT_PENDING, grant_connection_generation: 0,
+        grant_channel: NO_INDEX, grant_generation: 0,
     })
     pool_state_store(pool.state, state)
     pool.unlock()
@@ -2232,8 +2243,7 @@ fn pool_wait_channel(pool: AmqpPool, confirms: bool,
         waiter.grant_connection == WAIT_EXPIRED
     if waiter.grant_connection >= 0 && waiter.grant_channel >= 0 {
         if canceled || timed_out {
-            state = pool_channel_reset_grant(state, waiter.grant_connection,
-                waiter.grant_channel)
+            state = pool_channel_reset_grant(state, waiter)
             state = pool_channel_handoff(state)
             state = pool_conn_handoff(state)
             pool_state_store(pool.state, state)
@@ -2242,33 +2252,19 @@ fn pool_wait_channel(pool: AmqpPool, confirms: bool,
             if canceled { return Err(AmqpPoolError.Canceled) }
             return Err(AmqpPoolError.TimedOut)
         }
-        let connection = state.conns.index_get(waiter.grant_connection)
-        if connection.phase != ConnPhase.Active {
-            pool_state_store(pool.state, state)
+        let entry = pool_channel_grant_entry(state, waiter) orelse {
             pool.unlock()
             signal.destroy()
-            return Err(AmqpPoolError.InvalidLease)
+            return Err(if state.phase == PoolPhase.Open { AmqpPoolError.InvalidLease } else { AmqpPoolError.Closed })
         }
-        let connection_generation = connection.generation
-        let connection_id = connection.connection_id
-        let channel_id = match connection.runtime {
-            Some(reference) => {
-                let runtime = conn_runtime_load(reference)
-                runtime.channels.index_get(waiter.grant_channel).id
-            },
-            None => {
-                pool.unlock()
-                signal.destroy()
-                return Err(AmqpPoolError.InvalidLease)
-            },
-        }
+        let connection_id = state.conns.index_get(waiter.grant_connection).connection_id
         pool_state_store(pool.state, state)
         pool.unlock()
         signal.destroy()
         return Ok(ChannelLease {
             pool: pool, connection_slot: waiter.grant_connection,
-            channel_slot: waiter.grant_channel, connection_generation: connection_generation,
-            connection_id: connection_id, channel_id: channel_id,
+            channel_slot: waiter.grant_channel, connection_generation: waiter.grant_connection_generation,
+            connection_id: connection_id, channel_id: entry.id,
             generation: waiter.grant_generation, confirms: confirms,
         })
     }
