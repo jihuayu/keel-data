@@ -181,10 +181,12 @@ fn after_info(wire: MockWire) -> Result[MockWire, NetErr] {
 
 fn plain_session(listener: TcpListener) -> Result[MockWire, NetErr] {
     let mut stream = try listener.accept()
+    errdefer stream.close()
     try tcp_send(stream, "INFO {\"server_id\":\"kv-watch\",\"headers\":true," ++
         "\"max_payload\":1048576,\"tls_required\":false}\r\n",
     )
-    return after_info(MockWire.Plain(stream))
+    let wire = try after_info(MockWire.Plain(stream))
+    return Ok(wire)
 }
 
 fn tls_session(listener: TcpListener) -> Result[MockWire, NetErr] {
