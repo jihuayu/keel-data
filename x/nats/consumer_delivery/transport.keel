@@ -830,6 +830,15 @@ impl DeliveryClient {
         return result
     }
 
+    pub fn publish(mut self, subject: String, reply: Option[String], payload: ByteBuffer,
+        deadline_ns: i64,
+    ) -> Result[void, DeliveryError] {
+        let outcome = self.publish_raw(subject, reply, payload, deadline_ns)
+        if let Some(error) = outcome.error { return Err(error) }
+        if !outcome.done { return Err(DeliveryError.TimedOut) }
+        return Ok(void)
+    }
+
     pub fn receive_for(mut self, sid: i64,
         deadline_ns: i64,
     ) -> Result[DeliveryMessage, DeliveryError] {
