@@ -26,6 +26,7 @@ const CONSUMER: String = "{\"stream_name\":\"ORDERS\",\"name\":\"worker\",\"conf
 const STREAM_NOT_FOUND: String = "{\"error\":{\"code\":404,\"err_code\":10059,\"description\":\"stream not found\"}}"
 const CONSUMER_NOT_FOUND: String = "{\"error\":{\"code\":404,\"err_code\":10014,\"description\":\"consumer not found\"}}"
 const INVALID_CONFIG: String = "{\"error\":{\"code\":400,\"err_code\":10052,\"description\":\"invalid configuration\"}}"
+const OVERSIZED_RESPONSE: i64 = 8388609
 
 fn require(condition: bool, label: String) -> void {
     if !condition { println("FAIL: " ++ label) }
@@ -271,7 +272,7 @@ fn greeting(wire: BrokerWire) -> Result[void, NetErr] {
     return wire.send("PONG\r\n")
 }
 
-enum BrokerMode { Full, TlsRoundTrip, Timeout, PartialTimeout, ControlFlood, Disconnect, Cancel }
+enum BrokerMode { Full, TlsRoundTrip, Timeout, PartialTimeout, ControlFlood, OversizedFrame, Disconnect, Cancel }
 
 fn control_flood(wire: BrokerWire) -> Result[void, NetErr] {
     let start = monotonic_now_ns()
@@ -298,6 +299,10 @@ fn broker_session(wire: BrokerWire, mode: BrokerMode, waiting: Completion) -> Re
     waiting.complete()
     if mode == BrokerMode.Disconnect { return Ok(void) }
     if mode == BrokerMode.ControlFlood { return control_flood(wire) }
+    if mode == BrokerMode.OversizedFrame {
+        try wire.send("MSG " ++ request.inbox ++ " " ++ request.sid ++ " " ++
+            fmt_i64(OVERSIZED_RESPONSE) ++ "\r\n")
+    }
     if mode == BrokerMode.PartialTimeout {
         try wire.send("MSG " ++ request.inbox ++ " " ++ request.sid ++ " 100\r\n{")
     }
@@ -509,7 +514,7 @@ fn cancel_flow(port: i64, secure: bool, waiting: Completion) -> Result[void, JsE
 fn run_client(port: i64, secure: bool, mode: BrokerMode, waiting: Completion) -> Result[void, JsError] {
     if mode == BrokerMode.Cancel { return cancel_flow(port, secure, waiting) }
     let timeout = if mode == BrokerMode.Timeout || mode == BrokerMode.PartialTimeout ||
-        mode == BrokerMode.ControlFlood { 250 } else { 5000 }
+        mode == BrokerMode.ControlFlood || mode == BrokerMode.OversizedFrame { 250 } else { 5000 }
     let mut flow = ManagementFixture { admin: try connect(port, secure, timeout) }
     defer flow.admin.destroy()
     if mode == BrokerMode.Full || mode == BrokerMode.TlsRoundTrip {
@@ -530,6 +535,15 @@ fn run_client(port: i64, secure: bool, mode: BrokerMode, waiting: Completion) ->
         }
         try flow.admin.close()
         require(!flow.admin.is_open(), "closed admin")
+        return Ok(void)
+    }
+    if mode == BrokerMode.OversizedFrame {
+        require(match flow.admin.account_info() {
+            Err(JsError.Core(NatsError.Protocol(_))) => !secure,
+            Err(JsError.Tls(_)) => secure,
+            _ => false,
+        }, "oversized response frame rejected before buffering")
+        require(!flow.admin.is_open(), "oversized response closes client")
         return Ok(void)
     }
     let start = monotonic_now_ns()
@@ -571,11 +585,13 @@ fn main() -> i32 {
     run_fixture(false, BrokerMode.Timeout) catch |error| { require(false, "core timeout: " ++ error_label(error)) }
     run_fixture(false, BrokerMode.PartialTimeout) catch |error| { require(false, "partial reply: " ++ error_label(error)) }
     run_fixture(false, BrokerMode.ControlFlood) catch |error| { require(false, "core control flood: " ++ error_label(error)) }
+    run_fixture(false, BrokerMode.OversizedFrame) catch |error| { require(false, "core oversized frame: " ++ error_label(error)) }
     run_fixture(false, BrokerMode.Disconnect) catch |error| { require(false, "disconnect: " ++ error_label(error)) }
     run_fixture(false, BrokerMode.Cancel) catch |error| { require(false, "core cancel: " ++ error_label(error)) }
     run_fixture(true, BrokerMode.TlsRoundTrip) catch |error| { require(false, "TLS management: " ++ error_label(error)) }
     run_fixture(true, BrokerMode.Timeout) catch |error| { require(false, "TLS timeout: " ++ error_label(error)) }
     run_fixture(true, BrokerMode.ControlFlood) catch |error| { require(false, "TLS control flood: " ++ error_label(error)) }
+    run_fixture(true, BrokerMode.OversizedFrame) catch |error| { require(false, "TLS oversized frame: " ++ error_label(error)) }
     run_fixture(true, BrokerMode.Cancel) catch |error| { require(false, "TLS cancel: " ++ error_label(error)) }
     println("DWU 085 JetStream loopback broker OK")
     return 0

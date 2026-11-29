@@ -96,7 +96,7 @@ fn js_take_reply(payload: ByteBuffer, headers: Option[ByteBuffer]) -> Result[Byt
             return Err(JsError.NoResponders)
         }
     }
-    if payload.len() > JS_JSON_LIMIT {
+    if payload.len() > JS_MAX_RESPONSE_BYTES {
         payload.destroy()
         return Err(JsError.InvalidResponse("JetStream JSON exceeds limit"))
     }
@@ -164,7 +164,11 @@ impl JetStreamAdmin {
     pub fn connect(host: String, port: i64, config: NatsConfig) -> Result[JetStreamAdmin, JsError] {
         try js_validate_timeout(config.request_timeout_ms)
         if is_canceled() { return Err(JsError.Canceled) }
-        let client = NatsClient.connect(host, port, config) catch |error| { return Err(js_core_error(error)) }
+        let mut settings = config
+        if settings.max_message_bytes > JS_MAX_RESPONSE_BYTES {
+            settings.max_message_bytes = JS_MAX_RESPONSE_BYTES
+        }
+        let client = NatsClient.connect(host, port, settings) catch |error| { return Err(js_core_error(error)) }
         return Ok(JetStreamAdmin.create(JsTransport.Core(JsCoreConnection { client: client }), config.request_timeout_ms))
     }
 
@@ -173,7 +177,11 @@ impl JetStreamAdmin {
     ) -> Result[JetStreamAdmin, JsError] {
         try js_validate_timeout(config.request_timeout_ms)
         if is_canceled() { return Err(JsError.Canceled) }
-        let client = NatsTlsClient.connect(host, port, config, tls) catch |error| { return Err(js_tls_error(error)) }
+        let mut settings = config
+        if settings.max_message_bytes > JS_MAX_RESPONSE_BYTES {
+            settings.max_message_bytes = JS_MAX_RESPONSE_BYTES
+        }
+        let client = NatsTlsClient.connect(host, port, settings, tls) catch |error| { return Err(js_tls_error(error)) }
         return Ok(JetStreamAdmin.create(JsTransport.Tls(JsTlsConnection { client: client }), config.request_timeout_ms))
     }
 

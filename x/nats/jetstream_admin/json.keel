@@ -10,7 +10,8 @@ import std.time.{DateTime}
 import x.nats.{NatsError}
 import x.nats.tls.{NatsTlsError}
 
-const JS_JSON_LIMIT: i64 = 8388608
+const JS_MAX_RESPONSE_BYTES: i64 = 8388608
+const JS_JSON_LIMIT: i64 = JS_MAX_RESPONSE_BYTES
 const JS_ARRAY_LIMIT: i64 = 1024
 const JS_I32_MAX: i64 = 2147483647
 const JS_I64_MAX: i64 = 9223372036854775807
