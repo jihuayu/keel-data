@@ -229,7 +229,7 @@ impl JsConnection {
 
     fn apply_info(mut self, info: NatsTlsInfo) -> Result[void, PubAckError] {
         if info.max_payload != None { self.server_max_payload = info.max_payload orelse self.server_max_payload }
-        self.headers = info.headers
+        self.headers = self.headers || info.headers
         if self.plain != None && info.tls_required {
             return Err(PubAckError.Protocol("NATS server requires TLS"))
         }
@@ -450,10 +450,10 @@ impl JsConnection {
             chunk.destroy()
             self.chunk = None
         }
-        if deadline_ns > 0 {
-            if monotonic_now_ns() >= deadline_ns { return Err(PubAckError.TimedOut) }
-            if self.plain != None { try self.wait_readable(deadline_ns) }
+        if deadline_ns > 0 && monotonic_now_ns() >= deadline_ns {
+            return Err(PubAckError.TimedOut)
         }
+        if self.plain != None { try self.wait_readable(deadline_ns) }
         let chunk = try self.recv_chunk(deadline_ns)
         if chunk.is_empty() {
             chunk.destroy()
