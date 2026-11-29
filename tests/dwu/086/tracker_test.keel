@@ -192,6 +192,43 @@ fn test_results_and_failure() -> void {
     assert_msg(state.take_next() == None, "no results remain")
 }
 
+fn test_release() -> void {
+    let mut state = tracker(2)
+    defer state.destroy()
+    assert_msg(reservation(state.reserve("_INBOX.e.1", PubAckExpectation.none())) == 1,
+        "reserve released first publish",
+    )
+    assert_msg(reservation(state.reserve("_INBOX.e.2", PubAckExpectation.none())) == 2,
+        "reserve released second publish",
+    )
+    assert_msg(state.release(1, "_INBOX.e.other") == Err(
+        PubAckError.UnknownInbox("_INBOX.e.other"),
+    ), "release requires the matching inbox",
+    )
+    assert_msg(state.release(1, "_INBOX.e.1") == Ok(void), "release first reservation")
+    assert_msg(state.inflight() == 1 && state.next_publish_seqno() == 3,
+        "releasing an older reservation preserves the sequence",
+    )
+    assert_msg(state.release(2, "_INBOX.e.2") == Ok(void), "release latest reservation")
+    assert_msg(state.inflight() == 0 && state.next_publish_seqno() == 2,
+        "releasing the latest reservation reuses its sequence",
+    )
+    assert_msg(reservation(state.reserve("_INBOX.e.3", PubAckExpectation.none())) == 2,
+        "released sequence is reusable",
+    )
+    state.settle("_INBOX.e.3", ack("EVENTS", 3, false)) catch |_| {
+        fail[void]("settle reused sequence")
+    }
+    assert_msg(state.release(2, "_INBOX.e.3") == Err(
+        PubAckError.Protocol("JetStream publish reservation already settled"),
+    ), "a settled publish cannot be released",
+    )
+    assert_msg(take(state, 2, "_INBOX.e.3") == PubAckOutcome.Acked(
+        ack("EVENTS", 3, false),
+    ), "settled reservation remains available",
+    )
+}
+
 fn test_validation_and_all() -> void {
     let mut state = tracker(2)
     defer state.destroy()
@@ -230,6 +267,7 @@ fn main() -> i64 {
     test_window()
     test_validation()
     test_results_and_failure()
+    test_release()
     test_validation_and_all()
     println("x.nats.publish_ack tracker PASS")
     return 0

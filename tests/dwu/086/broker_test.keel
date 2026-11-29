@@ -13,7 +13,7 @@ import std.fmt.{fmt_i64}
 import std.io.{Reactor}
 import std.net.{NetErr, TcpStream, tcp_listen_loopback}
 import std.sync.{Channel, Completion}
-import std.task.{TaskMgr, TaskScope, cancel_current, monotonic_now_ns}
+import std.task.{TaskMgr, TaskScope, cancel_current, monotonic_now_ns, with_cancel_shield}
 import std.text.scan.{byte_len, byte_slice, contains, ends_with, starts_with}
 import std.text.{parse_i64, split_vec}
 
@@ -398,11 +398,20 @@ fn mode_blocked_write(stream: TcpStream, prefix: String, mode: i64,
     return Ok(void)
 }
 
+fn mode_enclosing_deadline(stream: TcpStream, prefix: String) -> Result[void, NetErr] {
+    let pending = try mock_publish(stream)
+    defer pending.destroy()
+    expect_inbox(pending, prefix, 1, "enclosing deadline pending inbox")
+    require(pending.subject == "events.pending", "enclosing deadline pending subject")
+    try mock_send_ack(stream, pending.inbox, "{\"stream\":\"EVENTS\",\"seq\":901}")
+    return mock_eof(stream, "expired enclosing deadline sent no PUB bytes")
+}
+
 fn nats_mock(events: Channel) -> Result[void, NetErr] {
     let mut listener = try tcp_listen_loopback()
     defer listener.close()
     events.send(listener.port) catch |_| { return Err(NetErr.IoFailed) }
-    for mode in 0..15 {
+    for mode in 0..16 {
         let mut stream = try listener.accept()
         defer stream.close()
         let prefix = try mock_handshake(stream, mode)
@@ -418,6 +427,7 @@ fn nats_mock(events: Channel) -> Result[void, NetErr] {
         else if mode == 9 { try mode_cross_publisher_b(stream, prefix) }
         else if mode == 10 { try mode_partial_frame(stream, prefix) }
         else if mode == 11 { try mock_eof(stream, "cancelled caller sent no PUB bytes") }
+        else if mode == 15 { try mode_enclosing_deadline(stream, prefix) }
         else { try mode_blocked_write(stream, prefix, mode, events) }
     }
     return Ok(void)
@@ -846,6 +856,61 @@ fn scoped_write(port: i64, tasks: TaskMgr, events: Channel,
     return Ok(void)
 }
 
+fn enclosing_deadline(port: i64, tasks: TaskMgr) -> Result[void, PubAckError] {
+    let data = payload("e")
+    defer data.destroy()
+    let mut client = try JetStreamPublisher.connect_with_window("127.0.0.1", port,
+        NatsConfig.create(), 2,
+    )
+    let pending = try client.publish("events.pending", data, PublishOptions.create())
+    let finished = Completion.create()
+    defer finished.destroy()
+    let task_deadline = deadline_ms(500)
+    let scope = TaskScope.create(tasks, task_deadline)
+    defer scope.destroy()
+    scope.spawn(move || {
+        defer finished.complete()
+        let mut current = client
+        defer current.destroy()
+        let pause = Reactor.create()
+        defer pause.destroy()
+        pause.sleep_ns(800000000) catch |_| {}
+        require(monotonic_now_ns() >= task_deadline,
+            "enclosing deadline elapsed before publish",
+        )
+        match current.publish_sync("events.after", data, PublishOptions.create(),
+            deadline_ms(5000),
+        ) {
+            Ok(_) => { require(false, "expired enclosing deadline published") },
+            Err(error) => {
+                require(error == PubAckError.TimedOut,
+                    "expired enclosing deadline error " ++ error_label(error),
+                )
+            },
+        }
+        require(current.is_open() && current.inflight() == 1 &&
+            current.next_publish_seqno() == 2,
+            "expired enclosing deadline preserves the connection and pending publish",
+        )
+        let ack = with_cancel_shield(5000, || {
+            return current.wait_for(pending, deadline_ms(5000))
+        }) catch |error| {
+            require(false, "pending publish failed: " ++ error_label(error))
+            return
+        }
+        require(ack.stream == "EVENTS" && ack.seq == 901,
+            "pending publish succeeds after expired enclosing deadline",
+        )
+        require(current.is_open(), "pending ack preserves the connection")
+        current.close()
+    }) catch |_| { return Err(PubAckError.Closed) }
+    finished.wait_until(deadline_ms(2000)) catch |_| {
+        require(false, "enclosing deadline flow did not finish")
+    }
+    scope.join()
+    return Ok(void)
+}
+
 fn keel_vthread_entry(entry: i64, arg: i64) -> void {
     if entry != 1 { return }
     let events = Channel.from_task_arg(arg) orelse {
@@ -930,6 +995,10 @@ fn main() -> i64 {
     }
     scoped_write(port, writers, broker_events, false) catch |_| {
         require(false, "inherited write deadline flow")
+    }
+    enclosing_deadline(port, writers) catch |error| {
+        eprintln(error_label(error))
+        require(false, "expired enclosing deadline flow")
     }
     require(manager.join(monotonic_now_ns() + 10000000000) && manager.completed() == 1,
         "join mock NATS broker",
