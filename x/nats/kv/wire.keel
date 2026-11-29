@@ -741,7 +741,12 @@ impl KvConnection {
             if message.sid == sid && (subject == None || subject == Some(message.subject)) {
                 return Ok(message)
             }
-            try self.stash(message)
+            // A connection waits on only one one-shot inbox at a time.
+            if message.sid == self.inbox_sid {
+                message.destroy()
+            } else {
+                try self.stash(message)
+            }
         }
         return Err(KvError.Protocol("missing NATS reply"))
     }
