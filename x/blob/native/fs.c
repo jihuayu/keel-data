@@ -44,6 +44,7 @@ enum {
     ETAG_BYTES = 32,
     HEADER_BYTES = 8 + ETAG_BYTES,
     KEY_LENGTH_HIGH_BYTE = 7,
+    ROOT_ONLY_BIT = 0x40,
     LEGACY_SHADOW_BIT = 0x80,
     MAX_TYPE_BYTES = 65535,
     MAX_KEY_BYTES = 4095,
@@ -76,7 +77,7 @@ typedef struct {
     size_t key_length;
     uint8_t etag[ETAG_BYTES];
     bool deleted;
-    bool shadows_legacy;
+    bool root_only;
     blob_read_slots *slots;
 } blob_file;
 
@@ -247,8 +248,9 @@ static blob_file open_object(int parent, const char *name, bool legacy, const at
         }
         size_t length = (size_t)header[4] | ((size_t)header[5] << 8);
         uint8_t key_high = header[KEY_LENGTH_HIGH_BYTE];
-        bool shadows_legacy = !legacy && (key_high & LEGACY_SHADOW_BIT) != 0;
-        if (shadows_legacy) key_high &= ~LEGACY_SHADOW_BIT;
+        bool root_only = !legacy &&
+            (key_high & (ROOT_ONLY_BIT | LEGACY_SHADOW_BIT)) == ROOT_ONLY_BIT;
+        if (!legacy) key_high &= ~(ROOT_ONLY_BIT | LEGACY_SHADOW_BIT);
         size_t key_length = (size_t)header[6] | ((size_t)key_high << 8);
         int64_t start = HEADER_BYTES + (int64_t)(key_length + length);
         if ((legacy ? key_length == 0 : key_length > 0 && key_length <= MAX_KEY_BYTES) &&
@@ -259,7 +261,7 @@ static blob_file open_object(int parent, const char *name, bool legacy, const at
             file.key_length = key_length;
             memcpy(file.etag, header + 8, ETAG_BYTES);
             file.deleted = deleted;
-            file.shadows_legacy = shadows_legacy;
+            file.root_only = root_only;
             return file;
         }
         file.fd = BLOB_CORRUPT;
@@ -672,9 +674,10 @@ static int publish_stage(blob_stage *stage) {
     return 0;
 }
 
-static int mark_legacy_shadow(blob_stage *stage) {
-    // The high bit is available because keys are limited to 4095 bytes.
-    uint8_t key_high = (uint8_t)(strlen(stage->key) >> 8) | LEGACY_SHADOW_BIT;
+static int mark_record_origin(blob_stage *stage, bool root_only) {
+    // The upper bits are available because keys are limited to 4095 bytes.
+    uint8_t key_high = (uint8_t)(strlen(stage->key) >> 8);
+    key_high |= root_only ? ROOT_ONLY_BIT : LEGACY_SHADOW_BIT;
     for (;;) {
         if (blob_canceled()) return BLOB_CANCELED;
         ssize_t count = pwrite(stage->fd, &key_high, 1, KEY_LENGTH_HIGH_BYTE);
@@ -689,19 +692,22 @@ int64_t keel_blob_fs_publish(int64_t handle, bool create_only, const uint8_t *ex
     if (blob_canceled()) return BLOB_CANCELED;
     int root = stage->root;
     blob_file current = open_record(root, stage->destination, stage->key, NULL);
-    bool shadows_legacy = current.shadows_legacy || current.deleted;
+    bool root_only = current.root_only && !current.deleted;
     int status;
     if (current.fd == BLOB_NOT_FOUND) {
         status = check_legacy(root, stage->key, create_only, expected, length);
-        shadows_legacy = status == 0;
-        if (status == BLOB_NOT_FOUND) status = length >= 0 ? BLOB_PRECONDITION : 0;
+        if (status == BLOB_NOT_FOUND) {
+            root_only = true;
+            status = length >= 0 ? BLOB_PRECONDITION : 0;
+        }
     } else {
         status = compare_tag(current, create_only, expected, length);
     }
     if (blob_canceled()) return BLOB_CANCELED;
-    // Keep the shadow across later writes even if the legacy directory moves.
-    if (status == 0 && shadows_legacy) {
-        status = mark_legacy_shadow(stage);
+    // Rewrites preserve provenance, including the possible legacy backing of
+    // older unflagged records and tombstones.
+    if (status == 0) {
+        status = mark_record_origin(stage, root_only);
         if (status == 0) status = (int)keel_blob_fs_stage_sync(handle);
     }
     return status == 0 ? publish_stage(stage) : status;
@@ -715,15 +721,17 @@ int64_t keel_blob_fs_delete(int64_t root, const char *key, const char *name) {
     if (blob_canceled()) return BLOB_CANCELED;
     if (status < 0 || current.deleted) return status;
 
-    int legacy = current.shadows_legacy ? 0 : check_legacy(parent, key, false, NULL, -1);
-    if (blob_canceled()) return BLOB_CANCELED;
-    if (legacy == BLOB_NOT_FOUND) {
-        // Free the root record without staging a replacement.
-        if (current.fd == BLOB_NOT_FOUND || unlinkat(parent, name, 0) == 0 || errno == ENOENT)
-            return 0;
-        return map_error(errno);
+    if (current.fd == BLOB_NOT_FOUND || current.root_only) {
+        int legacy = check_legacy(parent, key, false, NULL, -1);
+        if (blob_canceled()) return BLOB_CANCELED;
+        if (legacy == BLOB_NOT_FOUND) {
+            // Free a root-only record without staging a replacement.
+            if (current.fd == BLOB_NOT_FOUND || unlinkat(parent, name, 0) == 0 || errno == ENOENT)
+                return 0;
+            return map_error(errno);
+        }
+        if (legacy < 0 && current.fd == BLOB_NOT_FOUND) return legacy;
     }
-    if (legacy < 0 && current.fd == BLOB_NOT_FOUND) return legacy;
 
     // Keep the shadow at the root when a legacy record may still reappear.
     int64_t marker = create_stage(parent, key, name, NULL, 0, tombstone_magic);

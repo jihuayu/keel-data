@@ -127,7 +127,7 @@ static void verify_relocation(bool publish) {
         assert(keel_blob_fs_delete(root, key, record) == BLOB_CORRUPT);
         no_space = false;
         blob_file published = open_record(root, record, key, NULL);
-        assert(published.fd >= 0 && published.shadows_legacy && published.size == 5);
+        assert(published.fd >= 0 && !published.root_only && published.size == 5);
         assert(close((int)published.fd) == 0);
     }
     assert(keel_blob_fs_delete(root, key, record) == 0);
@@ -147,13 +147,54 @@ static void verify_relocation(bool publish) {
     assert(rmdir(outside) == 0);
 }
 
+static void verify_delete_with_hidden_legacy(bool move_directory) {
+    char path[] = "/tmp/keel-blob-hidden-legacy.XXXXXX";
+    assert(mkdtemp(path));
+    int root = open(path, O_RDONLY | O_DIRECTORY);
+    assert(root >= 0);
+    assert(mkdirat(root, key, 0700) == 0);
+    write_fixture(root, "legacy/.keel-blob-data", old, sizeof(old) - 1);
+    write_fixture(root, record, replacement, sizeof(replacement) - 1);
+    const char *hidden = move_directory ? key : "legacy/.keel-blob-data";
+    assert(renameat(root, hidden, root, "moved") == 0);
+
+    if (move_directory) {
+        // A full disk must leave the unflagged record in place.
+        no_space = true;
+        int64_t result = keel_blob_fs_delete(root, key, record);
+        no_space = false;
+        assert(result == BLOB_CORRUPT);
+        blob_file current = open_record(root, record, key, NULL);
+        assert(current.fd >= 0 && !current.deleted && current.size == 3);
+        assert(close((int)current.fd) == 0);
+
+        // Replacing an older record while legacy is absent must retain its shadow.
+        int64_t stage = keel_blob_fs_stage(root, key, record, NULL, 0);
+        assert(stage >= 0);
+        assert(keel_blob_fs_publish(stage, false, NULL, -1) == 0);
+        keel_blob_fs_abort(stage);
+    }
+    assert(keel_blob_fs_delete(root, key, record) == 0);
+    assert(renameat(root, "moved", root, hidden) == 0);
+    assert(open_snapshot(root, NULL, key, record, NULL) == BLOB_NOT_FOUND);
+    assert(unlinkat(root, record, 0) == 0);
+    assert(unlinkat(root, "legacy/.keel-blob-data", 0) == 0);
+    assert(unlinkat(root, key, AT_REMOVEDIR) == 0);
+    assert(close(root) == 0);
+    assert(rmdir(path) == 0);
+}
+
 static void verify_delete_without_space(bool empty_legacy_dir) {
     char path[] = "/tmp/keel-blob-full.XXXXXX";
     assert(mkdtemp(path));
     int root = open(path, O_RDONLY | O_DIRECTORY);
     assert(root >= 0);
     if (empty_legacy_dir) assert(mkdirat(root, key, 0700) == 0);
-    write_fixture(root, record, replacement, sizeof(replacement) - 1);
+    int64_t stage = keel_blob_fs_stage(root, key, record, NULL, 0);
+    assert(stage >= 0);
+    assert(keel_blob_fs_append(stage, (const uint8_t *)"new", 3) == 0);
+    assert(keel_blob_fs_publish(stage, false, NULL, -1) == 0);
+    keel_blob_fs_abort(stage);
     int64_t snapshot = open_snapshot(root, NULL, key, record, NULL);
     assert(snapshot >= 0);
 
@@ -184,6 +225,8 @@ int main(void) {
     verify_replacement(true);
     verify_relocation(false);
     verify_relocation(true);
+    verify_delete_with_hidden_legacy(false);
+    verify_delete_with_hidden_legacy(true);
     verify_delete_without_space(false);
     verify_delete_without_space(true);
 }
