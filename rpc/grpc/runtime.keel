@@ -122,6 +122,7 @@ impl Client {
     pub fn start_call(self, path: String, timeout_ns: i64,
         extra: Vec[Metadata],
     ) -> Result[Call, GrpcError] {
+        let deadline_ns = grpc_deadline(monotonic_now_ns(), timeout_ns)
         let timeout_option: Option[i64] = if timeout_ns > 0 { Some(timeout_ns) } else { None }
         let headers = encode_request_headers(self.config.scheme, path, self.config.authority,
             timeout_option, extra,
@@ -130,15 +131,19 @@ impl Client {
         http_config.initial_stream_window = self.config.initial_stream_window
         http_config.auto_stream_window = self.config.auto_stream_window
         http_config.max_header_block = self.config.max_header_block
-        let mut transport = Http2Transport.connect(
+        let mut transport = Http2Transport.connect_deadline(
             self.host,
             self.port,
             http_config,
+            deadline_ns,
         ) catch |error| {
             headers.destroy()
             return Err(grpc_http2_error(error))
         }
-        transport.open_stream(headers, false) catch |error| {
+        transport.set_io_deadline(deadline_ns)
+        let opened = transport.open_stream(headers, false)
+        transport.set_io_deadline(0)
+        opened catch |error| {
             headers.destroy()
             transport.close()
             return Err(grpc_http2_error(error))
@@ -152,7 +157,7 @@ impl Client {
             transport: transport,
             path: path,
             decoder: decoder,
-            deadline_ns: grpc_deadline(monotonic_now_ns(), timeout_ns),
+            deadline_ns: deadline_ns,
             max_message_bytes: self.config.max_message_bytes,
             response_headers_seen: false,
             send_closed: false,
@@ -741,13 +746,25 @@ impl ServerCall {
 
     pub fn send(mut self, payload: ByteBuffer) -> Result[void, GrpcError] {
         if self.finished || self.reset_seen { return Err(GrpcError.Cancelled) }
-        try self.write_response_headers()
+        self.transport.set_io_deadline(self.deadline_ns)
+        self.write_response_headers() catch |error| {
+            self.transport.set_io_deadline(0)
+            return Err(error)
+        }
         let encoded = encode_frame(payload, false, self.max_message_bytes) catch |error| {
+            self.transport.set_io_deadline(0)
             return Err(grpc_frame_error(error))
         }
         defer encoded.destroy()
-        self.transport.send_data(encoded, false) catch |error| {
-            return Err(grpc_http2_error(error))
+        let result = self.transport.send_data(encoded, false)
+        self.transport.set_io_deadline(0)
+        result catch |error| {
+            let mapped = grpc_http2_error(error)
+            if match mapped { GrpcError.DeadlineExceeded => true, _ => false } {
+                self.status = StatusCode.DeadlineExceeded
+                self.message = "deadline exceeded"
+            }
+            return Err(mapped)
         }
         return Ok(void)
     }

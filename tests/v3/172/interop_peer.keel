@@ -243,7 +243,7 @@ fn main() -> i64 {
         println("interop peer readiness publish failed")
         return 4
     }
-    server.serve_n(10) catch |_| {
+    server.serve_n(11) catch |_| {
         println("interop peer serve loop failed")
         return 5
     }

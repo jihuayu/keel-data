@@ -666,6 +666,48 @@ fn test_missing_status_replay() -> void {
     require(tasks.join(monotonic_now_ns() + 5000000000), "missing-status server joined")
 }
 
+fn serve_stalled_handshake(mut listener: TcpListener) -> void {
+    let mut stream = listener.accept() catch |_| {
+        listener.close()
+        return
+    }
+    let reactor = Reactor.create()
+    defer reactor.destroy()
+    reactor.sleep_ns(500000000) catch |_| {}
+    stream.close()
+    listener.close()
+}
+
+fn test_connect_deadline() -> void {
+    let listener = TcpListener.bind("127.0.0.1", 0) catch |_| {
+        require(false, "connect-deadline listener")
+        return
+    }
+    let port = listener.port
+    let tasks = TaskMgr.isolated(1, 1)
+    defer tasks.destroy()
+    tasks.spawn(move || { serve_stalled_handshake(listener) }) catch |_| {
+        require(false, "connect-deadline server spawn")
+        return
+    }
+    let client = Client.connect("127.0.0.1", port) catch |_| {
+        require(false, "connect-deadline client")
+        return
+    }
+    let started = monotonic_now_ns()
+    match client.start_call(UNARY, 50000000, Vec[Metadata].create()) {
+        Err(GrpcError.DeadlineExceeded) => {},
+        Err(error) => require(false, "connect deadline: " ++ error_name(error)),
+        Ok(mut call) => {
+            call.close()
+            require(false, "connect deadline unexpectedly opened a call")
+        },
+    }
+    let elapsed = monotonic_now_ns() - started
+    require(elapsed < 400000000, "connect deadline did not bound the handshake")
+    require(tasks.join(monotonic_now_ns() + 2000000000), "connect-deadline server joined")
+}
+
 fn main() -> i64 {
     let server = Server.bind("127.0.0.1", 0) catch |_| {
         require(false, "server bind")
@@ -688,6 +730,7 @@ fn main() -> i64 {
     test_backpressure(port)
     require(tasks.join(monotonic_now_ns() + 10000000000), "server joined")
     test_missing_status_replay()
+    test_connect_deadline()
     println("DWU 172 gRPC loopback PASS (unary, 3 streaming shapes, deadline, cancel, backpressure, terminal)")
     return 0
 }

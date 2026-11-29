@@ -61,7 +61,7 @@ SLOW = "/keel.contracts.data.v1.InteropService/Slow"
 CANCELLABLE = "/keel.contracts.data.v1.InteropService/Cancellable"
 
 RST_CANCEL = 8
-INTEROP_CONNECTIONS = 10
+INTEROP_CONNECTIONS = 11
 
 
 class InteropFailure(Exception):
@@ -1065,6 +1065,38 @@ def test_deadline_exceeded(port: int, fixtures: dict) -> None:
         client.close()
 
 
+def test_server_send_deadline(port: int, fixtures: dict) -> None:
+    fixture = scenario(fixtures, "server-streaming")
+    request = bytes.fromhex(fixture["client_messages"][0]["payload_hex"])
+    client = Http2Client.connect(port, initial_stream_window=0)
+    try:
+        started = time.monotonic()
+        client.send_headers(request_headers(port, SERVER_STREAM, "100m"))
+        client.send_data(grpc_frame(request))
+        client.close_send()
+        deadline = time.monotonic() + 1.0
+        closed = False
+        while time.monotonic() < deadline:
+            try:
+                kind, _value, _end_stream = client.read_stream_event(deadline)
+            except (PeerClosed, ReadTimeout):
+                closed = True
+                break
+            if kind in ("closed", "reset"):
+                closed = True
+                break
+        require(
+            closed,
+            "server ignored grpc-timeout while waiting for stream send credit",
+        )
+        require(
+            time.monotonic() - started < 0.9,
+            "server exceeded grpc-timeout before aborting a blocked send",
+        )
+    finally:
+        client.close()
+
+
 def test_local_cancel(port: int, fixtures: dict) -> None:
     fixture = scenario(fixtures, "bidi-cancel")
     request = bytes.fromhex(fixture["client_messages"][0]["payload_hex"])
@@ -1156,6 +1188,7 @@ SCENARIOS = (
     test_padded_data_flow_control,
     test_bidi_streaming,
     test_deadline_exceeded,
+    test_server_send_deadline,
     test_local_cancel,
     test_backpressure,
 )
