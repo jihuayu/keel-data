@@ -9,7 +9,7 @@ import std.http.{header_value}
 import std.mem.{__alloc_state, __free_state}
 import std.net.{TcpStream, NetErr, tcp_listen_loopback}
 import std.sync.{Channel}
-import std.task.{TaskMgr, monotonic_now_ns}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
 import std.text.scan.{byte_len, byte_slice, find_byte_offset}
 import std.text.{parse_i64, split_once}
 
@@ -413,7 +413,9 @@ fn run_case(manager: TaskMgr, mode: i64) -> Result[void, StreamError] {
     defer __free_state(address)
     // The worker copies the context before publishing its port.
     unsafe { ptr_store[WriterFixture](address, 0, WriterFixture { port_arg: port.task_arg(), token: token }) }
-    manager.spawn(mode, address) catch |_| {
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
+    defer scope.destroy()
+    scope.spawn(mode, address) catch |_| {
         return Err(StreamError.Invalid("spawn writer mock"))
     }
     let ready = port.recv() catch |_| { return Err(StreamError.Invalid("writer mock port")) }
@@ -424,7 +426,7 @@ fn run_case(manager: TaskMgr, mode: i64) -> Result[void, StreamError] {
         3 => test_cancel_during_create(ready, token),
         _ => test_cancel_during_part(ready, token),
     }
-    let joined = manager.join(monotonic_now_ns() + 5000000000)
+    let joined = scope.join() == 0
     try result
     if !joined {
         return Err(StreamError.Invalid("join writer mock"))
