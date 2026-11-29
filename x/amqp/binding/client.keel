@@ -1,0 +1,177 @@
+//! Synchronous queue binding RPCs on a dedicated AMQPS channel.
+
+package x.amqp.binding
+
+import x.amqp.tls.{AmqpTlsError, AmqpTlsFrame, AmqpTlsSession}
+import std.bytes.{ByteBuffer, BytesErr}
+
+const CHANNEL_CLASS: u16 = 20
+const CHANNEL_OPEN: u16 = 10
+const CHANNEL_OPEN_OK: u16 = 11
+const CHANNEL_CLOSE: u16 = 40
+const CHANNEL_CLOSE_OK: u16 = 41
+
+// Owns an AMQPS session and uses one channel for binding RPCs. Supply a session
+// with no active channels or pending operations. Serialize calls on one owner.
+pub struct BindingClient {
+    session: AmqpTlsSession,
+    channel: u16,
+    active: bool,
+}
+
+impl BindingClient {
+    // Takes ownership of the session, including on failure.
+    pub fn open(move session: AmqpTlsSession, channel: u16) -> Result[BindingClient, AmqpTlsError] {
+        let mut client = BindingClient { session: session, channel: channel, active: false }
+        client.channel_open() catch |e| { client.destroy(); return Err(e) }
+        return Ok(client)
+    }
+
+    pub fn is_open(self) -> bool { return self.session.is_open() }
+    pub fn is_channel_open(self) -> bool { return self.active && self.is_open() }
+    pub fn heartbeat_secs(self) -> u16 { return self.session.heartbeat_secs() }
+
+    // Use at the negotiated heartbeat interval when the connection is idle.
+    pub fn heartbeat(mut self) -> Result[void, AmqpTlsError] {
+        let payload = try binding_buffer(0)
+        defer payload.destroy()
+        return self.session.send_frame(8, 0, payload)
+    }
+
+    // Open the dedicated channel again after a broker Channel.Close.
+    pub fn channel_open(mut self) -> Result[void, AmqpTlsError] {
+        if !self.is_open() { return Err(AmqpTlsError.Closed) }
+        let channel = self.channel
+        if self.active || channel == 0 || channel > self.session.channel_max() {
+            return Err(AmqpTlsError.Invalid("invalid or already open AMQP binding channel"))
+        }
+        let payload = try binding_buffer(5)
+        defer payload.destroy()
+        try binding_write(payload, 0x0014000a00, 5) // Channel.Open and an empty reserved shortstr.
+        try self.session.send_frame(1, channel, payload)
+        let reply = try self.await_method(CHANNEL_CLASS, CHANNEL_OPEN_OK)
+        defer reply.destroy()
+        // Channel.Open-Ok carries one reserved longstr.
+        if reply.payload.len() < 8 || binding_word(reply.payload, 4, 4) as i64 != reply.payload.len() - 8 {
+            self.destroy()
+            return Err(AmqpTlsError.Protocol("invalid AMQP Channel.Open-Ok"))
+        }
+        self.active = true
+        return Ok(void)
+    }
+
+    // With nowait, success confirms the write. A broker rejection is delivered
+    // on the next operation that waits for a reply, including close().
+    pub fn queue_bind(mut self, queue: String, exchange: String, routing_key: String, nowait: bool,
+        arguments: FieldTable,
+    ) -> Result[void, AmqpTlsError] {
+        return self.queue_binding(QUEUE_BIND, QUEUE_BIND_OK, queue, exchange, routing_key, nowait, arguments)
+    }
+
+    pub fn queue_unbind(mut self, queue: String, exchange: String, routing_key: String,
+        arguments: FieldTable,
+    ) -> Result[void, AmqpTlsError] {
+        return self.queue_binding(QUEUE_UNBIND, QUEUE_UNBIND_OK, queue, exchange, routing_key, false, arguments)
+    }
+
+    fn queue_binding(mut self, method: u16, expected: u16, queue: String, exchange: String, key: String,
+        nowait: bool, arguments: FieldTable,
+    ) -> Result[void, AmqpTlsError] {
+        if !self.is_open() { return Err(AmqpTlsError.Closed) }
+        if !self.active { return Err(AmqpTlsError.ChannelClosed(self.channel)) }
+        let channel = self.channel
+        let payload = try queue_binding_payload(method, queue, exchange, key, nowait, arguments, self.session.frame_max() - 8)
+        defer payload.destroy()
+        try self.session.send_frame(1, channel, payload)
+        if nowait { return Ok(void) }
+        return self.await_empty_method(QUEUE_CLASS, expected)
+    }
+
+    pub fn channel_close(mut self) -> Result[void, AmqpTlsError] {
+        if !self.is_channel_open() { return Ok(void) }
+        let payload = try binding_buffer(11)
+        defer payload.destroy()
+        try binding_write(payload, (CHANNEL_CLASS as u64) << 16 | (CHANNEL_CLOSE as u64), 4)
+        try binding_write(payload, 200, 2)
+        try binding_write(payload, 0, 5) // Empty reply text, class ID and method ID.
+        try self.session.send_frame(1, self.channel, payload)
+        try self.await_empty_method(CHANNEL_CLASS, CHANNEL_CLOSE_OK)
+        self.active = false
+        return Ok(void)
+    }
+
+    pub fn close(mut self) -> Result[void, AmqpTlsError] {
+        self.channel_close() catch |e| {
+            self.session.close() catch |_| {}
+            return Err(e)
+        }
+        return self.session.close()
+    }
+
+    pub fn destroy(mut self) -> void {
+        self.active = false
+        self.session.destroy()
+    }
+
+    fn await_empty_method(mut self, class_id: u16, method: u16) -> Result[void, AmqpTlsError] {
+        let channel = self.channel
+        let frame = try self.await_method(class_id, method)
+        defer frame.destroy()
+        expect_empty_method(frame, channel, class_id, method) catch |e| {
+            self.destroy()
+            return Err(e)
+        }
+        return Ok(void)
+    }
+
+    fn await_method(mut self, class_id: u16, method: u16) -> Result[AmqpTlsFrame, AmqpTlsError] {
+        let channel = self.channel
+        while true {
+            // The session handles Connection.Close and its acknowledgement.
+            let frame = self.session.read_frame() catch |e| { self.active = false; return Err(e) }
+            if frame.kind == 8 {
+                frame.destroy()
+                continue
+            }
+            if frame.channel == channel && frame.is_method(class_id, method) { return Ok(frame) }
+            defer frame.destroy()
+            if frame.channel == channel && frame.is_method(CHANNEL_CLASS, CHANNEL_CLOSE) {
+                let broker = self.remote_channel_close(frame) catch |e| { self.destroy(); return Err(e) }
+                return Err(broker)
+            }
+            self.destroy()
+            return Err(AmqpTlsError.Protocol("unexpected frame while awaiting AMQP binding channel reply"))
+        }
+        return Err(AmqpTlsError.Closed)
+    }
+
+    fn remote_channel_close(mut self, frame: AmqpTlsFrame) -> Result[AmqpTlsError, AmqpTlsError] {
+        let broker = try decode_channel_close(frame)
+        let ack = try binding_method(CHANNEL_CLASS, CHANNEL_CLOSE_OK)
+        defer ack.destroy()
+        try self.session.send_frame(1, frame.channel, ack)
+        self.active = false
+        return Ok(broker)
+    }
+}
+
+fn decode_channel_close(frame: AmqpTlsFrame) -> Result[AmqpTlsError, AmqpTlsError] {
+    let payload = frame.payload
+    if payload.len() < 11 { return Err(AmqpTlsError.Protocol("truncated AMQP Channel.Close")) }
+    let text_size = binding_word(payload, 6, 1) as i64
+    let text_end = 7 + text_size
+    if payload.len() != text_end + 4 { return Err(AmqpTlsError.Protocol("invalid AMQP Channel.Close length")) }
+    let text_bytes = payload.slice_owned(7, text_end) catch |e| { return Err(binding_bytes_error(e)) }
+    defer text_bytes.destroy()
+    let text = text_bytes.to_str() catch |e| {
+        if e == BytesErr.InvalidText { return Err(AmqpTlsError.Protocol("invalid AMQP Channel.Close text")) }
+        return Err(binding_bytes_error(e))
+    }
+    return Ok(AmqpTlsError.Broker(
+        frame.channel,
+        binding_word(payload, 4, 2) as u16,
+        text,
+        binding_word(payload, text_end, 2) as u16,
+        binding_word(payload, text_end + 2, 2) as u16,
+    ))
+}

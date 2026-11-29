@@ -6,6 +6,7 @@ import x.amqp.tls.{AmqpTlsError, AmqpTlsFrame}
 import std.bytes.{ByteBuffer, Bytes, BytesErr}
 import std.text.scan.{byte_len}
 
+const MAX_METHOD_PAYLOAD: i64 = 4294967295
 const QUEUE_CLASS: u16 = 50
 const QUEUE_BIND: u16 = 20
 const QUEUE_BIND_OK: u16 = 21
@@ -16,13 +17,13 @@ const QUEUE_UNBIND_OK: u16 = 51
 pub fn encode_queue_bind(queue: String, exchange: String, routing_key: String, nowait: bool,
     arguments: FieldTable,
 ) -> Result[ByteBuffer, AmqpTlsError] {
-    return queue_binding_payload(QUEUE_BIND, queue, exchange, routing_key, nowait, arguments)
+    return queue_binding_payload(QUEUE_BIND, queue, exchange, routing_key, nowait, arguments, MAX_METHOD_PAYLOAD)
 }
 
 pub fn encode_queue_unbind(queue: String, exchange: String, routing_key: String,
     arguments: FieldTable,
 ) -> Result[ByteBuffer, AmqpTlsError] {
-    return queue_binding_payload(QUEUE_UNBIND, queue, exchange, routing_key, false, arguments)
+    return queue_binding_payload(QUEUE_UNBIND, queue, exchange, routing_key, false, arguments, MAX_METHOD_PAYLOAD)
 }
 
 pub fn encode_queue_bind_ok() -> Result[ByteBuffer, AmqpTlsError] {
@@ -49,20 +50,8 @@ fn expect_empty_method(frame: AmqpTlsFrame, channel: u16, class_id: u16, method:
 }
 
 fn queue_binding_payload(method: u16, queue: String, exchange: String, key: String, nowait: bool,
-    arguments: FieldTable,
+    arguments: FieldTable, limit: i64,
 ) -> Result[ByteBuffer, AmqpTlsError] {
-    let size = try queue_binding_size(method, queue, exchange, key, arguments)
-    let out = try binding_buffer(size)
-    write_queue_binding(out, method, queue, exchange, key, nowait, arguments) catch |e| {
-        out.destroy()
-        return Err(e)
-    }
-    return Ok(out)
-}
-
-fn queue_binding_size(method: u16, queue: String, exchange: String, key: String,
-    arguments: FieldTable,
-) -> Result[i64, AmqpTlsError] {
     let queue_len = byte_len(queue)
     let exchange_len = byte_len(exchange)
     let key_len = byte_len(key)
@@ -71,8 +60,11 @@ fn queue_binding_size(method: u16, queue: String, exchange: String, key: String,
     }
     let size = 9 + queue_len + exchange_len + key_len + arguments.wire_size() +
         (if method == QUEUE_BIND { 1 } else { 0 })
-    if size > 4294967295 { return Err(AmqpTlsError.FrameTooLarge) }
-    return Ok(size)
+    if size > limit || size > MAX_METHOD_PAYLOAD { return Err(AmqpTlsError.FrameTooLarge) }
+    let out = try binding_buffer(size)
+    errdefer out.destroy()
+    try write_queue_binding(out, method, queue, exchange, key, nowait, arguments)
+    return Ok(out)
 }
 
 fn write_queue_binding(out: ByteBuffer, method: u16, queue: String, exchange: String, key: String,

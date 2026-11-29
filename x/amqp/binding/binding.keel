@@ -6,3 +6,4 @@ import fields
 import wire
 import routing
 import topic
+import client
