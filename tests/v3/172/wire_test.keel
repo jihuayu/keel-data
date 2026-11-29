@@ -11,7 +11,7 @@ import rpc.grpc.{
     encode_frame, encode_request_headers, encode_timeout, encode_trailers, grpc_status_for_http,
     http_status_for_grpc, metadata, parse_request_headers, parse_response_headers,
     parse_timeout, parse_trailers, percent_decode, require_identity, status_from_wire,
-    status_name, status_retryable, wire_code,
+    status_name, status_retryable, validate_trailers_only, wire_code,
 }
 
 fn require(condition: bool, message: String) -> void {
@@ -801,6 +801,51 @@ fn check_hpack_decoding() -> void {
     state.destroy()
 }
 
+fn check_trailers_only_validation() -> void {
+    let valid = Vec[Metadata].create()
+    defer valid.destroy()
+    valid.push(Metadata { name: ":status", value: "200" })
+    valid.push(Metadata { name: "content-type", value: "application/grpc+proto" })
+    valid.push(Metadata { name: "grpc-status", value: "0" })
+    require(match validate_trailers_only(valid) {
+        Ok(_) => true,
+        _ => false,
+    }, "valid trailers-only headers",
+    )
+
+    let missing_type = Vec[Metadata].create()
+    defer missing_type.destroy()
+    missing_type.push(Metadata { name: ":status", value: "200" })
+    missing_type.push(Metadata { name: "grpc-status", value: "0" })
+    require(match validate_trailers_only(missing_type) {
+        Err(MetadataError.InvalidContentType) => true,
+        _ => false,
+    }, "trailers-only requires content-type",
+    )
+
+    let bad_status = Vec[Metadata].create()
+    defer bad_status.destroy()
+    bad_status.push(Metadata { name: ":status", value: "404" })
+    bad_status.push(Metadata { name: "content-type", value: "application/grpc" })
+    bad_status.push(Metadata { name: "grpc-status", value: "0" })
+    require(match validate_trailers_only(bad_status) {
+        Err(MetadataError.InvalidStatus) => true,
+        _ => false,
+    }, "trailers-only requires HTTP 200",
+    )
+
+    let late_status = Vec[Metadata].create()
+    defer late_status.destroy()
+    late_status.push(Metadata { name: "grpc-status", value: "0" })
+    late_status.push(Metadata { name: ":status", value: "200" })
+    late_status.push(Metadata { name: "content-type", value: "application/grpc" })
+    require(match validate_trailers_only(late_status) {
+        Err(MetadataError.InvalidPseudoHeader) => true,
+        _ => false,
+    }, "trailers-only pseudo-header ordering",
+    )
+}
+
 fn main() -> i64 {
     check_statuses()
     check_timeouts()
@@ -808,6 +853,7 @@ fn main() -> i64 {
     check_metadata_fixtures()
     check_flow_control()
     check_hpack_decoding()
-    println("DWU 172 gRPC wire contract PASS (7 fixtures, 17 statuses, HPACK)")
+    check_trailers_only_validation()
+    println("DWU 172 gRPC wire contract PASS (7 fixtures, 17 statuses, HPACK, trailers-only)")
     return 0
 }

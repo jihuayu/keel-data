@@ -543,6 +543,37 @@ pub fn parse_response_headers(headers: Vec[Metadata]) -> Result[ResponseMetadata
     })
 }
 
+pub fn validate_trailers_only(headers: Vec[Metadata]) -> Result[void, MetadataError] {
+    let mut status_seen = false
+    let mut content_type_seen = false
+    let mut regular_seen = false
+    let mut index = 0
+    while index < headers.len() {
+        let header = headers.index_get(index)
+        if starts_with(header.name, ":") {
+            if regular_seen || header.name != ":status" || status_seen {
+                return Err(MetadataError.InvalidPseudoHeader)
+            }
+            let status = try parse_http_status(header.value)
+            if status != 200 { return Err(MetadataError.InvalidStatus) }
+            status_seen = true
+        } else {
+            regular_seen = true
+            if header.name == "content-type" {
+                if content_type_seen { return Err(MetadataError.DuplicateHeader) }
+                if !valid_content_type(header.value) {
+                    return Err(MetadataError.InvalidContentType)
+                }
+                content_type_seen = true
+            }
+        }
+        index += 1
+    }
+    if !status_seen { return Err(MetadataError.MissingHeader) }
+    if !content_type_seen { return Err(MetadataError.InvalidContentType) }
+    return Ok(void)
+}
+
 fn metadata_hex_value(ch: i64) -> i64 {
     if ch >= 48 && ch <= 57 { return ch - 48 }
     let lower = ch | 32

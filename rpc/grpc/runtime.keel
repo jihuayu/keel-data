@@ -13,6 +13,7 @@ import metadata.{
     Metadata, MetadataError, RequestMetadata,
     encode_request_headers, encode_trailers, parse_request_headers,
     parse_response_headers, parse_trailers, status_from_http_response,
+    validate_trailers_only,
 }
 import status.{StatusCode}
 
@@ -314,6 +315,11 @@ impl Call {
                 Http2Event.Headers(headers, end_stream) => {
                     if !self.response_headers_seen {
                         if end_stream && grpc_has_header(headers, "grpc-status") {
+                            validate_trailers_only(headers) catch |error| {
+                                headers.destroy()
+                                self.finished = true
+                                return Err(grpc_metadata_error(error))
+                            }
                             try self.apply_trailers(headers)
                             return self.outcome()
                         }
