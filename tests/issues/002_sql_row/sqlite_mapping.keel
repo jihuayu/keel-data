@@ -1,0 +1,30 @@
+package issue_002_rows
+
+import models
+
+import x.sql.{SqlRowMapping}
+import x.sqlite.{SqliteDb}
+
+test "maps an in-memory SQLite result" {
+    let db = SqliteDb.open_memory() catch |_| { assert_msg(false, "open SQLite"); return }
+    defer { db.close() catch |_| { assert_msg(false, "close SQLite") } }
+    let rows = db.query("SELECT NULL AS rank, '{\"n\":5}' AS required, NULL AS metadata, " ++
+                        "NULL AS detail, 'a' AS note, 6 AS account_id UNION ALL " ++
+                        "SELECT 4, '{\"n\":7}', '{\"n\":8}', NULL, NULL, 9")
+        catch |_| { assert_msg(false, "query SQLite"); return }
+    defer rows.destroy()
+
+    let mapping = SqlRowMapping[Model].bind_header(rows.col_count(), |i| rows.col_name(i))
+        catch |_| { assert_msg(false, "bind SQLite header"); return }
+    defer mapping.destroy()
+    let first = rows.sql_row(0) orelse { assert(false); return }
+    let second = rows.sql_row(1) orelse { assert(false); return }
+    let a = mapping.decode(first) catch |_| { assert_msg(false, "decode first SQLite row"); return }
+    let b = mapping.decode(second) catch |_| { assert_msg(false, "decode second SQLite row"); return }
+    assert_eq(a.account.id, 6)
+    assert(a.account.note == Some("a") && a.rank.is_null())
+    assert_eq(a.required.n, 5)
+    assert_eq(b.account.id, 9)
+    assert_eq(b.rank.unwrap_or(-1), 4)
+    assert_eq((b.metadata.value() orelse { assert(false); return }).n, 8)
+}

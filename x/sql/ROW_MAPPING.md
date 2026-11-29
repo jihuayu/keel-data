@@ -38,5 +38,6 @@ fields and produces an empty `Option` or `Null` for nullable fields.
 Text and bytes follow the ownership rules of the driver's row view.
 
 Flattening expands a concrete nested struct into the same header. A JSON
-field decodes a text cell through its type's `from_json(String)` method.
-`Option` and `Null` can wrap JSON field types.
+field decodes text, UTF-8 bytes, or PostgreSQL binary jsonb (version 1)
+through its type's `from_json(String)` method. `Option` and `Null` can wrap
+JSON field types.
