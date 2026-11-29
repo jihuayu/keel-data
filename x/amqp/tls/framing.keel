@@ -4,7 +4,10 @@ package x.amqp.tls
 
 import std.bytes.{ByteBuffer, Bytes}
 import std.text.scan.{byte_len}
-import std.tls.{TlsStream}
+import std.tls.{TlsErr, TlsStream}
+
+extern "c" fn keel_tls_send_buffer(handle: i64, data: i64, deadline_ns: u64) -> i64
+extern "c" fn keel_tls_recv_buffer(handle: i64, data: i64, deadline_ns: u64) -> i64
 
 // The payload is owned by the caller of read_frame and must be destroyed once.
 pub struct AmqpTlsFrame {
@@ -109,25 +112,70 @@ fn tls_frame_header(kind: i64, channel: u16, size: i64, frame_max: i64,
     return Ok(void)
 }
 
-fn tls_send_all(stream: TlsStream, data: ByteBuffer) -> Result[void, AmqpTlsError] {
-    let mut offset = stream.send_bytes(data) catch |e| { return Err(AmqpTlsError.Tls(e)) }
+fn tls_io_error(status: i64) -> AmqpTlsError {
+    if status == -1 { return AmqpTlsError.Tls(TlsErr.BackendUnavailable) }
+    if status == -2 { return AmqpTlsError.Tls(TlsErr.BadConfig) }
+    if status == -3 { return AmqpTlsError.Tls(TlsErr.VerificationFailed) }
+    if status == -4 { return AmqpTlsError.Tls(TlsErr.HandshakeFailed) }
+    if status == -6 { return AmqpTlsError.Tls(TlsErr.Canceled) }
+    if status == -7 { return AmqpTlsError.Tls(TlsErr.TimedOut) }
+    return AmqpTlsError.Tls(TlsErr.IoFailed)
+}
+
+fn tls_send_once(stream: TlsStream, data: ByteBuffer,
+    deadline_ns: i64,
+) -> Result[i64, AmqpTlsError] {
+    if deadline_ns <= 0 {
+        let count = stream.send_bytes(data) catch |e| { return Err(AmqpTlsError.Tls(e)) }
+        return Ok(count)
+    }
+    let count = unsafe {
+        keel_tls_send_buffer(stream.runtime_handle(), data.runtime_handle(), deadline_ns as u64)
+    }
+    if count < 0 { return Err(tls_io_error(count)) }
+    return Ok(count)
+}
+
+fn tls_send_all(stream: TlsStream, data: ByteBuffer,
+    deadline_ns: i64,
+) -> Result[void, AmqpTlsError] {
+    let mut offset = try tls_send_once(stream, data, deadline_ns)
     if offset == 0 { return Err(AmqpTlsError.Closed) }
     while offset < data.len() {
         let end = if data.len() - offset > 16384 { offset + 16384 } else { data.len() }
         let chunk = data.slice_owned(offset, end) catch |e| { return Err(amqp_tls_bytes(e)) }
         defer chunk.destroy()
-        let count = stream.send_bytes(chunk) catch |e| { return Err(AmqpTlsError.Tls(e)) }
+        let count = try tls_send_once(stream, chunk, deadline_ns)
         if count == 0 { return Err(AmqpTlsError.Closed) }
         offset += count
     }
     return Ok(void)
 }
 
-fn tls_recv_into(stream: TlsStream, out: ByteBuffer, size: i64) -> Result[void, AmqpTlsError] {
+fn tls_recv_once(stream: TlsStream, limit: i64,
+    deadline_ns: i64,
+) -> Result[ByteBuffer, AmqpTlsError] {
+    if deadline_ns <= 0 {
+        let data = stream.recv_owned_bytes(limit) catch |e| { return Err(AmqpTlsError.Tls(e)) }
+        return Ok(data)
+    }
+    let data = try tls_buffer(limit)
+    let count = unsafe {
+        keel_tls_recv_buffer(stream.runtime_handle(), data.runtime_handle(), deadline_ns as u64)
+    }
+    if count < 0 {
+        data.destroy()
+        return Err(tls_io_error(count))
+    }
+    return Ok(data)
+}
+
+fn tls_recv_into(stream: TlsStream, out: ByteBuffer, size: i64,
+    deadline_ns: i64,
+) -> Result[void, AmqpTlsError] {
     while out.len() < size {
         let remaining = size - out.len()
-        let chunk = stream.recv_owned_bytes(if remaining > 16384 { 16384 } else { remaining })
-            catch |e| { return Err(AmqpTlsError.Tls(e)) }
+        let chunk = try tls_recv_once(stream, if remaining > 16384 { 16384 } else { remaining }, deadline_ns)
         defer chunk.destroy()
         if chunk.is_empty() { return Err(AmqpTlsError.Closed) }
         out.append_bytes(chunk) catch |e| { return Err(amqp_tls_bytes(e)) }
@@ -135,16 +183,17 @@ fn tls_recv_into(stream: TlsStream, out: ByteBuffer, size: i64) -> Result[void, 
     return Ok(void)
 }
 
-fn tls_recv_frame(stream: TlsStream, frame_max: i64, channel_max: u16) -> Result[AmqpTlsFrame, AmqpTlsError] {
+fn tls_recv_frame(stream: TlsStream, frame_max: i64, channel_max: u16, deadline_ns: i64,
+) -> Result[AmqpTlsFrame, AmqpTlsError] {
     let header = try tls_buffer(7)
     defer header.destroy()
-    try tls_recv_into(stream, header, 7)
+    try tls_recv_into(stream, header, 7, deadline_ns)
     let kind = tls_word(header, 0, 1) as i64
     let channel = tls_word(header, 1, 2) as u16
     let size = tls_word(header, 3, 4) as i64
     try tls_frame_header(kind, channel, size, frame_max, channel_max)
     let data = try tls_buffer(0)
-    tls_recv_into(stream, data, size + 1) catch |e| { data.destroy(); return Err(e) }
+    tls_recv_into(stream, data, size + 1, deadline_ns) catch |e| { data.destroy(); return Err(e) }
     if data.at(size) != Some(206 as u8) {
         data.destroy()
         return Err(amqp_tls_protocol("invalid AMQP frame end"))

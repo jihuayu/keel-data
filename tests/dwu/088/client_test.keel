@@ -17,6 +17,7 @@ const CONNECTION_REJECT: i64 = 3
 const INVALID_BIND_OK: i64 = 4
 const WRONG_CHANNEL_OK: i64 = 5
 const INVALID_CHANNEL_CLOSE: i64 = 6
+const STALLED_BIND: i64 = 7
 
 const HEADERS_BIND: String = "01000700000038003200140000057175657565076865616465727300000000001e06726567696f6e5300000002657507782d6d617463685300000003616c6cce"
 const HEADERS_UNBIND: String = "010007000000370032003200000571756575650768656164657273000000001e06726567696f6e5300000002657507782d6d617463685300000003616c6cce"
@@ -160,6 +161,16 @@ fn broker_bad_reply(stream: TlsStream, mode: i64) -> void {
     }
 }
 
+fn broker_stalled_bind(stream: TlsStream) -> void {
+    broker_channel_open(stream)
+    expect_bytes(stream, HEADERS_BIND, "Queue.Bind before the broker stalls")
+    match stream.recv_owned_bytes(1) {
+        Err(_) => {},
+        Ok(eof) => { defer eof.destroy(); assert_msg(eof.is_empty(), "client aborted the stalled binding") },
+    }
+    stream.abort()
+}
+
 fn keel_vthread_entry(mode: i64, arg: i64) -> void {
     let ready = Channel.from_task_arg(arg) orelse { return fail[void]("borrow broker port channel") }
     let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| { return fail[void]("bind loopback broker") }
@@ -171,6 +182,10 @@ fn keel_vthread_entry(mode: i64, arg: i64) -> void {
         return fail[void]("accept verified TLS")
     }
     broker_handshake(stream)
+    if mode == STALLED_BIND {
+        broker_stalled_bind(stream)
+        return
+    }
     broker_channel_open(stream)
     if mode == SUCCESS {
         broker_success(stream)
@@ -186,10 +201,10 @@ fn keel_vthread_entry(mode: i64, arg: i64) -> void {
     stream.close() catch |_| { fail[void]("close broker TLS") }
 }
 
-fn open_client(ready: Channel) -> Result[BindingClient, AmqpTlsError] {
+fn open_client(ready: Channel, deadline_ns: i64) -> Result[BindingClient, AmqpTlsError] {
     let port = ready.recv() catch |_| { return fail[Result[BindingClient, AmqpTlsError]]("read broker port") }
     let url = "amqps://alice:p%40ss@127.0.0.1:" ++ fmt_i64(port) ++ "/%2Fprod"
-    let config = AmqpTlsConfig.create(CERTS ++ "ca.pem").with_deadline_ns(deadline() as u64)
+    let config = AmqpTlsConfig.create(CERTS ++ "ca.pem").with_deadline_ns(deadline_ns as u64)
     let session = try AmqpTlsSession.connect(url, Some(config))
     return BindingClient.open(move session, 7)
 }
@@ -296,13 +311,25 @@ fn exercise(mgr: TaskMgr, ready: Channel, mode: i64) -> Result[void, AmqpTlsErro
     let scope = TaskScope.create(mgr, deadline())
     defer scope.destroy()
     scope.spawn(mode, ready.task_arg()) catch |_| { return fail[Result[void, AmqpTlsError]]("spawn fixture broker") }
-    let mut client = try open_client(ready)
+    let client_deadline = if mode == STALLED_BIND {
+        monotonic_now_ns() + 2000000000
+    } else {
+        deadline()
+    }
+    let mut client = try open_client(ready, client_deadline)
     defer client.destroy()
     let headers = try headers_arguments()
     defer headers.destroy()
     let empty = try FieldTable.create()
     defer empty.destroy()
-    if mode == SUCCESS {
+    if mode == STALLED_BIND {
+        match client.queue_bind("queue", "headers", "", false, headers) {
+            Err(AmqpTlsError.Tls(TlsErr.TimedOut)) => {},
+            Ok(_) => { fail[void]("stalled binding did not time out") },
+            Err(_) => { fail[void]("stalled binding returned the wrong error") },
+        }
+        assert_msg(!client.is_open() && !client.is_channel_open(), "binding timeout released the session")
+    } else if mode == SUCCESS {
         try exercise_success(mut client, headers, empty)
     } else if mode == CHANNEL_REJECT {
         try exercise_channel_reject(mut client, headers, empty)
@@ -321,7 +348,7 @@ fn main() -> i64 {
     defer mgr.destroy()
     let ready = Channel.create(1)
     defer ready.destroy()
-    for mode in SUCCESS..(INVALID_CHANNEL_CLOSE + 1) {
+    for mode in SUCCESS..(STALLED_BIND + 1) {
         exercise(mgr, ready, mode) catch |_| { return fail[i64]("loopback binding scenario " ++ fmt_i64(mode)) }
     }
     println("AMQP binding client PASS")

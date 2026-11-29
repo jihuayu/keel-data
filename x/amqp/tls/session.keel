@@ -16,6 +16,7 @@ pub struct AmqpTlsSession {
     frame_max: i64,
     channel_max: u16,
     heartbeat_secs: u16,
+    deadline_ns: i64,
 }
 
 impl AmqpTlsSession {
@@ -26,6 +27,10 @@ impl AmqpTlsSession {
     pub fn connect_endpoint(endpoint: AmqpEndpoint,
         config: Option[AmqpTlsConfig],
     ) -> Result[AmqpTlsSession, AmqpTlsError] {
+        let deadline_ns = match config {
+            Some(value) => value.deadline_ns as i64,
+            None => 0,
+        }
         let tls = (try amqp_select_tls(endpoint, config)) orelse {
             return Err(amqp_tls_invalid("AMQP TLS session requires an amqps:// URL"))
         }
@@ -49,6 +54,7 @@ impl AmqpTlsSession {
         }
         let mut session = AmqpTlsSession {
             stream: Some(stream), frame_max: 4096, channel_max: 0, heartbeat_secs: 0,
+            deadline_ns: deadline_ns,
         }
         session.handshake(settings) catch |e| { session.destroy(); return Err(e) }
         return Ok(session)
@@ -71,13 +77,13 @@ impl AmqpTlsSession {
         try tls_write(out, size as u64, 4)
         out.append_bytes(payload) catch |e| { return Err(amqp_tls_bytes(e)) }
         try tls_write(out, 206, 1)
-        tls_send_all(stream, out) catch |e| { self.destroy(); return Err(e) }
+        tls_send_all(stream, out, self.deadline_ns) catch |e| { self.destroy(); return Err(e) }
         return Ok(void)
     }
 
     pub fn read_frame(mut self) -> Result[AmqpTlsFrame, AmqpTlsError] {
         let stream = self.stream orelse { return Err(AmqpTlsError.Closed) }
-        let frame = tls_recv_frame(stream, self.frame_max, self.channel_max) catch |e| {
+        let frame = tls_recv_frame(stream, self.frame_max, self.channel_max, self.deadline_ns) catch |e| {
             match e {
                 AmqpTlsError.Closed => { self.shutdown() catch |_| {} },
                 _ => { self.destroy() },
@@ -126,7 +132,7 @@ impl AmqpTlsSession {
         defer header.destroy()
         try tls_text(header, "AMQP")
         try tls_write(header, 0x00000901, 4)
-        try tls_send_all(stream, header)
+        try tls_send_all(stream, header, self.deadline_ns)
         try self.start(settings)
         try self.tune(settings)
         let open = try tls_method(40)
@@ -216,6 +222,10 @@ impl AmqpTlsSession {
     fn shutdown(mut self) -> Result[void, AmqpTlsError] {
         let stream = self.stream orelse { return Ok(void) }
         self.stream = None
+        if self.deadline_ns > 0 {
+            stream.close_with_deadline(self.deadline_ns) catch |e| { return Err(AmqpTlsError.Tls(e)) }
+            return Ok(void)
+        }
         stream.close() catch |e| { return Err(AmqpTlsError.Tls(e)) }
         return Ok(void)
     }
