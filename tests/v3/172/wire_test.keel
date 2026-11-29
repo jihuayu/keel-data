@@ -6,8 +6,9 @@ import std.encoding.{ByteString, base64_encode, hex_decode, hex_encode_bytes}
 import std.fmt.{fmt_i64}
 
 import rpc.grpc.{
-    FrameDecoder, FrameError, Metadata, MetadataError, StatusCode, binary_metadata, encode_frame,
-    encode_request_headers, encode_timeout, encode_trailers, grpc_status_for_http,
+    FrameDecoder, FrameError, HpackError, HpackState, Metadata, MetadataError, StatusCode,
+    binary_metadata,
+    encode_frame, encode_request_headers, encode_timeout, encode_trailers, grpc_status_for_http,
     http_status_for_grpc, metadata, parse_request_headers, parse_response_headers,
     parse_timeout, parse_trailers, percent_decode, require_identity, status_from_wire,
     status_name, status_retryable, wire_code,
@@ -702,12 +703,65 @@ fn check_flow_control() -> void {
     require(window == 18, "resumed delivery window")
 }
 
+fn check_hpack_decoding() -> void {
+    let mut state = HpackState.create(4096) catch |_| {
+        assert_msg(false, "HPACK state")
+        return
+    }
+    // Indexed :status 200, then a Huffman-coded content-type value, then an
+    // incremental-indexing literal whose name index is in the 32-63 range.
+    let block = buffer(
+        "885f901d75d0620d263d4c4d6564ff75d8749f7c0178",
+    )
+    defer block.destroy()
+    let headers = state.decode(block, 65536) catch |error| {
+        let detail = match error {
+            HpackError.InvalidIndex => "InvalidIndex",
+            HpackError.InvalidInteger => "InvalidInteger",
+            HpackError.InvalidString => "InvalidString",
+            HpackError.UnsupportedHuffman => "UnsupportedHuffman",
+            HpackError.HeaderTooLarge => "HeaderTooLarge",
+            HpackError.OutOfMemory => "OutOfMemory",
+        }
+        assert_msg(false, "HPACK Huffman and 32-63 literal decode: " ++ detail)
+        state.destroy()
+        return
+    }
+    require(headers.len() == 3, "HPACK decoded header count")
+    require(headers.index_get(0).name == ":status" &&
+        headers.index_get(0).value == "200", "HPACK indexed static header",
+    )
+    require(headers.index_get(1).name == "content-type" &&
+        headers.index_get(1).value == "application/grpc+proto",
+        "HPACK Huffman header value",
+    )
+    require(headers.index_get(2).name == "via" && headers.index_get(2).value == "x",
+        "HPACK literal name index 32-63",
+    )
+    headers.destroy()
+
+    // A dynamic-table size update starts with the complete 001 prefix.
+    let resize = buffer("2088")
+    defer resize.destroy()
+    let resized = state.decode(resize, 65536) catch |_| {
+        assert_msg(false, "HPACK dynamic table resize")
+        state.destroy()
+        return
+    }
+    require(resized.len() == 1 && resized.index_get(0).value == "200",
+        "HPACK resize followed by indexed header",
+    )
+    resized.destroy()
+    state.destroy()
+}
+
 fn main() -> i64 {
     check_statuses()
     check_timeouts()
     check_frame_fixtures()
     check_metadata_fixtures()
     check_flow_control()
-    println("DWU 172 gRPC wire contract PASS (7 fixtures, 17 statuses)")
+    check_hpack_decoding()
+    println("DWU 172 gRPC wire contract PASS (7 fixtures, 17 statuses, HPACK)")
     return 0
 }

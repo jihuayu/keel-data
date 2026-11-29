@@ -1,8 +1,9 @@
 //! Minimal HPACK codec used by the gRPC HTTP/2 transport.
 //!
 //! Encoding deliberately uses static-table indices and literal
-//! representations without Huffman coding. Decoding also accepts dynamic-table
-//! insertions so standards-compliant peers can use incremental indexing.
+//! representations without Huffman coding. Decoding accepts the RFC 7541
+//! Huffman code and dynamic-table insertions so standards-compliant peers can
+//! use either representation.
 
 package rpc.grpc
 
@@ -130,6 +131,199 @@ fn hpack_name_index(name: String) -> i64 {
     return 0
 }
 
+// RFC 7541 Appendix B. Codes longer than eight bits fall back to a linear
+// lookup; the root table resolves the compact ASCII codes in one step.
+const HPACK_HUFFMAN_CODES: [257]u32 = comptime [
+    0x1ff8 as u32, 0x7fffd8 as u32, 0xfffffe2 as u32, 0xfffffe3 as u32, 0xfffffe4 as u32, 0xfffffe5 as u32, 0xfffffe6 as u32, 0xfffffe7 as u32,
+    0xfffffe8 as u32, 0xffffea as u32, 0x3ffffffc as u32, 0xfffffe9 as u32, 0xfffffea as u32, 0x3ffffffd as u32, 0xfffffeb as u32, 0xfffffec as u32,
+    0xfffffed as u32, 0xfffffee as u32, 0xfffffef as u32, 0xffffff0 as u32, 0xffffff1 as u32, 0xffffff2 as u32, 0x3ffffffe as u32, 0xffffff3 as u32,
+    0xffffff4 as u32, 0xffffff5 as u32, 0xffffff6 as u32, 0xffffff7 as u32, 0xffffff8 as u32, 0xffffff9 as u32, 0xffffffa as u32, 0xffffffb as u32,
+    0x14 as u32, 0x3f8 as u32, 0x3f9 as u32, 0xffa as u32, 0x1ff9 as u32, 0x15 as u32, 0xf8 as u32, 0x7fa as u32,
+    0x3fa as u32, 0x3fb as u32, 0xf9 as u32, 0x7fb as u32, 0xfa as u32, 0x16 as u32, 0x17 as u32, 0x18 as u32,
+    0x0 as u32, 0x1 as u32, 0x2 as u32, 0x19 as u32, 0x1a as u32, 0x1b as u32, 0x1c as u32, 0x1d as u32,
+    0x1e as u32, 0x1f as u32, 0x5c as u32, 0xfb as u32, 0x7ffc as u32, 0x20 as u32, 0xffb as u32, 0x3fc as u32,
+    0x1ffa as u32, 0x21 as u32, 0x5d as u32, 0x5e as u32, 0x5f as u32, 0x60 as u32, 0x61 as u32, 0x62 as u32,
+    0x63 as u32, 0x64 as u32, 0x65 as u32, 0x66 as u32, 0x67 as u32, 0x68 as u32, 0x69 as u32, 0x6a as u32,
+    0x6b as u32, 0x6c as u32, 0x6d as u32, 0x6e as u32, 0x6f as u32, 0x70 as u32, 0x71 as u32, 0x72 as u32,
+    0xfc as u32, 0x73 as u32, 0xfd as u32, 0x1ffb as u32, 0x7fff0 as u32, 0x1ffc as u32, 0x3ffc as u32, 0x22 as u32,
+    0x7ffd as u32, 0x3 as u32, 0x23 as u32, 0x4 as u32, 0x24 as u32, 0x5 as u32, 0x25 as u32, 0x26 as u32,
+    0x27 as u32, 0x6 as u32, 0x74 as u32, 0x75 as u32, 0x28 as u32, 0x29 as u32, 0x2a as u32, 0x7 as u32,
+    0x2b as u32, 0x76 as u32, 0x2c as u32, 0x8 as u32, 0x9 as u32, 0x2d as u32, 0x77 as u32, 0x78 as u32,
+    0x79 as u32, 0x7a as u32, 0x7b as u32, 0x7ffe as u32, 0x7fc as u32, 0x3ffd as u32, 0x1ffd as u32, 0xffffffc as u32,
+    0xfffe6 as u32, 0x3fffd2 as u32, 0xfffe7 as u32, 0xfffe8 as u32, 0x3fffd3 as u32, 0x3fffd4 as u32, 0x3fffd5 as u32, 0x7fffd9 as u32,
+    0x3fffd6 as u32, 0x7fffda as u32, 0x7fffdb as u32, 0x7fffdc as u32, 0x7fffdd as u32, 0x7fffde as u32, 0xffffeb as u32, 0x7fffdf as u32,
+    0xffffec as u32, 0xffffed as u32, 0x3fffd7 as u32, 0x7fffe0 as u32, 0xffffee as u32, 0x7fffe1 as u32, 0x7fffe2 as u32, 0x7fffe3 as u32,
+    0x7fffe4 as u32, 0x1fffdc as u32, 0x3fffd8 as u32, 0x7fffe5 as u32, 0x3fffd9 as u32, 0x7fffe6 as u32, 0x7fffe7 as u32, 0xffffef as u32,
+    0x3fffda as u32, 0x1fffdd as u32, 0xfffe9 as u32, 0x3fffdb as u32, 0x3fffdc as u32, 0x7fffe8 as u32, 0x7fffe9 as u32, 0x1fffde as u32,
+    0x7fffea as u32, 0x3fffdd as u32, 0x3fffde as u32, 0xfffff0 as u32, 0x1fffdf as u32, 0x3fffdf as u32, 0x7fffeb as u32, 0x7fffec as u32,
+    0x1fffe0 as u32, 0x1fffe1 as u32, 0x3fffe0 as u32, 0x1fffe2 as u32, 0x7fffed as u32, 0x3fffe1 as u32, 0x7fffee as u32, 0x7fffef as u32,
+    0xfffea as u32, 0x3fffe2 as u32, 0x3fffe3 as u32, 0x3fffe4 as u32, 0x7ffff0 as u32, 0x3fffe5 as u32, 0x3fffe6 as u32, 0x7ffff1 as u32,
+    0x3ffffe0 as u32, 0x3ffffe1 as u32, 0xfffeb as u32, 0x7fff1 as u32, 0x3fffe7 as u32, 0x7ffff2 as u32, 0x3fffe8 as u32, 0x1ffffec as u32,
+    0x3ffffe2 as u32, 0x3ffffe3 as u32, 0x3ffffe4 as u32, 0x7ffffde as u32, 0x7ffffdf as u32, 0x3ffffe5 as u32, 0xfffff1 as u32, 0x1ffffed as u32,
+    0x7fff2 as u32, 0x1fffe3 as u32, 0x3ffffe6 as u32, 0x7ffffe0 as u32, 0x7ffffe1 as u32, 0x3ffffe7 as u32, 0x7ffffe2 as u32, 0xfffff2 as u32,
+    0x1fffe4 as u32, 0x1fffe5 as u32, 0x3ffffe8 as u32, 0x3ffffe9 as u32, 0xffffffd as u32, 0x7ffffe3 as u32, 0x7ffffe4 as u32, 0x7ffffe5 as u32,
+    0xfffec as u32, 0xfffff3 as u32, 0xfffed as u32, 0x1fffe6 as u32, 0x3fffe9 as u32, 0x1fffe7 as u32, 0x1fffe8 as u32, 0x7ffff3 as u32,
+    0x3fffea as u32, 0x3fffeb as u32, 0x1ffffee as u32, 0x1ffffef as u32, 0xfffff4 as u32, 0xfffff5 as u32, 0x3ffffea as u32, 0x7ffff4 as u32,
+    0x3ffffeb as u32, 0x7ffffe6 as u32, 0x3ffffec as u32, 0x3ffffed as u32, 0x7ffffe7 as u32, 0x7ffffe8 as u32, 0x7ffffe9 as u32, 0x7ffffea as u32,
+    0x7ffffeb as u32, 0xffffffe as u32, 0x7ffffec as u32, 0x7ffffed as u32, 0x7ffffee as u32, 0x7ffffef as u32, 0x7fffff0 as u32, 0x3ffffee as u32,
+    0x3fffffff as u32,
+]
+
+const HPACK_HUFFMAN_LENGTHS: [257]u8 = comptime [
+    13 as u8, 23 as u8, 28 as u8, 28 as u8, 28 as u8, 28 as u8, 28 as u8, 28 as u8, 28 as u8, 24 as u8, 30 as u8, 28 as u8, 28 as u8, 30 as u8, 28 as u8, 28 as u8,
+    28 as u8, 28 as u8, 28 as u8, 28 as u8, 28 as u8, 28 as u8, 30 as u8, 28 as u8, 28 as u8, 28 as u8, 28 as u8, 28 as u8, 28 as u8, 28 as u8, 28 as u8, 28 as u8,
+    6 as u8, 10 as u8, 10 as u8, 12 as u8, 13 as u8, 6 as u8, 8 as u8, 11 as u8, 10 as u8, 10 as u8, 8 as u8, 11 as u8, 8 as u8, 6 as u8, 6 as u8, 6 as u8,
+    5 as u8, 5 as u8, 5 as u8, 6 as u8, 6 as u8, 6 as u8, 6 as u8, 6 as u8, 6 as u8, 6 as u8, 7 as u8, 8 as u8, 15 as u8, 6 as u8, 12 as u8, 10 as u8,
+    13 as u8, 6 as u8, 7 as u8, 7 as u8, 7 as u8, 7 as u8, 7 as u8, 7 as u8, 7 as u8, 7 as u8, 7 as u8, 7 as u8, 7 as u8, 7 as u8, 7 as u8, 7 as u8,
+    7 as u8, 7 as u8, 7 as u8, 7 as u8, 7 as u8, 7 as u8, 7 as u8, 7 as u8, 8 as u8, 7 as u8, 8 as u8, 13 as u8, 19 as u8, 13 as u8, 14 as u8, 6 as u8,
+    15 as u8, 5 as u8, 6 as u8, 5 as u8, 6 as u8, 5 as u8, 6 as u8, 6 as u8, 6 as u8, 5 as u8, 7 as u8, 7 as u8, 6 as u8, 6 as u8, 6 as u8, 5 as u8,
+    6 as u8, 7 as u8, 6 as u8, 5 as u8, 5 as u8, 6 as u8, 7 as u8, 7 as u8, 7 as u8, 7 as u8, 7 as u8, 15 as u8, 11 as u8, 14 as u8, 13 as u8, 28 as u8,
+    20 as u8, 22 as u8, 20 as u8, 20 as u8, 22 as u8, 22 as u8, 22 as u8, 23 as u8, 22 as u8, 23 as u8, 23 as u8, 23 as u8, 23 as u8, 23 as u8, 24 as u8, 23 as u8,
+    24 as u8, 24 as u8, 22 as u8, 23 as u8, 24 as u8, 23 as u8, 23 as u8, 23 as u8, 23 as u8, 21 as u8, 22 as u8, 23 as u8, 22 as u8, 23 as u8, 23 as u8, 24 as u8,
+    22 as u8, 21 as u8, 20 as u8, 22 as u8, 22 as u8, 23 as u8, 23 as u8, 21 as u8, 23 as u8, 22 as u8, 22 as u8, 24 as u8, 21 as u8, 22 as u8, 23 as u8, 23 as u8,
+    21 as u8, 21 as u8, 22 as u8, 21 as u8, 23 as u8, 22 as u8, 23 as u8, 23 as u8, 20 as u8, 22 as u8, 22 as u8, 22 as u8, 23 as u8, 22 as u8, 22 as u8, 23 as u8,
+    26 as u8, 26 as u8, 20 as u8, 19 as u8, 22 as u8, 23 as u8, 22 as u8, 25 as u8, 26 as u8, 26 as u8, 26 as u8, 27 as u8, 27 as u8, 26 as u8, 24 as u8, 25 as u8,
+    19 as u8, 21 as u8, 26 as u8, 27 as u8, 27 as u8, 26 as u8, 27 as u8, 24 as u8, 21 as u8, 21 as u8, 26 as u8, 26 as u8, 28 as u8, 27 as u8, 27 as u8, 27 as u8,
+    20 as u8, 24 as u8, 20 as u8, 21 as u8, 22 as u8, 21 as u8, 21 as u8, 23 as u8, 22 as u8, 22 as u8, 25 as u8, 25 as u8, 24 as u8, 24 as u8, 26 as u8, 23 as u8,
+    26 as u8, 27 as u8, 26 as u8, 26 as u8, 27 as u8, 27 as u8, 27 as u8, 27 as u8, 27 as u8, 28 as u8, 27 as u8, 27 as u8, 27 as u8, 27 as u8, 27 as u8, 26 as u8,
+    30 as u8,
+]
+
+const HPACK_HUFFMAN_ROOT: [256]i32 = comptime [
+    12293, 12293, 12293, 12293, 12293, 12293, 12293, 12293, 12549, 12549, 12549, 12549, 12549, 12549, 12549, 12549,
+    12805, 12805, 12805, 12805, 12805, 12805, 12805, 12805, 24837, 24837, 24837, 24837, 24837, 24837, 24837, 24837,
+    25349, 25349, 25349, 25349, 25349, 25349, 25349, 25349, 25861, 25861, 25861, 25861, 25861, 25861, 25861, 25861,
+    26885, 26885, 26885, 26885, 26885, 26885, 26885, 26885, 28421, 28421, 28421, 28421, 28421, 28421, 28421, 28421,
+    29445, 29445, 29445, 29445, 29445, 29445, 29445, 29445, 29701, 29701, 29701, 29701, 29701, 29701, 29701, 29701,
+    8198, 8198, 8198, 8198, 9478, 9478, 9478, 9478, 11526, 11526, 11526, 11526, 11782, 11782, 11782, 11782,
+    12038, 12038, 12038, 12038, 13062, 13062, 13062, 13062, 13318, 13318, 13318, 13318, 13574, 13574, 13574, 13574,
+    13830, 13830, 13830, 13830, 14086, 14086, 14086, 14086, 14342, 14342, 14342, 14342, 14598, 14598, 14598, 14598,
+    15622, 15622, 15622, 15622, 16646, 16646, 16646, 16646, 24326, 24326, 24326, 24326, 25094, 25094, 25094, 25094,
+    25606, 25606, 25606, 25606, 26118, 26118, 26118, 26118, 26374, 26374, 26374, 26374, 26630, 26630, 26630, 26630,
+    27654, 27654, 27654, 27654, 27910, 27910, 27910, 27910, 28166, 28166, 28166, 28166, 28678, 28678, 28678, 28678,
+    29190, 29190, 29190, 29190, 29958, 29958, 29958, 29958, 14855, 14855, 16903, 16903, 17159, 17159, 17415, 17415,
+    17671, 17671, 17927, 17927, 18183, 18183, 18439, 18439, 18695, 18695, 18951, 18951, 19207, 19207, 19463, 19463,
+    19719, 19719, 19975, 19975, 20231, 20231, 20487, 20487, 20743, 20743, 20999, 20999, 21255, 21255, 21511, 21511,
+    21767, 21767, 22023, 22023, 22279, 22279, 22791, 22791, 27143, 27143, 27399, 27399, 28935, 28935, 30215, 30215,
+    30471, 30471, 30727, 30727, 30983, 30983, 31239, 31239, 9736, 10760, 11272, 15112, 22536, 23048, -1, -1,
+]
+
+fn hpack_huffman_symbol(code: i64, bits: i64) -> i64 {
+    let mut symbol = 0
+    while symbol < 257 {
+        if (HPACK_HUFFMAN_LENGTHS[symbol] as i64) == bits &&
+        (HPACK_HUFFMAN_CODES[symbol] as i64) == code {
+            return symbol
+        }
+        symbol += 1
+    }
+    return -1
+}
+
+fn hpack_huffman_decode(raw: ByteBuffer, max_bytes: i64) -> Result[ByteBuffer, HpackError] {
+    let output = Bytes.owned_with_capacity(raw.len()) catch |_| {
+        return Err(HpackError.OutOfMemory)
+    }
+    let mut accumulator: i64 = 0
+    let mut available = 0
+    let mut index = 0
+    while index < raw.len() {
+        let byte = raw.at(index) orelse 0
+        accumulator = (accumulator << 8) | (byte as i64)
+        available += 8
+        while available >= 8 {
+            let prefix = ((accumulator >> (available - 8)) & 255) as i64
+            let entry = HPACK_HUFFMAN_ROOT[prefix] as i64
+            let mut symbol = -1
+            let mut consumed = 0
+            if entry >= 0 {
+                symbol = entry >> 8
+                consumed = entry & 255
+            } else if entry == -2 {
+                output.destroy()
+                return Err(HpackError.InvalidString)
+            } else {
+                let mut bits = 9
+                while bits <= 30 && bits <= available {
+                    let code = (accumulator >> (available - bits)) & ((1 << bits) - 1)
+                    symbol = hpack_huffman_symbol(code, bits)
+                    if symbol >= 0 {
+                        consumed = bits
+                        break
+                    }
+                    bits += 1
+                }
+                if symbol < 0 {
+                    break
+                }
+            }
+            available -= consumed
+            if available == 0 {
+                accumulator = 0
+            } else {
+                accumulator &= (1 << available) - 1
+            }
+            if symbol == 256 {
+                output.destroy()
+                return Err(HpackError.InvalidString)
+            }
+            if output.len() >= max_bytes {
+                output.destroy()
+                return Err(HpackError.HeaderTooLarge)
+            }
+            output.push_byte(symbol as u8) catch |_| {
+                output.destroy()
+                return Err(HpackError.OutOfMemory)
+            }
+        }
+        index += 1
+    }
+    // A final short code can occupy fewer than eight bits. Resolve those
+    // completed symbols before validating the remaining EOS padding.
+    while available > 0 {
+        let mut symbol = -1
+        let mut consumed = 0
+        let mut bits = 1
+        while bits <= available && bits <= 30 {
+            let code = (accumulator >> (available - bits)) & ((1 << bits) - 1)
+            symbol = hpack_huffman_symbol(code, bits)
+            if symbol >= 0 {
+                consumed = bits
+                break
+            }
+            bits += 1
+        }
+        if symbol < 0 { break }
+        available -= consumed
+        if available == 0 {
+            accumulator = 0
+        } else {
+            accumulator &= (1 << available) - 1
+        }
+        if symbol == 256 {
+            output.destroy()
+            return Err(HpackError.InvalidString)
+        }
+        if output.len() >= max_bytes {
+            output.destroy()
+            return Err(HpackError.HeaderTooLarge)
+        }
+        output.push_byte(symbol as u8) catch |_| {
+            output.destroy()
+            return Err(HpackError.OutOfMemory)
+        }
+    }
+    if available > 7 {
+        output.destroy()
+        return Err(HpackError.InvalidString)
+    }
+    if available > 0 && accumulator != ((1 << available) - 1) {
+        output.destroy()
+        return Err(HpackError.InvalidString)
+    }
+    return Ok(output)
+}
+
 fn hpack_push(out: ByteBuffer, byte: u8) -> Result[void, HpackError] {
     out.push_byte(byte) catch |_| { return Err(HpackError.OutOfMemory) }
     return Ok(void)
@@ -217,7 +411,7 @@ impl HpackCursor {
         return Err(HpackError.InvalidInteger)
     }
 
-    fn read_string(mut self) -> Result[String, HpackError] {
+    fn read_string(mut self, max_bytes: i64) -> Result[String, HpackError] {
         let first = try self.read_byte()
         let huffman = (first & 128) != 0
         let size = try self.read_integer(first, 7)
@@ -227,7 +421,14 @@ impl HpackCursor {
         }
         defer raw.destroy()
         self.position += size
-        if huffman { return Err(HpackError.UnsupportedHuffman) }
+        if huffman {
+            let decoded = hpack_huffman_decode(raw, max_bytes) catch |error| {
+                return Err(error)
+            }
+            defer decoded.destroy()
+            let text = decoded.to_str() catch |_| { return Err(HpackError.InvalidString) }
+            return Ok(text)
+        }
         let text = raw.to_str() catch |_| { return Err(HpackError.InvalidString) }
         return Ok(text)
     }
@@ -318,7 +519,7 @@ impl HpackState {
                 }
                 headers.push(entry)
                 decoded_bytes += entry.name.len + entry.value.len + 32
-            } else if (first & 32) != 0 {
+            } else if (first & 224) == 32 {
                 let size = cursor.read_integer(first, 5) catch |error| {
                     headers.destroy()
                     return Err(error)
@@ -335,7 +536,7 @@ impl HpackState {
                     return Err(error)
                 }
                 let name = if name_index == 0 {
-                    cursor.read_string() catch |error| {
+                    cursor.read_string(max_bytes) catch |error| {
                         headers.destroy()
                         return Err(error)
                     }
@@ -346,7 +547,7 @@ impl HpackState {
                     }
                     entry.name
                 }
-                let value = cursor.read_string() catch |error| {
+                let value = cursor.read_string(max_bytes) catch |error| {
                     headers.destroy()
                     return Err(error)
                 }
