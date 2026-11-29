@@ -165,12 +165,11 @@ fn binary_base64_value_valid(value: String) -> bool {
 }
 
 fn binary_metadata_values_valid(value: String) -> bool {
-    if value.len == 0 { return true }
     let mut start = 0
     while start <= value.len {
         let comma = find_byte_offset(value, ",", start) orelse value.len
         let (first, last) = metadata_trim_bounds(value, start, comma)
-        if first == last || !binary_base64_value_valid(metadata_slice(value, first, last)) {
+        if !binary_base64_value_valid(metadata_slice(value, first, last)) {
             return false
         }
         if comma == value.len { return true }

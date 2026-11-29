@@ -515,14 +515,17 @@ fn check_metadata_fixtures() -> void {
     let trailer_binary = Vec[Metadata].create()
     defer trailer_binary.destroy()
     trailer_binary.push(Metadata { name: "grpc-status", value: "0" })
-    trailer_binary.push(Metadata { name: "x-trailer-bin", value: "AQI,BAUG" })
+    trailer_binary.push(Metadata { name: "x-trailer-bin", value: "AQI, ,BAUG,AQ==" })
     let parsed_trailer_binary = parse_trailers(trailer_binary) catch |_| {
         assert_msg(false, "trailer binary metadata")
         return
     }
-    require(parsed_trailer_binary.extra.len() == 2 &&
-        parsed_trailer_binary.extra.index_get(0).value == "AQI",
-        "trailer binary metadata split",
+    require(parsed_trailer_binary.extra.len() == 4 &&
+        parsed_trailer_binary.extra.index_get(0).value == "AQI" &&
+        parsed_trailer_binary.extra.index_get(1).value == "" &&
+        parsed_trailer_binary.extra.index_get(2).value == "BAUG" &&
+        parsed_trailer_binary.extra.index_get(3).value == "AQ==",
+        "trailer binary metadata preserves the order of unpadded, empty and padded values",
     )
     parsed_trailer_binary.destroy()
 }
