@@ -9,7 +9,7 @@ import std.fs.{OsFs}
 import std.io.{Reactor}
 import std.net.{NetErr, TcpListener}
 import std.sync.{Channel}
-import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns, with_cancel_shield}
 import std.tls.{TlsErr, TlsServerConfig, TlsStream, backend_available}
 
 extern "c" fn keel_net_egress_push_allowlist(policy: *mut EgressPolicy, entries: usize, count: usize) -> bool
@@ -451,6 +451,25 @@ fn verify_connect_egress() -> void {
     }
 }
 
+fn verify_tls_shield_deadline(mgr: TaskMgr) -> void {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| { return fail[void]("bind stalled TLS listener") }
+    defer listener.close()
+    let url = "amqps://127.0.0.1:" ++ fmt_i64(listener.port)
+    let scope = TaskScope.create(mgr, deadline())
+    defer scope.destroy()
+    scope.spawn(move || {
+        let config = AmqpTlsConfig.create(CERTS ++ "ca.pem").with_deadline_ns(deadline() as u64)
+        // The listening socket never answers the ClientHello. The outer
+        // shield expires before the TLS job's configured deadline.
+        match with_cancel_shield(500, || { return BindingClient.connect(url, Some(config), 7, 0) }) {
+            Err(AmqpTlsError.Tls(TlsErr.TimedOut)) => {},
+            Ok(client) => { client.destroy(); fail[void]("stalled TLS handshake connected") },
+            Err(_) => { fail[void]("expired TLS shield returned the wrong error") },
+        }
+    }) catch |_| { return fail[void]("spawn TLS shield test") }
+    assert_msg(scope.join() == 0, "TLS caller returned after its shield expired")
+}
+
 fn verify_blocked_ca_deadline(mgr: TaskMgr) -> void {
     let root = "tests/dwu/088"
     let fs = OsFs.open(root) catch |_| { return fail[void]("open CA fixture directory root") }
@@ -501,6 +520,7 @@ fn main() -> i64 {
     verify_connect_egress()
     let mgr = TaskMgr.isolated(1, 1)
     defer mgr.destroy()
+    verify_tls_shield_deadline(mgr)
     verify_blocked_ca_deadline(mgr)
     let ready = Channel.create(1)
     defer ready.destroy()

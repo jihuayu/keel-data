@@ -6,16 +6,18 @@ import wire
 
 import std.bytes.{ByteBuffer}
 import std.net.{TcpStream}
-import std.sync.{CoMutex, Completion, SyncErr}
+import std.sync.{Completion, SyncErr}
 import std.task.{monotonic_now_ns}
 import std.tls.{TlsClientConfig, TlsErr, TlsStream}
 import x.amqp.tls.{AmqpTlsError}
 
 extern "c" fn keel_os_thread_start(thread: *mut usize, entry: fn(*mut BindingTlsJob) -> void, job: *mut BindingTlsJob) -> bool
 extern "c" fn keel_os_thread_detach(thread: usize) -> void
+extern "c" fn keel_atomic_i64_fetch_add(address: *mut i64, delta: i64, order: i32) -> i64
 extern "c" fn keel_bytes_borrow_cstr(handle: i64, start: i64) -> String
 extern "c" fn shutdown(socket: i64, how: i32) -> i32
 
+const TLS_ACQ_REL_ORDER: i32 = 3
 const SOCKET_SHUT_RDWR: i32 = 2
 
 struct BindingOperationSlot[T] {
@@ -49,15 +51,8 @@ struct BindingTlsJob {
     tcp: TcpStream,
     deadline_ns: i64,
     ready: Completion,
-    gate: CoMutex,
-    outcome: BindingOperationSlot[BindingTlsOutcome],
-}
-
-enum BindingTlsOutcome {
-    Pending,
-    Abandoned,
-    Established(TlsStream),
-    Failed(TlsErr),
+    references: BindingOperationSlot[i64],
+    outcome: BindingOperationSlot[Option[Result[TlsStream, TlsErr]]],
 }
 
 // OpenSSL can block before entering its deadline-aware socket loop. The
@@ -69,32 +64,17 @@ fn binding_tls_upgrade(tcp: TcpStream, config: TlsClientConfig, deadline_ns: i64
         owned.close()
         return Err(e)
     }
+    defer job.release()
     let error = binding_tls_wait_error(job.ready.wait_until(deadline_ns), deadline_ns)
-    job.gate.lock()
-    let outcome = job.outcome.get()
-    if let BindingTlsOutcome.Pending = outcome {
-        job.outcome.set(BindingTlsOutcome.Abandoned)
-        // Disconnect the peer now. The worker closes the descriptor after
-        // OpenSSL returns, so the OS cannot reuse it while the job holds it.
-        let _ = unsafe { shutdown(tcp.fd, SOCKET_SHUT_RDWR) }
-        job.gate.unlock()
-        return Err(error orelse AmqpTlsError.Tls(TlsErr.Canceled))
-    }
-    job.gate.unlock()
-    job.destroy()
     if let Some(e) = error {
-        binding_tls_discard(tcp, outcome)
+        // Our reference keeps the descriptor alive until shutdown returns.
+        let _ = unsafe { shutdown(tcp.fd, SOCKET_SHUT_RDWR) }
         return Err(e)
     }
-    match outcome {
-        BindingTlsOutcome.Established(stream) => { return Ok(stream) },
-        BindingTlsOutcome.Failed(e) => {
-            let mut owned = tcp
-            owned.close()
-            return Err(AmqpTlsError.Tls(e))
-        },
-        _ => { return Err(AmqpTlsError.Tls(TlsErr.Canceled)) },
-    }
+    let outcome = job.outcome.get() orelse { return Err(AmqpTlsError.Tls(TlsErr.Canceled)) }
+    let stream = outcome catch |e| { return Err(AmqpTlsError.Tls(e)) }
+    job.outcome.set(None) // The caller now owns the TLS stream.
+    return Ok(stream)
 }
 
 fn binding_tls_wait_error(move waited: Result[void, SyncErr], deadline_ns: i64) -> Option[AmqpTlsError] {
@@ -115,15 +95,15 @@ fn binding_tls_start(tcp: TcpStream, config: TlsClientConfig, deadline_ns: i64) 
     errdefer ca_file.destroy()
     let ready = Completion.try_create() orelse { return Err(AmqpTlsError.OutOfMemory) }
     errdefer ready.destroy()
-    let gate = CoMutex.try_create() orelse { return Err(AmqpTlsError.OutOfMemory) }
-    errdefer gate.destroy()
-    let outcome = try BindingOperationSlot[BindingTlsOutcome].create(BindingTlsOutcome.Pending)
+    let references = try BindingOperationSlot[i64].create(2)
+    errdefer references.destroy()
+    let outcome = try BindingOperationSlot[Option[Result[TlsStream, TlsErr]]].create(None)
     errdefer outcome.destroy()
     let storage = try binding_buffer(sizeof[BindingTlsJob]())
     errdefer storage.destroy()
     let job = BindingTlsJob {
         storage: storage, hostname: hostname, ca_file: ca_file, tcp: tcp,
-        deadline_ns: deadline_ns, ready: ready, gate: gate, outcome: outcome,
+        deadline_ns: deadline_ns, ready: ready, references: references, outcome: outcome,
     }
     let address = unsafe { storage.as_mut_ptr() as *mut BindingTlsJob }
     unsafe { *address = job }
@@ -152,42 +132,37 @@ fn binding_tls_worker(address: *mut BindingTlsJob) -> void {
         ca_file: unsafe { keel_bytes_borrow_cstr(job.ca_file.runtime_handle(), 0) },
         deadline_ns: job.deadline_ns as u64,
     }
-    let outcome = match TlsStream.connect(job.tcp, config) {
-        Ok(stream) => BindingTlsOutcome.Established(stream),
-        Err(e) => BindingTlsOutcome.Failed(e),
-    }
-    job.gate.lock()
-    if let BindingTlsOutcome.Abandoned = job.outcome.get() {
-        job.gate.unlock()
-        binding_tls_discard(job.tcp, outcome)
-        job.destroy()
-        return
-    }
-    job.outcome.set(outcome)
+    job.outcome.set(Some(TlsStream.connect(job.tcp, config)))
     job.ready.complete()
-    job.gate.unlock()
+    job.release()
 }
 
 impl BindingTlsJob {
-    fn destroy(self) -> void {
+    fn release(self) -> void {
+        // Completion publishes the outcome. The last reference frees both
+        // the job and any transport the caller left behind.
+        let address = unsafe { self.references.storage.as_mut_ptr() as *mut i64 }
+        if unsafe { keel_atomic_i64_fetch_add(address, -1, TLS_ACQ_REL_ORDER) } != 1 { return }
+        if let Some(outcome) = self.outcome.get() {
+            match outcome {
+                Ok(stream) => { stream.abort() },
+                Err(_) => {
+                    let mut tcp = self.tcp
+                    tcp.close()
+                },
+            }
+        }
         let ready = self.ready
-        let gate = self.gate
+        let references = self.references
         let outcome = self.outcome
         let hostname = self.hostname
         let ca_file = self.ca_file
         let storage = self.storage
         ready.destroy()
-        gate.destroy()
+        references.destroy()
         outcome.destroy()
         hostname.destroy()
         ca_file.destroy()
         storage.destroy()
-    }
-}
-
-fn binding_tls_discard(mut tcp: TcpStream, outcome: BindingTlsOutcome) -> void {
-    match outcome {
-        BindingTlsOutcome.Established(stream) => { stream.abort() },
-        _ => { tcp.close() },
     }
 }
