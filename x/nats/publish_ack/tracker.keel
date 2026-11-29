@@ -177,10 +177,14 @@ impl PubAckTracker {
         }
     }
 
-    // None means the publish is still pending. Consumed sequences are unknown.
-    pub fn take(self, seq: i64) -> Result[Option[PubAckOutcome], PubAckError] {
+    // None means the publish is still pending. A token must match both its
+    // sequence and inbox; consumed sequences are unknown.
+    pub fn take(self, seq: i64, inbox: String) -> Result[Option[PubAckOutcome], PubAckError] {
         let index = self.index_of_seq(seq) orelse {
             return Err(PubAckError.UnknownSequence(seq))
+        }
+        if self.entries.iter_get(index).inbox != inbox {
+            return Err(PubAckError.UnknownInbox(inbox))
         }
         let result = self.entries.iter_get(index).track()
         let outcome: Option[PubAckOutcome] = match result {

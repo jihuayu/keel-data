@@ -156,13 +156,13 @@ impl JetStreamPublisher {
         deadline_ns: i64,
     ) -> Result[PubAck, PubAckError] {
         while true {
-            let settled = self.tracker.take(token.seq) catch |error| {
+            let settled = self.tracker.take(token.seq, token.inbox) catch |error| {
                 return Err(error)
             }
             if let Some(outcome) = settled { return js_outcome(outcome) }
             if let Some(error) = self.tracker.failure() { return Err(error) }
             self.poll(deadline_ns) catch |error| {
-                let after = self.tracker.take(token.seq) catch |_| { return Err(error) }
+                let after = self.tracker.take(token.seq, token.inbox) catch |_| { return Err(error) }
                 if let Some(outcome) = after { return js_outcome(outcome) }
                 return Err(error)
             }

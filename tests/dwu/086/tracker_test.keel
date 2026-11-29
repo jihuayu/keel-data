@@ -27,8 +27,8 @@ fn ack(stream: String, seq: i64, duplicate: bool) -> PubAck {
     return PubAck { stream: stream, seq: seq, domain: None, duplicate: duplicate }
 }
 
-fn take(state: PubAckTracker, seq: i64) -> PubAckOutcome {
-    let result = state.take(seq) catch |_| {
+fn take(state: PubAckTracker, seq: i64, inbox: String) -> PubAckOutcome {
+    let result = state.take(seq, inbox) catch |_| {
         return fail[PubAckOutcome]("known publish sequence")
     }
     return result orelse { return fail[PubAckOutcome]("settled publish sequence") }
@@ -48,6 +48,10 @@ fn test_window() -> void {
         "full window applies backpressure",
     )
     assert_msg(state.next_publish_seqno() == 3, "backpressure leaves the sequence unchanged")
+    assert_msg(state.take(1, "_INBOX.a.other") == Err(
+        PubAckError.UnknownInbox("_INBOX.a.other"),
+    ), "a token must match its inbox",
+    )
 
     state.settle("_INBOX.a.2", ack("EVENTS", 22, false)) catch |_| {
         fail[void]("settle second publish")
@@ -56,14 +60,14 @@ fn test_window() -> void {
     assert_msg(reservation(state.reserve("_INBOX.a.3", PubAckExpectation.none())) == 3,
         "backpressure releases after an ack",
     )
-    assert_msg(state.take(1) == Ok(None), "older publish is still pending")
-    match take(state, 2) {
+    assert_msg(state.take(1, "_INBOX.a.1") == Ok(None), "older publish is still pending")
+    match take(state, 2, "_INBOX.a.2") {
         PubAckOutcome.Acked(value) => {
             assert_msg(value.stream == "EVENTS" && value.seq == 22, "settled publish ack")
         },
         _ => { fail[void]("expected ack outcome") },
     }
-    assert_msg(state.take(2) == Err(PubAckError.UnknownSequence(2)),
+    assert_msg(state.take(2, "_INBOX.a.2") == Err(PubAckError.UnknownSequence(2)),
         "consumed sequences are unknown",
     )
 }
@@ -80,7 +84,7 @@ fn test_validation() -> void {
     state.settle("_INBOX.b.1", ack("OTHER", 11, false)) catch |_| {
         fail[void]("settle stream mismatch")
     }
-    assert_msg(take(state, 1) == PubAckOutcome.Failed(
+    assert_msg(take(state, 1, "_INBOX.b.1") == PubAckOutcome.Failed(
         PubAckError.StreamMismatch("ORDERS", "OTHER"),
     ), "stream mismatch is typed",
     )
@@ -92,7 +96,7 @@ fn test_validation() -> void {
     state.settle("_INBOX.b.2", ack("ORDERS", 99, false)) catch |_| {
         fail[void]("settle sequence mismatch")
     }
-    assert_msg(take(state, 2) == PubAckOutcome.Failed(
+    assert_msg(take(state, 2, "_INBOX.b.2") == PubAckOutcome.Failed(
         PubAckError.SequenceMismatch(11, 99),
     ), "sequence mismatch is typed",
     )
@@ -104,7 +108,7 @@ fn test_validation() -> void {
     state.settle("_INBOX.b.3", ack("EVENTS", 9, false)) catch |_| {
         fail[void]("settle unconstrained sequence")
     }
-    match take(state, 3) {
+    match take(state, 3, "_INBOX.b.3") {
         PubAckOutcome.Acked(value) => {
             assert_msg(value.seq == 9, "expected subject sequence is broker-enforced")
         },
@@ -120,7 +124,7 @@ fn test_validation() -> void {
     state.settle("_INBOX.b.4", ack("ORDERS", 3, true)) catch |_| {
         fail[void]("settle duplicate")
     }
-    match take(state, 4) {
+    match take(state, 4, "_INBOX.b.4") {
         PubAckOutcome.Acked(value) => {
             assert_msg(value.duplicate && value.seq == 3, "duplicate ack keeps original sequence")
         },
@@ -133,7 +137,7 @@ fn test_validation() -> void {
     state.settle_error("_INBOX.b.5", PubAckError.Api(400, 10071, "wrong last sequence")) catch |_| {
         fail[void]("settle API error")
     }
-    assert_msg(take(state, 5) == PubAckOutcome.Failed(
+    assert_msg(take(state, 5, "_INBOX.b.5") == PubAckOutcome.Failed(
         PubAckError.Api(400, 10071, "wrong last sequence"),
     ), "API error is retained as a typed outcome",
     )
@@ -176,13 +180,13 @@ fn test_results_and_failure() -> void {
         PubAckError.Closed,
     ), "terminal failure rejects new publishes",
     )
-    match take(state, 2) {
+    match take(state, 2, "_INBOX.c.2") {
         PubAckOutcome.Acked(value) => {
             assert_msg(value.seq == 2, "settled ack survives terminal failure")
         },
         _ => { fail[void]("settled result survived") },
     }
-    assert_msg(take(state, 3) == PubAckOutcome.Failed(PubAckError.Closed),
+    assert_msg(take(state, 3, "_INBOX.c.3") == PubAckOutcome.Failed(PubAckError.Closed),
         "pending publish failed on close",
     )
     assert_msg(state.take_next() == None, "no results remain")
