@@ -17,6 +17,7 @@ All packages depend strictly on public `std.*` APIs (zero `std.internal` imports
 | `x.s3` | S3-compatible object client with SigV4 request and presigned-URL signing, TLS, listings, and multipart uploads |
 | `x.nats` | NATS Core client with authentication, queue subscriptions, and request/reply |
 | `x.amqp` | AMQP 0-9-1 client with channels, delivery reassembly, heartbeats, and consumer cancellation |
+| `x.docker` | Docker Engine API client (`unix://`, `tcp://`, `http://`, `https://`) with `X-Registry-Auth`, containers, 8-byte multiplexed log/exec demuxing, streaming image pulls, volumes, networks, and daemon events |
 
 ## Session time zones
 
@@ -42,9 +43,9 @@ KOVAR_BIN=/path/to/kovar ./scripts/test.sh
 ```
 
 Omit `KOVAR_BIN` to use `kovar` from `PATH`. The runner builds the `x/sql` and
-`x/sqlite` native archives, runs 20 fixtures covering SQL types and scanning,
+`x/sqlite` native archives, runs 21 fixtures covering SQL types and scanning,
 connection pools, SQLite, PostgreSQL, MySQL protocol and compression, Redis
-Cluster/Sentinel/scripting/scans, Kafka, S3, NATS, and AMQP, and asserts zero
+Cluster/Sentinel/scripting/scans, Kafka, S3, NATS, AMQP, and Docker, and asserts zero
 `std.internal` or `kovar/runtime/` header references.
 
 To build or run `x/sqlite` individually:

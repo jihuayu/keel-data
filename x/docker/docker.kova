@@ -1,0 +1,314 @@
+//! Docker Engine API wire client, endpoint schemes (unix://, tcp://, http://, https://), X-Registry-Auth, and error types.
+
+package x.docker
+
+import models
+import transport
+import stream
+import operations
+
+import std.bytes.{BytesErr}
+import std.encoding.{base64_encode}
+import std.json.{JsonBuilder, JsonDecodeErr, json_get_string}
+import std.net.{NetErr}
+import std.text.{parse_i64, replace_all, split_once, strip_prefix, trim_ascii}
+import std.text.scan.{byte_at, byte_len, byte_slice, contains, ends_with, starts_with}
+import std.tls.{TlsClientConfig, TlsErr}
+import std.url.{Url}
+
+pub struct DockerApiError {
+    pub status: i64,
+    pub message: String,
+}
+
+impl DockerApiError {
+    pub fn is_not_modified(self) -> bool {
+        return self.status == 304
+    }
+
+    pub fn is_bad_parameter(self) -> bool {
+        return self.status == 400
+    }
+
+    pub fn is_unauthorized(self) -> bool {
+        return self.status == 401 || self.status == 403
+    }
+
+    pub fn is_not_found(self) -> bool {
+        return self.status == 404
+    }
+
+    pub fn is_conflict(self) -> bool {
+        return self.status == 409
+    }
+}
+
+pub enum DockerError {
+    Invalid(String),
+    Protocol(String),
+    Network(NetErr),
+    Tls(TlsErr),
+    Bytes(BytesErr),
+    Json(JsonDecodeErr),
+    Api(DockerApiError),
+}
+
+impl DockerError {
+    pub fn is_not_found(self) -> bool {
+        match self {
+            DockerError.Api(err) => { return err.is_not_found() },
+            _ => { return false },
+        }
+    }
+
+    pub fn is_conflict(self) -> bool {
+        match self {
+            DockerError.Api(err) => { return err.is_conflict() },
+            _ => { return false },
+        }
+    }
+
+    pub fn is_not_modified(self) -> bool {
+        match self {
+            DockerError.Api(err) => { return err.is_not_modified() },
+            _ => { return false },
+        }
+    }
+}
+
+pub enum DockerScheme {
+    Unix,
+    Http,
+    Https,
+}
+
+// Credentials encoded into Docker's URL-safe Base64 X-Registry-Auth header.
+pub struct RegistryAuth {
+    pub username: String,
+    pub password: String,
+    pub server_address: String,
+    pub identity_token: String,
+}
+
+impl RegistryAuth {
+    pub fn basic(username: String, password: String, server_address: String) -> RegistryAuth {
+        return RegistryAuth {
+            username: username,
+            password: password,
+            server_address: server_address,
+            identity_token: "",
+        }
+    }
+
+    pub fn token(identity_token: String, server_address: String) -> RegistryAuth {
+        return RegistryAuth {
+            username: "",
+            password: "",
+            server_address: server_address,
+            identity_token: identity_token,
+        }
+    }
+
+    // Encode JSON credentials using RFC 4648 Base64URL ('-' and '_') as expected by dockerd.
+    pub fn to_header_value(self) -> String {
+        let mut b = JsonBuilder.create()
+        defer b.close()
+        b.begin_object()
+        if self.identity_token != "" {
+            b.field_str("identitytoken", self.identity_token)
+        } else {
+            b.field_str("username", self.username)
+            b.field_str("password", self.password)
+        }
+        if self.server_address != "" {
+            b.field_str("serveraddress", self.server_address)
+        }
+        b.end_object()
+        let encoded = base64_encode(b.finish())
+        return replace_all(replace_all(encoded, "+", "-"), "/", "_")
+    }
+}
+
+pub struct DockerConfig {
+    pub host: String,
+    pub api_version: String,
+    pub tls: Option[TlsClientConfig],
+    pub user_agent: String,
+    pub max_response_bytes: i64,
+    // Optional connector returning a non-blocking stream socket fd for unix:// endpoints.
+    pub unix_connector: Option[fn(String) -> Result[i64, NetErr]],
+}
+
+impl DockerConfig {
+    // Supports DOCKER_HOST formats:
+    // - "unix:///var/run/docker.sock"
+    // - "tcp://127.0.0.1:2375"
+    // - "http://127.0.0.1:2375"
+    // - "https://127.0.0.1:2376"
+    pub fn create(host: String) -> DockerConfig {
+        return DockerConfig {
+            host: host,
+            api_version: "v1.47",
+            tls: None,
+            user_agent: "kovar-docker/0.1",
+            max_response_bytes: 67108864,
+            unix_connector: None,
+        }
+    }
+
+    pub fn local_unix() -> DockerConfig {
+        return DockerConfig.create("unix:///var/run/docker.sock")
+    }
+
+    pub fn with_api_version(self, version: String) -> DockerConfig {
+        let mut next = self
+        next.api_version = version
+        return next
+    }
+
+    pub fn with_ca_file(self, ca_file: String) -> DockerConfig {
+        let mut next = self
+        let base = next.tls orelse TlsClientConfig.create("")
+        next.tls = Some(base.with_ca(ca_file))
+        return next
+    }
+
+    pub fn with_unix_connector(self, connector: fn(String) -> Result[i64, NetErr]) -> DockerConfig {
+        let mut next = self
+        next.unix_connector = Some(connector)
+        return next
+    }
+}
+
+pub struct DockerClient {
+    config: DockerConfig,
+    scheme: DockerScheme,
+    tcp_host: String,
+    tcp_port: i64,
+    authority: String,
+    base_path: String,
+    unix_path: String,
+    version_prefix: String,
+}
+
+fn docker_valid_header_token(value: String) -> bool {
+    if value == "" { return false }
+    for i in 0..byte_len(value) {
+        let ch = byte_at(value, i)
+        if ch < 32 || ch == 127 { return false }
+    }
+    return true
+}
+
+fn docker_validate_api_version(ver: String) -> Result[String, DockerError] {
+    if ver == "" { return Ok("") }
+    let clean = if starts_with(ver, "/") { byte_slice(ver, 1, byte_len(ver)) } else { ver }
+    let rest = strip_prefix(clean, "v") orelse {
+        return Err(DockerError.Invalid("api_version must be empty or formatted as 'v<major>.<minor>'"))
+    }
+    let (maj, min) = split_once(rest, ".") orelse {
+        return Err(DockerError.Invalid("api_version must contain major.minor"))
+    }
+    if parse_i64(maj) == None || parse_i64(min) == None {
+        return Err(DockerError.Invalid("api_version major and minor must be integers"))
+    }
+    return Ok("/" ++ clean)
+}
+
+impl DockerClient {
+    pub fn create(config: DockerConfig) -> Result[DockerClient, DockerError] {
+        if config.max_response_bytes < 1024 {
+            return Err(DockerError.Invalid("max_response_bytes must be >= 1024"))
+        }
+        if !docker_valid_header_token(config.user_agent) {
+            return Err(DockerError.Invalid("invalid user_agent"))
+        }
+        let ver_prefix = try docker_validate_api_version(config.api_version)
+        let raw_host = trim_ascii(config.host)
+        if raw_host == "" {
+            return Err(DockerError.Invalid("empty Docker host endpoint"))
+        }
+
+        if starts_with(raw_host, "unix://") || starts_with(raw_host, "unix:") {
+            let sock_path = if starts_with(raw_host, "unix://") {
+                byte_slice(raw_host, 7, byte_len(raw_host))
+            } else {
+                byte_slice(raw_host, 5, byte_len(raw_host))
+            }
+            if sock_path == "" || !starts_with(sock_path, "/") || contains(sock_path, "?") || contains(sock_path, "#") {
+                return Err(DockerError.Invalid("invalid unix:// Docker socket path"))
+            }
+            return Ok(DockerClient {
+                config: config,
+                scheme: DockerScheme.Unix,
+                tcp_host: "",
+                tcp_port: 0,
+                authority: "localhost",
+                base_path: "",
+                unix_path: sock_path,
+                version_prefix: ver_prefix,
+            })
+        }
+
+        let normalized = if starts_with(raw_host, "tcp://") {
+            let body = byte_slice(raw_host, 6, byte_len(raw_host))
+            (if config.tls != None { "https://" } else { "http://" }) ++ body
+        } else {
+            raw_host
+        }
+        let parsed = Url.parse(normalized) catch |_| {
+            return Err(DockerError.Invalid("invalid Docker TCP/HTTP(S) endpoint URL"))
+        }
+        if (parsed.scheme != "http" && parsed.scheme != "https") || parsed.host == "" ||
+            contains(normalized, "@") || contains(normalized, "?") || parsed.fragment != None {
+            return Err(DockerError.Invalid("expected unix://, tcp://, http://, or https:// Docker endpoint"))
+        }
+        let default_port = if parsed.scheme == "https" { 2376 } else { 2375 }
+        let port = parsed.port orelse default_port
+        let raw_base = if parsed.path == "/" { "" } else { parsed.path }
+        let base_path = if ends_with(raw_base, "/") {
+            byte_slice(raw_base, 0, byte_len(raw_base) - 1)
+        } else {
+            raw_base
+        }
+        let authority = if parsed.port != None {
+            parsed.authority()
+        } else {
+            parsed.host ++ ":" ++ (if parsed.scheme == "https" { "2376" } else { "2375" })
+        }
+        return Ok(DockerClient {
+            config: config,
+            scheme: if parsed.scheme == "https" { DockerScheme.Https } else { DockerScheme.Http },
+            tcp_host: parsed.host,
+            tcp_port: port,
+            authority: authority,
+            base_path: base_path,
+            unix_path: "",
+            version_prefix: ver_prefix,
+        })
+    }
+
+    pub fn scheme(self) -> DockerScheme {
+        return self.scheme
+    }
+
+    pub fn unix_socket_path(self) -> String {
+        return self.unix_path
+    }
+
+    pub fn api_path(self, route: String) -> String {
+        return self.base_path ++ self.version_prefix ++ route
+    }
+}
+
+fn docker_parse_error_body(status: i64, body: String) -> DockerApiError {
+    let trimmed = trim_ascii(body)
+    if starts_with(trimmed, "{") {
+        if let Ok(opt_msg) = json_get_string(trimmed, "/message") {
+            if let Some(msg) = opt_msg {
+                return DockerApiError { status: status, message: msg }
+            }
+        }
+    }
+    return DockerApiError { status: status, message: trimmed }
+}

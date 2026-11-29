@@ -1,0 +1,636 @@
+//! Docker Engine API request specs, response models, and JSON filter builders.
+
+package x.docker
+
+import std.collections.{Vec}
+import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr, json_get_bool, json_get_i64, json_get_raw, json_get_string, json_valid}
+import std.text.{trim_ascii}
+import std.text.scan.{byte_at, byte_len, byte_slice, contains}
+
+fn docker_json_str(doc: String, path: String) -> Result[Option[String], DockerError] {
+    return json_get_string(doc, path) catch |e| { return Err(DockerError.Json(e)) }
+}
+
+fn docker_json_raw(doc: String, path: String) -> Result[Option[String], DockerError] {
+    return json_get_raw(doc, path) catch |e| { return Err(DockerError.Json(e)) }
+}
+
+fn docker_json_int(doc: String, path: String) -> Result[Option[i64], DockerError] {
+    return json_get_i64(doc, path) catch |e| { return Err(DockerError.Json(e)) }
+}
+
+fn docker_json_bool(doc: String, path: String) -> Result[Option[bool], DockerError] {
+    return json_get_bool(doc, path) catch |e| { return Err(DockerError.Json(e)) }
+}
+
+pub struct DockerKeyValue {
+    pub key: String,
+    pub value: String,
+}
+
+pub struct DockerPortBinding {
+    pub container_port: String,
+    pub host_ip: String,
+    pub host_port: String,
+}
+
+pub struct DockerRestartPolicy {
+    pub name: String,
+    pub maximum_retry_count: i64,
+}
+
+struct DockerFilterGroup {
+    field: String,
+    values: Vec[String],
+}
+
+impl DockerFilterGroup {
+    fn destroy(self) -> void {
+        self.values.destroy()
+    }
+}
+
+// Builder for Docker's ?filters= JSON query parameter: {"status":{"running":true},"label":{"app=web":true}}.
+pub struct DockerFilters {
+    groups: Vec[DockerFilterGroup],
+}
+
+impl DockerFilters {
+    pub fn create() -> DockerFilters {
+        return DockerFilters { groups: Vec[DockerFilterGroup].create() }
+    }
+
+    pub fn is_empty(self) -> bool {
+        return self.groups.is_empty()
+    }
+
+    pub fn add(self, category: String, value: String) -> DockerFilters {
+        for i in 0..self.groups.len() {
+            let grp = self.groups.iter_get(i)
+            if grp.field == category {
+                grp.values.push(value)
+                return self
+            }
+        }
+        let vals = Vec[String].create()
+        vals.push(value)
+        self.groups.push(DockerFilterGroup { field: category, values: vals })
+        return self
+    }
+
+    pub fn add_label(self, key: String, value: String) -> DockerFilters {
+        if value == "" { return self.add("label", key) }
+        return self.add("label", key ++ "=" ++ value)
+    }
+
+    pub fn to_json(self) -> String {
+        let mut b = JsonBuilder.create()
+        defer b.close()
+        b.begin_object()
+        for i in 0..self.groups.len() {
+            let grp = self.groups.iter_get(i)
+            b.begin_field_object(grp.field)
+            for j in 0..grp.values.len() {
+                b.field_bool(grp.values.iter_get(j), true)
+            }
+            b.end_object()
+        }
+        b.end_object()
+        return b.finish()
+    }
+
+    pub fn destroy(self) -> void {
+        for i in 0..self.groups.len() {
+            self.groups.iter_get(i).destroy()
+        }
+        self.groups.destroy()
+    }
+}
+
+pub struct ContainerCreateSpec {
+    pub image: String,
+    pub hostname: String,
+    pub user: String,
+    pub working_dir: String,
+    pub cmd: Vec[String],
+    pub entrypoint: Vec[String],
+    pub env: Vec[String],
+    pub labels: Vec[DockerKeyValue],
+    pub binds: Vec[String],
+    pub port_bindings: Vec[DockerPortBinding],
+    pub network_mode: String,
+    pub restart_policy: Option[DockerRestartPolicy],
+    pub memory_bytes: i64,
+    pub nano_cpus: i64,
+    pub tty: bool,
+    pub open_stdin: bool,
+    pub auto_remove: bool,
+    pub privileged: bool,
+}
+
+impl ContainerCreateSpec {
+    pub fn create(image: String) -> ContainerCreateSpec {
+        return ContainerCreateSpec {
+            image: image,
+            hostname: "",
+            user: "",
+            working_dir: "",
+            cmd: Vec[String].create(),
+            entrypoint: Vec[String].create(),
+            env: Vec[String].create(),
+            labels: Vec[DockerKeyValue].create(),
+            binds: Vec[String].create(),
+            port_bindings: Vec[DockerPortBinding].create(),
+            network_mode: "",
+            restart_policy: None,
+            memory_bytes: 0,
+            nano_cpus: 0,
+            tty: false,
+            open_stdin: false,
+            auto_remove: false,
+            privileged: false,
+        }
+    }
+
+    pub fn add_cmd(self, arg: String) -> ContainerCreateSpec {
+        self.cmd.push(arg)
+        return self
+    }
+
+    pub fn add_entrypoint(self, arg: String) -> ContainerCreateSpec {
+        self.entrypoint.push(arg)
+        return self
+    }
+
+    pub fn add_env(self, key: String, value: String) -> ContainerCreateSpec {
+        self.env.push(key ++ "=" ++ value)
+        return self
+    }
+
+    pub fn add_label(self, key: String, value: String) -> ContainerCreateSpec {
+        self.labels.push(DockerKeyValue { key: key, value: value })
+        return self
+    }
+
+    pub fn add_bind_mount(self, host_path: String, container_path: String, read_only: bool) -> ContainerCreateSpec {
+        let spec = host_path ++ ":" ++ container_path ++ (if read_only { ":ro" } else { "" })
+        self.binds.push(spec)
+        return self
+    }
+
+    // container_port should include protocol, e.g. "8080/tcp" (defaults to "/tcp" if omitted).
+    pub fn add_port_binding(self, container_port: String, host_ip: String, host_port: String) -> ContainerCreateSpec {
+        let port_key = if contains(container_port, "/") { container_port } else { container_port ++ "/tcp" }
+        self.port_bindings.push(DockerPortBinding {
+            container_port: port_key,
+            host_ip: host_ip,
+            host_port: host_port,
+        })
+        return self
+    }
+
+    pub fn with_working_dir(self, dir: String) -> ContainerCreateSpec {
+        let mut next = self
+        next.working_dir = dir
+        return next
+    }
+
+    pub fn with_network_mode(self, mode: String) -> ContainerCreateSpec {
+        let mut next = self
+        next.network_mode = mode
+        return next
+    }
+
+    pub fn with_resources(self, memory_bytes: i64, nano_cpus: i64) -> ContainerCreateSpec {
+        let mut next = self
+        next.memory_bytes = memory_bytes
+        next.nano_cpus = nano_cpus
+        return next
+    }
+
+    pub fn with_auto_remove(self, auto_remove: bool) -> ContainerCreateSpec {
+        let mut next = self
+        next.auto_remove = auto_remove
+        return next
+    }
+
+    pub fn with_tty(self, tty: bool) -> ContainerCreateSpec {
+        let mut next = self
+        next.tty = tty
+        return next
+    }
+
+    pub fn to_json(self) -> Result[String, DockerError] {
+        if self.image == "" {
+            return Err(DockerError.Invalid("ContainerCreateSpec requires a non-empty image"))
+        }
+        let mut b = JsonBuilder.create()
+        defer b.close()
+        b.begin_object()
+        b.field_str("Image", self.image)
+        if self.hostname != "" { b.field_str("Hostname", self.hostname) }
+        if self.user != "" { b.field_str("User", self.user) }
+        if self.working_dir != "" { b.field_str("WorkingDir", self.working_dir) }
+        b.field_bool("Tty", self.tty)
+        b.field_bool("OpenStdin", self.open_stdin)
+        if !self.cmd.is_empty() {
+            b.begin_field_array("Cmd")
+            for i in 0..self.cmd.len() { b.elem_str(self.cmd.iter_get(i)) }
+            b.end_array()
+        }
+        if !self.entrypoint.is_empty() {
+            b.begin_field_array("Entrypoint")
+            for i in 0..self.entrypoint.len() { b.elem_str(self.entrypoint.iter_get(i)) }
+            b.end_array()
+        }
+        if !self.env.is_empty() {
+            b.begin_field_array("Env")
+            for i in 0..self.env.len() { b.elem_str(self.env.iter_get(i)) }
+            b.end_array()
+        }
+        if !self.labels.is_empty() {
+            b.begin_field_object("Labels")
+            for i in 0..self.labels.len() {
+                let kv = self.labels.iter_get(i)
+                b.field_str(kv.key, kv.value)
+            }
+            b.end_object()
+        }
+        if !self.port_bindings.is_empty() {
+            b.begin_field_object("ExposedPorts")
+            let seen = Vec[String].create()
+            defer seen.destroy()
+            for i in 0..self.port_bindings.len() {
+                let pb = self.port_bindings.iter_get(i)
+                let mut dup = false
+                for j in 0..seen.len() {
+                    if seen.iter_get(j) == pb.container_port { dup = true }
+                }
+                if !dup {
+                    seen.push(pb.container_port)
+                    b.begin_field_object(pb.container_port)
+                    b.end_object()
+                }
+            }
+            b.end_object()
+        }
+
+        b.begin_field_object("HostConfig")
+        if !self.binds.is_empty() {
+            b.begin_field_array("Binds")
+            for i in 0..self.binds.len() { b.elem_str(self.binds.iter_get(i)) }
+            b.end_array()
+        }
+        if !self.port_bindings.is_empty() {
+            b.begin_field_object("PortBindings")
+            let done = Vec[String].create()
+            defer done.destroy()
+            for i in 0..self.port_bindings.len() {
+                let port_key = self.port_bindings.iter_get(i).container_port
+                let mut already = false
+                for j in 0..done.len() {
+                    if done.iter_get(j) == port_key { already = true }
+                }
+                if !already {
+                    done.push(port_key)
+                    b.begin_field_array(port_key)
+                    for k in 0..self.port_bindings.len() {
+                        let pb = self.port_bindings.iter_get(k)
+                        if pb.container_port == port_key {
+                            b.begin_object()
+                            if pb.host_ip != "" { b.field_str("HostIp", pb.host_ip) }
+                            b.field_str("HostPort", pb.host_port)
+                            b.end_object()
+                        }
+                    }
+                    b.end_array()
+                }
+            }
+            b.end_object()
+        }
+        if self.network_mode != "" { b.field_str("NetworkMode", self.network_mode) }
+        if let Some(rp) = self.restart_policy {
+            b.begin_field_object("RestartPolicy")
+            b.field_str("Name", rp.name)
+            if rp.maximum_retry_count > 0 { b.field_i64("MaximumRetryCount", rp.maximum_retry_count) }
+            b.end_object()
+        }
+        if self.memory_bytes > 0 { b.field_i64("Memory", self.memory_bytes) }
+        if self.nano_cpus > 0 { b.field_i64("NanoCpus", self.nano_cpus) }
+        if self.auto_remove { b.field_bool("AutoRemove", true) }
+        if self.privileged { b.field_bool("Privileged", true) }
+        b.end_object()
+
+        b.end_object()
+        return Ok(b.finish())
+    }
+
+    pub fn destroy(self) -> void {
+        self.cmd.destroy()
+        self.entrypoint.destroy()
+        self.env.destroy()
+        self.labels.destroy()
+        self.binds.destroy()
+        self.port_bindings.destroy()
+    }
+}
+
+pub struct ContainerCreated {
+    pub id: String,
+    pub warnings: Vec[String],
+}
+
+impl ContainerCreated {
+    pub fn destroy(self) -> void {
+        self.warnings.destroy()
+    }
+}
+
+pub struct ContainerSummary {
+    pub id: String,
+    pub image: String,
+    pub command: String,
+    pub state: String,
+    pub status: String,
+    pub created: i64,
+    pub names: Vec[String],
+    pub labels: Vec[DockerKeyValue],
+}
+
+impl ContainerSummary {
+    pub fn destroy(self) -> void {
+        self.names.destroy()
+        self.labels.destroy()
+    }
+}
+
+pub struct ContainerInspect {
+    pub id: String,
+    pub name: String,
+    pub image: String,
+    pub status: String,
+    pub running: bool,
+    pub exit_code: i64,
+    pub pid: i64,
+    pub tty: bool,
+    pub ip_address: String,
+    pub raw: String,
+}
+
+pub struct ContainerWaitResult {
+    pub status_code: i64,
+    pub error_message: String,
+}
+
+pub struct ContainerLogOptions {
+    pub stdout: bool,
+    pub stderr: bool,
+    pub timestamps: bool,
+    pub tail: String,
+    pub since: i64,
+    pub until: i64,
+    pub tty: bool,
+}
+
+impl ContainerLogOptions {
+    pub fn create() -> ContainerLogOptions {
+        return ContainerLogOptions {
+            stdout: true,
+            stderr: true,
+            timestamps: false,
+            tail: "all",
+            since: 0,
+            until: 0,
+            tty: false,
+        }
+    }
+}
+
+pub struct ExecCreateSpec {
+    pub cmd: Vec[String],
+    pub env: Vec[String],
+    pub working_dir: String,
+    pub user: String,
+    pub attach_stdout: bool,
+    pub attach_stderr: bool,
+    pub attach_stdin: bool,
+    pub tty: bool,
+    pub privileged: bool,
+}
+
+impl ExecCreateSpec {
+    pub fn create(cmd: []String) -> ExecCreateSpec {
+        let v = Vec[String].create()
+        for i in 0..cmd.len { v.push(cmd[i]) }
+        return ExecCreateSpec {
+            cmd: v,
+            env: Vec[String].create(),
+            working_dir: "",
+            user: "",
+            attach_stdout: true,
+            attach_stderr: true,
+            attach_stdin: false,
+            tty: false,
+            privileged: false,
+        }
+    }
+
+    pub fn add_env(self, key: String, value: String) -> ExecCreateSpec {
+        self.env.push(key ++ "=" ++ value)
+        return self
+    }
+
+    pub fn with_working_dir(self, dir: String) -> ExecCreateSpec {
+        let mut next = self
+        next.working_dir = dir
+        return next
+    }
+
+    pub fn with_tty(self, tty: bool) -> ExecCreateSpec {
+        let mut next = self
+        next.tty = tty
+        return next
+    }
+
+    pub fn to_json(self) -> Result[String, DockerError] {
+        if self.cmd.is_empty() {
+            return Err(DockerError.Invalid("ExecCreateSpec requires at least one command argument"))
+        }
+        let mut b = JsonBuilder.create()
+        defer b.close()
+        b.begin_object()
+        b.field_bool("AttachStdout", self.attach_stdout)
+        b.field_bool("AttachStderr", self.attach_stderr)
+        b.field_bool("AttachStdin", self.attach_stdin)
+        b.field_bool("Tty", self.tty)
+        if self.privileged { b.field_bool("Privileged", true) }
+        if self.working_dir != "" { b.field_str("WorkingDir", self.working_dir) }
+        if self.user != "" { b.field_str("User", self.user) }
+        b.begin_field_array("Cmd")
+        for i in 0..self.cmd.len() { b.elem_str(self.cmd.iter_get(i)) }
+        b.end_array()
+        if !self.env.is_empty() {
+            b.begin_field_array("Env")
+            for i in 0..self.env.len() { b.elem_str(self.env.iter_get(i)) }
+            b.end_array()
+        }
+        b.end_object()
+        return Ok(b.finish())
+    }
+
+    pub fn destroy(self) -> void {
+        self.cmd.destroy()
+        self.env.destroy()
+    }
+}
+
+pub struct ExecInspect {
+    pub id: String,
+    pub running: bool,
+    pub exit_code: i64,
+    pub pid: i64,
+}
+
+pub struct DockerVersion {
+    pub version: String,
+    pub api_version: String,
+    pub min_api_version: String,
+    pub os: String,
+    pub arch: String,
+    pub kernel_version: String,
+}
+
+pub struct DockerSystemInfo {
+    pub id: String,
+    pub name: String,
+    pub server_version: String,
+    pub containers: i64,
+    pub containers_running: i64,
+    pub images: i64,
+    pub ncpu: i64,
+    pub mem_total: i64,
+    pub operating_system: String,
+    pub architecture: String,
+}
+
+pub struct ImageSummary {
+    pub id: String,
+    pub size: i64,
+    pub created: i64,
+    pub repo_tags: Vec[String],
+}
+
+impl ImageSummary {
+    pub fn destroy(self) -> void {
+        self.repo_tags.destroy()
+    }
+}
+
+pub struct PullProgressEvent {
+    pub status: String,
+    pub id: String,
+    pub progress: String,
+    pub error: String,
+}
+
+pub struct VolumeInfo {
+    pub name: String,
+    pub driver: String,
+    pub mountpoint: String,
+}
+
+pub struct NetworkSummary {
+    pub id: String,
+    pub name: String,
+    pub driver: String,
+    pub scope: String,
+}
+
+pub struct DockerEvent {
+    pub event_type: String,
+    pub action: String,
+    pub actor_id: String,
+    pub time: i64,
+    pub raw: String,
+}
+
+fn docker_split_json_array(raw_arr: String, out: Vec[String]) -> Result[void, DockerError] {
+    let trimmed = trim_ascii(raw_arr)
+    let n = byte_len(trimmed)
+    if n < 2 || byte_at(trimmed, 0) != 91 || byte_at(trimmed, n - 1) != 93 {
+        return Err(DockerError.Protocol("expected JSON array"))
+    }
+    let mut i = 1
+    while i < n - 1 {
+        while i < n - 1 {
+            let ws = byte_at(trimmed, i)
+            if ws == 32 || ws == 9 || ws == 10 || ws == 13 || ws == 44 { i += 1 } else { break }
+        }
+        if i >= n - 1 { break }
+        let start = i
+        let mut depth = 0
+        let mut in_str = false
+        let mut escaped = false
+        while i < n - 1 {
+            let ch = byte_at(trimmed, i)
+            if in_str {
+                if escaped {
+                    escaped = false
+                } else if ch == 92 {
+                    escaped = true
+                } else if ch == 34 {
+                    in_str = false
+                }
+            } else {
+                if ch == 34 {
+                    in_str = true
+                } else if ch == 123 || ch == 91 {
+                    depth += 1
+                } else if ch == 125 || ch == 93 {
+                    depth -= 1
+                    if depth < 0 { return Err(DockerError.Protocol("unbalanced JSON array element")) }
+                } else if ch == 44 && depth == 0 {
+                    break
+                }
+            }
+            i += 1
+        }
+        if in_str || depth != 0 {
+            return Err(DockerError.Protocol("unterminated JSON array element"))
+        }
+        let elem = trim_ascii(byte_slice(trimmed, start, i))
+        if elem != "" { out.push(elem) }
+        if i < n - 1 && byte_at(trimmed, i) == 44 { i += 1 }
+    }
+    return Ok(void)
+}
+
+fn docker_parse_string_array(raw_arr: String, out: Vec[String]) -> Result[void, DockerError] {
+    if raw_arr == "null" { return Ok(void) }
+    let cur = JsonCursor.create(raw_arr)
+    cur.expect_array_start() catch |e| { return Err(DockerError.Json(e)) }
+    while true {
+        let has_elem = cur.next_array_elem() catch |e| { return Err(DockerError.Json(e)) }
+        if !has_elem { break }
+        let s = cur.read_string() catch |e| { return Err(DockerError.Json(e)) }
+        out.push(s)
+    }
+    return Ok(void)
+}
+
+fn docker_parse_kv_object(raw_obj: String, out: Vec[DockerKeyValue]) -> Result[void, DockerError] {
+    if raw_obj == "null" { return Ok(void) }
+    let cur = JsonCursor.create(raw_obj)
+    cur.expect_object_start() catch |e| { return Err(DockerError.Json(e)) }
+    while true {
+        let next = cur.next_object_field() catch |e| { return Err(DockerError.Json(e)) }
+        let k = next orelse { break }
+        if cur.is_null() {
+            cur.read_null() catch |e| { return Err(DockerError.Json(e)) }
+        } else {
+            let v = cur.read_string() catch |e| { return Err(DockerError.Json(e)) }
+            out.push(DockerKeyValue { key: k, value: v })
+        }
+    }
+    return Ok(void)
+}
