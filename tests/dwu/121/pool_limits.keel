@@ -202,6 +202,50 @@ fn test_fair_handoff(mgr: TaskMgr) -> void {
     assert_eq(pool.stats().waiting_channels, 0)
 }
 
+fn test_provisioning_keeps_fifo_position(mgr: TaskMgr) -> void {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| {
+        return fail[void]("bind provisioning FIFO broker")
+    }
+    defer listener.close()
+    let brokers = launch(listener, SCENARIO_DRAIN, 2, mgr)
+    defer brokers.destroy()
+    let pool = open_pool(plain_url(listener), 2, 2)
+    defer { pool.destroy() catch |_| { fail[void]("destroy provisioning FIFO pool") } }
+    let first = pool.acquire_channel(deadline()) catch |_| { return fail[void]("hold first channel") }
+    let second = pool.acquire_channel(deadline()) catch |_| { return fail[void]("fill first connection") }
+    let third = pool.acquire_channel(deadline()) catch |_| { return fail[void]("hold second connection") }
+    assert_eq(first.connection_id(), second.connection_id())
+    assert_msg(first.connection_id() != third.connection_id(), "provisioning needs the second connection")
+
+    let token = pool.task_arg()
+    let older = TaskScope.create(mgr, deadline())
+    older.spawn(move || {
+        let task_pool = AmqpPool.from_task_arg(token) orelse { return fail[void]("share provisioning FIFO pool") }
+        let lease = task_pool.acquire_channel(deadline()) catch |_| {
+            return fail[void]("finish older channel checkout")
+        }
+        lease.release() catch |_| { fail[void]("release older channel") }
+    }) catch |_| { return fail[void]("spawn older provisioning waiter") }
+    let reserved_by = monotonic_now_ns() + 1000000000
+    while pool.stats().channels < 4 && monotonic_now_ns() < reserved_by { pause(1) }
+    assert_eq(pool.stats().channels, 4)
+    first.release() catch |_| { fail[void]("release channel on first connection") }
+    match pool.acquire_channel(short_deadline()) {
+        Ok(lease) => {
+            lease.release() catch |_| {}
+            fail[void]("younger checkout bypassed the provisioning waiter")
+        },
+        Err(error) => { assert_msg(error == AmqpPoolError.TimedOut, "younger checkout waited in FIFO order") },
+    }
+    assert_eq(older.join(), 0)
+    older.destroy()
+    let available = pool.acquire_channel(deadline()) catch |_| { return fail[void]("reuse released channel") }
+    assert_eq(available.connection_id(), first.connection_id())
+    available.release() catch |_| { fail[void]("release reused channel") }
+    second.release() catch |_| { fail[void]("release first connection sibling") }
+    third.release() catch |_| { fail[void]("release second connection sibling") }
+}
+
 fn test_waiter_provisions_capacity(mgr: TaskMgr, exclusive: bool) -> void {
     let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| {
         return fail[void]("bind queued provisioning broker")
@@ -391,6 +435,7 @@ fn main() -> void {
     test_channel_limit_and_reuse(mgr)
     test_negotiated_channel_clamp(mgr)
     test_fair_handoff(mgr)
+    test_provisioning_keeps_fifo_position(mgr)
     test_waiter_provisions_capacity(mgr, false)
     test_waiter_provisions_capacity(mgr, true)
     test_queued_confirm_replaces_plain(mgr)

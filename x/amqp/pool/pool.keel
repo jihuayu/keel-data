@@ -1370,16 +1370,17 @@ fn pool_request_index(queue: Vec[PoolWaiter], id: u64) -> i64 {
 fn pool_request_head(queue: Vec[PoolWaiter]) -> i64 {
     for index in 0..queue.len() {
         let waiter = queue.index_get(index)
-        if !waiter.provisioning && waiter.grant == None && !pool_expired(waiter.deadline_ns) {
-            return index
-        }
+        // Provisioning and reserved grants retain their place until checkout.
+        if !pool_expired(waiter.deadline_ns) { return index }
     }
     return NO_INDEX
 }
 
 fn pool_notify_head(queue: Vec[PoolWaiter]) -> void {
     let index = pool_request_head(queue)
-    if index != NO_INDEX { queue.index_get(index).signal.complete() }
+    if index == NO_INDEX { return }
+    let waiter = queue.index_get(index)
+    if !waiter.provisioning { waiter.signal.complete() }
 }
 
 fn pool_notify_waiters(state: AmqpPoolState) -> void {
@@ -1715,16 +1716,16 @@ fn pool_assign_cached(pool: AmqpPool, mut state: AmqpPoolState, waiter: PoolWait
 }
 
 fn pool_offer_cached(pool: AmqpPool, queue: Vec[PoolWaiter]) -> void {
-    if pool_state_load(pool.state).phase != PoolPhase.Open { return }
-    while true {
-        let index = pool_request_head(queue)
-        if index == NO_INDEX { return }
-        let mut waiter = queue.index_get(index)
-        let grant = pool_assign_cached(pool, pool_state_load(pool.state), waiter) orelse { return }
-        waiter.grant = Some(grant)
-        queue.set(index, waiter)
-        waiter.signal.complete()
-    }
+    let state = pool_state_load(pool.state)
+    if state.phase != PoolPhase.Open { return }
+    let index = pool_request_head(queue)
+    if index == NO_INDEX { return }
+    let mut waiter = queue.index_get(index)
+    if waiter.provisioning || waiter.grant != None { return }
+    let grant = pool_assign_cached(pool, state, waiter) orelse { return }
+    waiter.grant = Some(grant)
+    queue.set(index, waiter)
+    waiter.signal.complete()
 }
 
 fn pool_take_grant(pool: AmqpPool, queue: Vec[PoolWaiter], index: i64) -> Result[Option[PoolGrant], AmqpPoolError] {
@@ -1974,7 +1975,6 @@ fn pool_acquire(pool: AmqpPool, mode: PoolRequestMode, deadline_ns: i64) -> Resu
                     let mut waiter = queue.index_get(index)
                     waiter.provisioning = true
                     queue.set(index, waiter)
-                    pool_notify_head(queue)
                     let outcome = pool_provision(pool, capacity, mode, deadline)
                     let at = pool_request_index(queue, id)
                     waiter = queue.index_get(at)
