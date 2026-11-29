@@ -7,7 +7,7 @@ import dialect
 import std.collections.{Vec}
 import std.fs.{OsFs}
 import x.sql.{SqlSchema, SqlSchemaColumn, SqlSchemaDialect, SqlSchemaErr, SqlSchemaTable, SqlTableName,
-    SqlTokenKind, SqlTokens, sql_schema_tokens}
+    SqlTokenKind, SqlTokens, sql_schema_tokens_for}
 
 // The explicit path order is the order of migration application. Each path
 // is relative to fs. The caller owns the returned snapshot.
@@ -23,7 +23,7 @@ pub fn build_sql_schema(fs: OsFs, up_files: []String, max_file_bytes: i64,
     for index in 0..up_files.len {
         let path = up_files[index]
         let ddl = fs.read_to_string(path, max_file_bytes) catch |error| { return Err(SqlSchemaErr.File(path, error)) }
-        let tokens = try sql_schema_tokens(ddl)
+        let tokens = try sql_schema_tokens_for(ddl, sql_dialect)
         defer tokens.destroy()
         let mut parser = SchemaDdl { tokens: tokens, dialect: dialect, schema: schema }
         try parser.apply()
@@ -81,7 +81,9 @@ impl SchemaDdl {
 
     // An index cannot change a table's columns or permitted NULL values.
     fn skip_index(mut self) -> Result[void, SqlSchemaErr] {
-        while !self.tokens.ended() && self.tokens.peek().text != ";" {
+        while !self.tokens.ended() {
+            let token = self.tokens.peek()
+            if token.kind == SqlTokenKind.Symbol && token.text == ";" { break }
             if self.tokens.take_symbol("(") { try self.tokens.skip_group() } else {
                 let _consumed = self.tokens.advance()
             }
@@ -138,7 +140,7 @@ impl SchemaDdl {
                     has_inline_primary = true
                     primary.push(field.column.name)
                 }
-                try table.add_column(field.column)
+                try table.add_column_for(field.column, self.schema.dialect)
             }
             if !self.tokens.take_symbol(",") { break }
         }
@@ -158,9 +160,10 @@ impl SchemaDdl {
             }
         }
         for key in primary {
-            let index = table.column_index(key) orelse { return Err(SqlSchemaErr.UnknownColumn(key)) }
+            let index = table.column_index_for(key, self.schema.dialect) orelse { return Err(SqlSchemaErr.UnknownColumn(key)) }
             if self.dialect != MigrateDialect.Sqlite || strict {
-                let _updated = columns.set(index, SqlSchemaColumn { name: key, nullable: false })
+                let column = columns.index_get(index)
+                let _updated = columns.set(index, SqlSchemaColumn { name: column.name, nullable: false })
             }
         }
         return Ok(table)
@@ -240,7 +243,7 @@ impl SchemaDdl {
     fn column_constraint(self) -> bool {
         let token = self.tokens.peek()
         if token.kind != SqlTokenKind.Word { return false }
-        let word = token.text
+        let word = token.keyword()
         return word == "constraint" || word == "not" || word == "null" || word == "primary" ||
             word == "auto_increment" || word == "autoincrement" || word == "unique" || word == "check" ||
             word == "default" || word == "references" || word == "collate" || word == "generated"
@@ -286,7 +289,7 @@ impl SchemaDdl {
                 return Err(self.tokens.unsupported())
             }
             let field = try self.column()
-            return table.add_column(field.column)
+            return table.add_column_for(field.column, self.schema.dialect)
         }
         if self.tokens.take_word("rename") {
             if self.tokens.take_word("to") {
@@ -296,27 +299,30 @@ impl SchemaDdl {
             let from = try self.tokens.name()
             try self.tokens.require_word("to")
             let to = try self.tokens.name()
-            if table.column_index(to) != None { return Err(SqlSchemaErr.DuplicateColumn(to)) }
-            let old = table.column_index(from) orelse { return Err(SqlSchemaErr.UnknownColumn(from)) }
+            let old = table.column_index_for(from, self.schema.dialect) orelse { return Err(SqlSchemaErr.UnknownColumn(from)) }
+            if let Some(existing) = table.column_index_for(to, self.schema.dialect) {
+                if existing != old || to == table.columns.index_get(old).name { return Err(SqlSchemaErr.DuplicateColumn(to)) }
+            }
             let _updated = table.columns.set(old, SqlSchemaColumn { name: to, nullable: table.columns.index_get(old).nullable })
             return Ok(void)
         }
         if self.tokens.take_word("drop") {
             try self.tokens.require_word("column")
             let name = try self.tokens.name()
-            let col = table.column_index(name) orelse { return Err(SqlSchemaErr.UnknownColumn(name)) }
+            let col = table.column_index_for(name, self.schema.dialect) orelse { return Err(SqlSchemaErr.UnknownColumn(name)) }
             let _removed = table.columns.remove(col)
             return Ok(void)
         }
         if self.tokens.take_word("alter") {
             let _column = self.tokens.take_word("column")
             let name = try self.tokens.name()
-            let col = table.column_index(name) orelse { return Err(SqlSchemaErr.UnknownColumn(name)) }
+            let col = table.column_index_for(name, self.schema.dialect) orelse { return Err(SqlSchemaErr.UnknownColumn(name)) }
             let nullable = self.tokens.take_word("drop")
             if !nullable { try self.tokens.require_word("set") }
             try self.tokens.require_word("not")
             try self.tokens.require_word("null")
-            let _updated = table.columns.set(col, SqlSchemaColumn { name: name, nullable: nullable })
+            let column = table.columns.index_get(col)
+            let _updated = table.columns.set(col, SqlSchemaColumn { name: column.name, nullable: nullable })
             return Ok(void)
         }
         return Err(self.tokens.unsupported())

@@ -5,11 +5,22 @@ package x.sql
 import std.collections.{Vec}
 import std.fs.{FsErr, OsFs}
 import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
-import std.text.{contains, is_valid_utf8}
+import std.text.{contains, is_valid_utf8, to_lower}
 
 pub const SQL_SCHEMA_FILENAME: String = "keel.sql-schema.json"
 
 pub enum SqlSchemaDialect { Generic, Postgres, MySql, Sqlite }
+
+impl SqlSchemaDialect {
+    pub fn column_key(self, name: String) -> String {
+        return if self == SqlSchemaDialect.Sqlite || self == SqlSchemaDialect.MySql { to_lower(name) } else { name }
+    }
+
+    fn table_name_matches(self, left: String, right: String) -> bool {
+        if left == right { return true }
+        return self == SqlSchemaDialect.Sqlite && to_lower(left) == to_lower(right)
+    }
+}
 
 pub enum SqlSchemaErr {
     Syntax(i64),
@@ -51,15 +62,24 @@ pub struct SqlSchemaTable {
 
 impl SqlSchemaTable {
     pub fn column_index(self, name: String) -> Option[i64] {
+        return self.column_index_for(name, SqlSchemaDialect.Generic)
+    }
+
+    pub fn column_index_for(self, name: String, dialect: SqlSchemaDialect) -> Option[i64] {
+        let key = dialect.column_key(name)
         for index in 0..self.columns.len() {
-            if self.columns.index_get(index).name == name { return Some(index) }
+            if dialect.column_key(self.columns.index_get(index).name) == key { return Some(index) }
         }
         return None
     }
 
     pub fn add_column(self, column: SqlSchemaColumn) -> Result[void, SqlSchemaErr] {
+        return self.add_column_for(column, SqlSchemaDialect.Generic)
+    }
+
+    pub fn add_column_for(self, column: SqlSchemaColumn, dialect: SqlSchemaDialect) -> Result[void, SqlSchemaErr] {
         if !sql_schema_name_valid(column.name) { return Err(SqlSchemaErr.InvalidSnapshot) }
-        if self.column_index(column.name) != None { return Err(SqlSchemaErr.DuplicateColumn(column.name)) }
+        if self.column_index_for(column.name, dialect) != None { return Err(SqlSchemaErr.DuplicateColumn(column.name)) }
         self.columns.push(column)
         return Ok(void)
     }
@@ -89,7 +109,9 @@ impl SqlSchema {
 
     pub fn exact_index(self, name: SqlTableName) -> Option[i64] {
         for index in 0..self.tables.len() {
-            if self.tables.index_get(index).name == name { return Some(index) }
+            let candidate = self.tables.index_get(index).name
+            if self.dialect.table_name_matches(candidate.schema, name.schema) &&
+                self.dialect.table_name_matches(candidate.name, name.name) { return Some(index) }
         }
         return None
     }
@@ -180,6 +202,19 @@ impl SqlSchema {
         let mut schema = SqlSchema.create()
         errdefer schema.destroy()
         schema.dialect = sql_read_schema(schema, JsonCursor.create(text)) catch |_| { return Err(SqlSchemaErr.InvalidSnapshot) }
+        if schema.dialect == SqlSchemaDialect.Sqlite || schema.dialect == SqlSchemaDialect.MySql {
+            // The JSON dialect field may follow the table array.
+            for i in 0..schema.tables.len() {
+                let table = schema.table_at(i)
+                if schema.exact_index(table.name) != Some(i) { return Err(SqlSchemaErr.InvalidSnapshot) }
+                for j in 0..table.columns.len() {
+                    let column = table.columns.index_get(j)
+                    if table.column_index_for(column.name, schema.dialect) != Some(j) {
+                        return Err(SqlSchemaErr.InvalidSnapshot)
+                    }
+                }
+            }
+        }
         return Ok(schema)
     }
 }

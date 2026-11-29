@@ -48,7 +48,7 @@ impl SqlSchema {
 
 fn verify_schema_sql(schema: SqlSchema, statement: String, arity: i64,
                      fields: Option[Vec[SqlRowField]]) -> Result[void, SqlSchemaErr] {
-    let tokens = try sql_schema_tokens(statement)
+    let tokens = try sql_schema_tokens_for(statement, schema.dialect)
     defer tokens.destroy()
     let relations = Vec[SqlRelation].new()
     defer relations.destroy()
@@ -100,7 +100,7 @@ fn schema_arity(mut tokens: SqlTokens, arity: i64) -> Result[void, SqlSchemaErr]
 fn schema_alias_candidate(token: SqlToken) -> bool {
     if token.kind == SqlTokenKind.Identifier { return true }
     if token.kind != SqlTokenKind.Word { return false }
-    let word = token.text
+    let word = token.keyword()
     return !(word == "from" || word == "where" || word == "group" || word == "having" ||
         word == "order" || word == "limit" || word == "offset" || word == "returning" ||
         word == "join" || word == "left" || word == "right" || word == "full" || word == "inner" ||
@@ -192,7 +192,11 @@ impl SchemaQuery {
         let mut qualifier = table.name
         if let Some(value) = renamed { qualifier = SqlTableName { schema: "", name: value } }
         for existing in self.relations {
-            if existing.qualifier == qualifier { return Err(SqlSchemaErr.AmbiguousTable(qualifier.text())) }
+            let other = existing.qualifier
+            if self.schema.dialect.table_name_matches(other.schema, qualifier.schema) &&
+                self.schema.dialect.table_name_matches(other.name, qualifier.name) {
+                return Err(SqlSchemaErr.AmbiguousTable(qualifier.text()))
+            }
         }
         self.relations.push(SqlRelation { table: table, qualifier: qualifier, nullable: false })
         return Ok(table)
@@ -265,10 +269,10 @@ impl SchemaQuery {
         let mut matched_tables = 0
         let mut column: Option[SqlSchemaColumn] = None
         for relation in self.relations {
-            if qualifier.name == "" || relation_matches(relation, qualifier) {
+            if qualifier.name == "" || relation_matches(relation, qualifier, self.schema.dialect) {
                 matched_tables += 1
                 if qualifier.name != "" && matched_tables > 1 { return Err(SqlSchemaErr.AmbiguousTable(qualifier.text())) }
-                if let Some(index) = relation.table.column_index(reference.name) {
+                if let Some(index) = relation.table.column_index_for(reference.name, self.schema.dialect) {
                     if column != None { return Err(SqlSchemaErr.AmbiguousColumn(reference.name)) }
                     let base = relation.table.columns.index_get(index)
                     column = Some(SqlSchemaColumn { name: base.name, nullable: base.nullable || relation.nullable })
@@ -282,7 +286,7 @@ impl SchemaQuery {
     fn stars(self, qualifier: SqlTableName) -> Result[void, SqlSchemaErr] {
         let mut matched = false
         for relation in self.relations {
-            if qualifier.name == "" || relation_matches(relation, qualifier) {
+            if qualifier.name == "" || relation_matches(relation, qualifier, self.schema.dialect) {
                 if matched && qualifier.name != "" { return Err(SqlSchemaErr.AmbiguousTable(qualifier.text())) }
                 matched = true
                 for column in relation.table.columns {
@@ -338,10 +342,12 @@ impl SchemaQuery {
         if token.kind != SqlTokenKind.Word && token.kind != SqlTokenKind.Identifier { return Ok(false) }
         let next = self.tokens.at(self.tokens.index + 1)
         if next.kind == SqlTokenKind.Symbol && next.text != "," && next.text != ";" { return Ok(false) }
+        let name = self.tokens.identifier(token)
+        let key = self.schema.dialect.column_key(name)
         let mut found = false
         for column in self.output {
-            if token.text == column.name {
-                if found { return Err(SqlSchemaErr.AmbiguousColumn(token.text)) }
+            if key == self.schema.dialect.column_key(column.name) {
+                if found { return Err(SqlSchemaErr.AmbiguousColumn(name)) }
                 found = true
             }
         }
@@ -362,8 +368,8 @@ impl SchemaQuery {
             defer columns.destroy()
             while true {
                 let name = try self.tokens.name()
-                if table.column_index(name) == None { return Err(SqlSchemaErr.UnknownColumn(name)) }
-                if !columns.insert(name) { return Err(SqlSchemaErr.DuplicateColumn(name)) }
+                if table.column_index_for(name, self.schema.dialect) == None { return Err(SqlSchemaErr.UnknownColumn(name)) }
+                if !columns.insert(self.schema.dialect.column_key(name)) { return Err(SqlSchemaErr.DuplicateColumn(name)) }
                 if !self.tokens.take_symbol(",") { break }
             }
             try self.tokens.require_symbol(")")
@@ -394,7 +400,7 @@ impl SchemaQuery {
         try self.tokens.require_word("set")
         while true {
             let name = try self.tokens.name()
-            if table.column_index(name) == None { return Err(SqlSchemaErr.UnknownColumn(name)) }
+            if table.column_index_for(name, self.schema.dialect) == None { return Err(SqlSchemaErr.UnknownColumn(name)) }
             try self.tokens.require_symbol("=")
             try self.assigned_value()
             if !self.tokens.take_symbol(",") { break }
@@ -427,18 +433,19 @@ impl SchemaQuery {
             let precedence = schema_precedence(self.tokens.peek())
             if precedence < minimum { break }
             let op = self.tokens.advance()
+            let text = if op.kind == SqlTokenKind.Word { op.keyword() } else { op.text }
             let mut nullable = true
-            if op.text == "is" {
+            if text == "is" {
                 let _not = self.tokens.take_word("not")
                 if !self.tokens.take_word("null") && !self.tokens.take_word("true") && !self.tokens.take_word("false") {
                     return Err(self.tokens.unsupported())
                 }
                 nullable = false
-            } else if op.text == "::" {
+            } else if text == "::" {
                 let _ty = try self.tokens.table_name()
                 if self.tokens.take_symbol("[") { try self.tokens.require_symbol("]") }
-            } else if op.text == "in" || op.text == "not" {
-                if op.text == "not" { try self.tokens.require_word("in") }
+            } else if text == "in" || text == "not" {
+                if text == "not" { try self.tokens.require_word("in") }
                 try self.tokens.require_symbol("(")
                 let _count = try self.arguments(depth + 1)
             } else {
@@ -468,10 +475,11 @@ impl SchemaQuery {
         if self.tokens.word("true") || self.tokens.word("false") {
             // SQLite uses the column when its name shadows a Boolean literal.
             let _value = self.tokens.advance()
+            let name = self.tokens.identifier(token)
             for relation in self.relations {
-                if relation.table.column_index(token.text) != None {
+                if relation.table.column_index_for(name, self.schema.dialect) != None {
                     return self.column(SqlReference {
-                        qualifier: SqlTableName { schema: "", name: "" }, name: token.text, star: false,
+                        qualifier: SqlTableName { schema: "", name: "" }, name: name, star: false,
                     })
                 }
             }
@@ -527,18 +535,19 @@ fn sqlite_aggregate(reference: SqlReference, arity: i64) -> bool {
         name == "percentile" || name == "percentile_cont" || name == "percentile_disc"
 }
 
-fn relation_matches(relation: SqlRelation, qualifier: SqlTableName) -> bool {
-    return relation.qualifier.name == qualifier.name &&
-        (qualifier.schema == "" || relation.qualifier.schema == qualifier.schema)
+fn relation_matches(relation: SqlRelation, qualifier: SqlTableName, dialect: SqlSchemaDialect) -> bool {
+    return dialect.table_name_matches(relation.qualifier.name, qualifier.name) &&
+        (qualifier.schema == "" || dialect.table_name_matches(relation.qualifier.schema, qualifier.schema))
 }
 
 fn schema_precedence(token: SqlToken) -> i64 {
-    let text = token.text
     if token.kind == SqlTokenKind.Word {
+        let text = token.keyword()
         if text == "or" { return 1 }
         if text == "and" { return 2 }
         if text == "is" || text == "in" || text == "like" || text == "not" { return 3 }
     } else if token.kind == SqlTokenKind.Symbol {
+        let text = token.text
         if text == "=" || text == "<>" || text == "!=" || text == "<" || text == "<=" || text == ">" || text == ">=" { return 3 }
         if text == "+" || text == "-" { return 4 }
         if text == "*" || text == "/" || text == "%" { return 5 }

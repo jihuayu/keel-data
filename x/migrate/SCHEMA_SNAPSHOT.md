@@ -39,7 +39,9 @@ build or test step without a database connection.
 
 The verifier covers SELECT, INSERT … VALUES, UPDATE and DELETE. It handles
 schema-qualified names, aliases, star projections, explicit joins and common
-expressions. It counts `?` placeholders or checks contiguous `$1` through
+expressions. Result labels preserve SQLite and MySQL spelling. PostgreSQL
+folds unquoted names to lowercase. Row fields match result labels exactly.
+The verifier counts `?` placeholders or checks contiguous `$1` through
 `$N` markers, including repeated and reordered markers. It ignores markers
 inside quoted strings and supported comments. An outer join makes projected
 columns from the unmatched side nullable. An ungrouped SQLite query using a

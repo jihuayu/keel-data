@@ -8,7 +8,7 @@ import x.sql.{SqlSchema, SqlSchemaErr}
 
 fn check_queries(schema: SqlSchema) -> Result[void, SqlSchemaErr] {
     let id = 4
-    let query = sql"SELECT id AS account_id, note, payload AS required, payload AS detail, payload AS metadata, id AS rank FROM app.accounts WHERE id = {id}"
+    let query = sql"SELECT Id AS ACCOUNT_ID, note, payload AS required, payload AS detail, payload AS metadata, id AS rank FROM APP.ACCOUNTS WHERE id = {id}"
     try schema.verify_row[Model](query)
     try schema.verify_row_sql[Model]("SELECT a.id AS account_id, b.note, a.payload AS required, b.payload AS detail, b.payload AS metadata, a.id AS rank FROM app.accounts a LEFT JOIN app.accounts b ON a.id = b.id", 0)
     try schema.verify_sql("SELECT a.* FROM app.accounts AS a WHERE a.id = ANY($2) OR (a.id = $1 AND id = $1)", 2)

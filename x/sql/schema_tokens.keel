@@ -13,8 +13,15 @@ pub struct SqlToken {
     pub offset: i64,
 }
 
+impl SqlToken {
+    pub fn keyword(self) -> String {
+        return if self.kind == SqlTokenKind.Word { to_lower(self.text) } else { "" }
+    }
+}
+
 pub struct SqlTokens {
     items: Vec[SqlToken],
+    dialect: SqlSchemaDialect,
     pub index: i64,
 }
 
@@ -24,7 +31,7 @@ impl SqlTokens {
     pub fn ended(self) -> bool { return self.peek().kind == SqlTokenKind.End }
     pub fn word(self, text: String) -> bool {
         let token = self.peek()
-        return token.kind == SqlTokenKind.Word && token.text == text
+        return token.kind == SqlTokenKind.Word && token.keyword() == text
     }
 
     pub fn advance(mut self) -> SqlToken {
@@ -59,11 +66,19 @@ impl SqlTokens {
         return Ok(void)
     }
 
+    pub fn identifier(self, token: SqlToken) -> String {
+        if token.kind == SqlTokenKind.Word &&
+            (self.dialect == SqlSchemaDialect.Postgres || self.dialect == SqlSchemaDialect.Generic) {
+            return token.keyword()
+        }
+        return token.text
+    }
+
     pub fn name(mut self) -> Result[String, SqlSchemaErr] {
         let token = self.peek()
         if token.kind != SqlTokenKind.Word && token.kind != SqlTokenKind.Identifier { return Err(self.syntax()) }
         let _consumed = self.advance()
-        return Ok(token.text)
+        return Ok(self.identifier(token))
     }
 
     pub fn table_name(mut self) -> Result[SqlTableName, SqlSchemaErr] {
@@ -114,6 +129,10 @@ fn sql_block_comment(statement: String, start: i64) -> Result[i64, SqlSchemaErr]
 }
 
 pub fn sql_schema_tokens(statement: String) -> Result[SqlTokens, SqlSchemaErr] {
+    return sql_schema_tokens_for(statement, SqlSchemaDialect.Generic)
+}
+
+pub fn sql_schema_tokens_for(statement: String, dialect: SqlSchemaDialect) -> Result[SqlTokens, SqlSchemaErr] {
     let items = Vec[SqlToken].new()
     errdefer items.destroy()
     let mut pos = 0
@@ -150,7 +169,7 @@ pub fn sql_schema_tokens(statement: String) -> Result[SqlTokens, SqlSchemaErr] {
         } else if query_ident_start(ch) {
             while query_ident_char(byte_at(statement, pos)) { pos += 1 }
             kind = SqlTokenKind.Word
-            text = to_lower(byte_slice(statement, start, pos))
+            text = byte_slice(statement, start, pos)
         } else if sql_digit(ch) {
             while sql_digit(byte_at(statement, pos)) { pos += 1 }
             if byte_at(statement, pos) == 46 && sql_digit(byte_at(statement, pos + 1)) {
@@ -178,5 +197,5 @@ pub fn sql_schema_tokens(statement: String) -> Result[SqlTokens, SqlSchemaErr] {
         items.push(SqlToken { kind: kind, text: text, offset: start })
     }
     items.push(SqlToken { kind: SqlTokenKind.End, text: "", offset: pos })
-    return Ok(SqlTokens { items: items, index: 0 })
+    return Ok(SqlTokens { items: items, dialect: dialect, index: 0 })
 }
