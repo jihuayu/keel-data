@@ -1,6 +1,7 @@
 package main
 
 import std.bytes.{Bytes}
+import std.crypto.{sha256_hex}
 import std.fs.{OsFs}
 import std.io.{Reactor}
 import std.mem.{__alloc_state, __free_state}
@@ -102,6 +103,9 @@ fn blocked_filesystem_read() -> void {
     cwd.remove(finished) catch |_| { assert_msg(false, "remove finished gate") }
     cwd.remove(release) catch |_| { assert_msg(false, "remove release gate") }
     cwd.remove(entered) catch |_| { assert_msg(false, "remove entered gate") }
+    cwd.remove(root ++ "/.keel-blob-object-" ++ sha256_hex("blocking")) catch |_| {
+        assert_msg(false, "remove blocking key tombstone")
+    }
 }
 
 fn main() -> void { blocked_filesystem_read() }

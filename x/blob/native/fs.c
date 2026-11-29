@@ -52,6 +52,7 @@ static const char object_name[] = ".keel-blob-data";
 static const char record_prefix[] = ".keel-blob-object-";
 static const uint8_t legacy_magic[] = {'K', 'B', 'L', '1'};
 static const uint8_t magic[] = {'K', 'B', 'L', '2'};
+static const uint8_t tombstone_magic[] = {'K', 'B', 'D', '2'};
 
 typedef struct {
     int64_t fd;
@@ -59,6 +60,7 @@ typedef struct {
     int64_t size;
     size_t key_length;
     uint8_t etag[ETAG_BYTES];
+    bool deleted;
 } blob_file;
 
 // Calls consume this scratch on the same worker before the next suspend point.
@@ -220,7 +222,9 @@ static blob_file open_object(int parent, const char *name, bool legacy, const at
     } else {
         int64_t count = read_at(fd, 0, header, HEADER_BYTES, abandoned);
         const uint8_t *version = legacy ? legacy_magic : magic;
-        if (count != HEADER_BYTES || memcmp(header, version, sizeof(magic)) != 0) {
+        bool deleted = !legacy && count == HEADER_BYTES &&
+            memcmp(header, tombstone_magic, sizeof(tombstone_magic)) == 0;
+        if (count != HEADER_BYTES || (!deleted && memcmp(header, version, sizeof(magic)) != 0)) {
             file.fd = count < 0 ? count : BLOB_CORRUPT;
             close(fd);
             return file;
@@ -229,12 +233,13 @@ static blob_file open_object(int parent, const char *name, bool legacy, const at
         size_t key_length = (size_t)header[6] | ((size_t)header[7] << 8);
         int64_t start = HEADER_BYTES + (int64_t)(key_length + length);
         if ((legacy ? key_length == 0 : key_length > 0 && key_length <= MAX_KEY_BYTES) &&
-            st.st_size >= start) {
+            st.st_size >= start && (!deleted || (length == 0 && st.st_size == start))) {
             file.fd = fd;
             file.start = start;
             file.size = st.st_size - start;
             file.key_length = key_length;
             memcpy(file.etag, header + 8, ETAG_BYTES);
+            file.deleted = deleted;
             return file;
         }
         file.fd = BLOB_CORRUPT;
@@ -253,6 +258,10 @@ int64_t keel_blob_fs_dup_root(int64_t root) { return open_directory((int)root, "
 
 static int64_t snapshot_handle(blob_file file) {
     if (file.fd < 0) return file.fd;
+    if (file.deleted) {
+        close((int)file.fd);
+        return BLOB_NOT_FOUND;
+    }
     blob_file *snapshot = malloc(sizeof(*snapshot));
     if (!snapshot) {
         close((int)file.fd);
@@ -452,12 +461,12 @@ static void dispose_stage(blob_stage *stage) {
     free(stage);
 }
 
-int64_t keel_blob_fs_stage(int64_t root, const char *key, const char *destination,
-                           const uint8_t *type, int64_t length) {
+static int64_t create_stage(int root, const char *key, const char *destination,
+                            const uint8_t *type, int64_t length, const uint8_t *version) {
     if (length < 0 || length > MAX_TYPE_BYTES) return BLOB_CORRUPT;
     size_t key_length = strlen(key);
     if (key_length == 0 || key_length > MAX_KEY_BYTES) return BLOB_DENIED;
-    int anchor = open_directory((int)root, ".");
+    int anchor = open_directory(root, ".");
     if (anchor < 0) return anchor;
     blob_stage *stage = calloc(1, sizeof(*stage));
     if (!stage) {
@@ -479,7 +488,7 @@ int64_t keel_blob_fs_stage(int64_t root, const char *key, const char *destinatio
     }
     if (status == 0) {
         uint8_t header[HEADER_BYTES] = {0};
-        memcpy(header, magic, sizeof(magic));
+        memcpy(header, version, sizeof(magic));
         header[4] = (uint8_t)length;
         header[5] = (uint8_t)(length >> 8);
         header[6] = (uint8_t)key_length;
@@ -492,6 +501,11 @@ int64_t keel_blob_fs_stage(int64_t root, const char *key, const char *destinatio
     if (status == 0) return (int64_t)(intptr_t)stage;
     dispose_stage(stage);
     return status;
+}
+
+int64_t keel_blob_fs_stage(int64_t root, const char *key, const char *destination,
+                           const uint8_t *type, int64_t length) {
+    return create_stage((int)root, key, destination, type, length, magic);
 }
 
 int64_t keel_blob_fs_append(int64_t handle, const uint8_t *part, int64_t length) {
@@ -531,50 +545,36 @@ static int compare_tag(blob_file file, bool create_only, const uint8_t *expected
     if (file.fd == BLOB_NOT_FOUND) return length >= 0 ? BLOB_PRECONDITION : 0;
     if (file.fd < 0) return (int)file.fd;
     close((int)file.fd);
+    if (file.deleted) return length >= 0 ? BLOB_PRECONDITION : 0;
     if (create_only) return BLOB_PRECONDITION;
     if (length < 0) return 0;
     return length == ETAG_BYTES && memcmp(file.etag, expected, ETAG_BYTES) == 0 ? 0 : BLOB_PRECONDITION;
 }
 
-static int compare_legacy(int parent, bool create_only, const uint8_t *expected, int64_t length) {
-    if (parent == BLOB_NOT_FOUND) return length >= 0 ? BLOB_PRECONDITION : 0;
+static int check_legacy(int root, const char *key, bool create_only, const uint8_t *expected, int64_t length) {
+    int parent = open_legacy_key(root, key, NULL);
     if (parent < 0) return parent;
+    int status = 0;
     struct stat st;
     if (fstatat(parent, object_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
-        if (errno == ENOENT) return length >= 0 ? BLOB_PRECONDITION : 0;
+        status = map_error(errno);
+    } else if (!S_ISREG(st.st_mode) || st.st_nlink > 1) {
+        status = BLOB_DENIED;
+    } else if (create_only) {
+        status = BLOB_PRECONDITION;
+    } else if (length >= 0) {
+        status = compare_tag(open_object(parent, object_name, true, NULL), false, expected, length);
+    }
+    close(parent);
+    return status;
+}
+
+static int publish_stage(blob_stage *stage) {
+    if (blob_canceled()) return BLOB_CANCELED;
+    if (renameat(stage->root, stage->name, stage->root, stage->destination) != 0)
         return map_error(errno);
-    }
-    if (!S_ISREG(st.st_mode) || st.st_nlink > 1) return BLOB_DENIED;
-    if (create_only) return BLOB_PRECONDITION;
-    if (length < 0) return 0;
-
-    return compare_tag(open_object(parent, object_name, true, NULL), false, expected, length);
-}
-
-// Only legacy records have a directory tree. Prune under the root lock, and
-// stop at the first directory still holding an object or a descendant.
-static void prune_legacy(int root, const char *key) {
-    char path[MAX_KEY_BYTES + 1];
-    size_t length = strlen(key);
-    if (length > MAX_KEY_BYTES) return;
-    memcpy(path, key, length + 1);
-    for (;;) {
-        char *slash = strrchr(path, '/');
-        const char *name = slash ? slash + 1 : path;
-        if (slash) *slash = '\0';
-        int parent = slash ? open_legacy_key(root, path, NULL) : open_directory(root, ".");
-        if (parent < 0) return;
-        int child = open_legacy_component(parent, name);
-        int removed = child >= 0 ? unlinkat(parent, name, AT_REMOVEDIR) : -1;
-        if (child >= 0) close(child);
-        close(parent);
-        if (removed != 0 || !slash) return;
-    }
-}
-
-static int unlink_object(int parent, const char *name) {
-    if (unlinkat(parent, name, 0) == 0 || errno == ENOENT) return 0;
-    return map_error(errno);
+    stage->name[0] = '\0';
+    return 0;
 }
 
 int64_t keel_blob_fs_publish(int64_t handle, bool create_only, const uint8_t *expected, int64_t length) {
@@ -582,43 +582,35 @@ int64_t keel_blob_fs_publish(int64_t handle, bool create_only, const uint8_t *ex
     if (blob_canceled()) return BLOB_CANCELED;
     int root = stage->root;
     blob_file current = open_record(root, stage->destination, stage->key, NULL);
-    int legacy = open_legacy_key(root, stage->key, NULL);
-    int status = current.fd == BLOB_NOT_FOUND ? compare_legacy(legacy, create_only, expected, length)
+    int status = current.fd == BLOB_NOT_FOUND ? check_legacy(root, stage->key, create_only, expected, length)
                                              : compare_tag(current, create_only, expected, length);
+    if (status == BLOB_NOT_FOUND) status = length >= 0 ? BLOB_PRECONDITION : 0;
     if (blob_canceled()) status = BLOB_CANCELED;
-    if (status == 0) {
-        if (renameat(root, stage->name, root, stage->destination) == 0) {
-            stage->name[0] = '\0';
-            if (legacy >= 0 && compare_legacy(legacy, false, NULL, -1) == 0)
-                unlink_object(legacy, object_name);
-        } else status = map_error(errno);
-    }
-    if (legacy >= 0) {
-        close(legacy);
-        if (status != BLOB_CANCELED) prune_legacy(root, stage->key);
-    }
-    return status;
+    return status == 0 ? publish_stage(stage) : status;
 }
 
 int64_t keel_blob_fs_delete(int64_t root, const char *key, const char *name) {
     if (blob_canceled()) return BLOB_CANCELED;
     blob_file current = open_record((int)root, name, key, NULL);
-    int status = compare_tag(current, false, NULL, -1);
-    int legacy = status == 0 ? open_legacy_key((int)root, key, NULL) : BLOB_NOT_FOUND;
-    if (status == 0 && (current.fd == BLOB_NOT_FOUND || legacy >= 0))
-        status = compare_legacy(legacy, false, NULL, -1);
-    if (blob_canceled()) status = BLOB_CANCELED;
-    // Remove any shadowed legacy record first so it cannot reappear.
-    if (status == 0 && legacy >= 0) status = unlink_object(legacy, object_name);
-    if (status == 0 && current.fd >= 0) status = unlink_object((int)root, name);
-    if (legacy >= 0) {
-        close(legacy);
-        if (status == 0) prune_legacy((int)root, key);
-    }
-    return status;
+    int status = current.fd == BLOB_NOT_FOUND ? check_legacy((int)root, key, false, NULL, -1)
+                                             : compare_tag(current, false, NULL, -1);
+    if (blob_canceled()) return BLOB_CANCELED;
+    if (status == BLOB_NOT_FOUND) return 0;
+    if (status < 0) return status;
+    if (current.deleted) return 0;
+
+    // A legacy directory can move at any time. Keep the deletion at the
+    // root, where it shadows even a legacy record that was moved away and back.
+    int64_t marker = create_stage((int)root, key, name, NULL, 0, tombstone_magic);
+    if (marker < 0) return marker;
+    int64_t result = keel_blob_fs_stage_sync(marker);
+    if (result == 0) result = publish_stage((blob_stage *)(intptr_t)marker);
+    keel_blob_fs_abort(marker);
+    return result;
 }
 
 bool keel_blob_fs_has_record(int64_t root, const char *name) {
+    // Both live records and tombstones shadow the legacy entry during listing.
     struct stat st;
     return fstatat((int)root, name, &st, AT_SYMLINK_NOFOLLOW) == 0;
 }

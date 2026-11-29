@@ -1,6 +1,7 @@
 package main
 
 import std.bytes.{Bytes}
+import std.crypto.{sha256_hex}
 import std.fs.{OsFs}
 import x.blob.{BlobOperator, FsBlob, MemBlob}
 
@@ -59,6 +60,9 @@ fn snapshots_and_stages() -> void {
     defer fs.destroy()
     exercise(fs)
     fs.delete("key") catch |_| { assert_msg(false, "delete key") }
+    cwd.remove(root ++ "/.keel-blob-object-" ++ sha256_hex("key")) catch |_| {
+        assert_msg(false, "remove key tombstone")
+    }
 }
 
 fn main() -> void { snapshots_and_stages() }

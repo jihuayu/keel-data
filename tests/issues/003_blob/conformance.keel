@@ -1,6 +1,7 @@
 package main
 
 import std.bytes.{Bytes}
+import std.collections.{Vec}
 import std.fs.{OsFs}
 import std.sync.{Completion, Mutex, WaitGroup}
 import std.task.{TaskMgr, TaskScope, is_canceled, monotonic_now_ns}
@@ -12,6 +13,36 @@ extern "c" fn rename(from: String, to: String) -> i32
 extern "c" fn flock(fd: i32, operation: i32) -> i32
 extern "c" fn keel_blob_fs_open(root: String) -> i64
 extern "c" fn keel_blob_fs_close(fd: i64) -> void
+extern "c" fn keel_blob_fs_open_dir(fd: i64, name: String) -> i64
+extern "c" fn keel_blob_fs_next_record(dir: i64, name: *mut u8) -> i64
+extern "c" fn keel_blob_fs_close_dir(dir: i64) -> void
+
+fn remove_fs_fixture(cwd: OsFs, root: String) -> void {
+    let fd = unsafe { keel_blob_fs_open(root) }
+    assert_msg(fd >= 0, "open filesystem fixture for cleanup")
+    defer { unsafe { keel_blob_fs_close(fd) } }
+    let dir = unsafe { keel_blob_fs_open_dir(fd, ".") }
+    assert_msg(dir >= 0, "open fixture directory for cleanup")
+    defer { unsafe { keel_blob_fs_close_dir(dir) } }
+    let buffer = Bytes.owned_with_capacity(255) catch |_| { assert_msg(false, "allocate entry buffer"); return }
+    defer buffer.destroy()
+    let names = Vec[String].create()
+    defer names.destroy()
+    while true {
+        let size = unsafe { keel_blob_fs_next_record(dir, buffer.as_mut_ptr()) }
+        assert_msg(size >= 0, "list records and tombstones for cleanup")
+        if size == 0 { break }
+        buffer.set_len(size)
+        let name = buffer.to_str() catch |_| { assert_msg(false, "get fixture filename"); return }
+        names.push(name)
+    }
+    let mut i = 0
+    while i < names.len() {
+        cwd.remove(root ++ "/" ++ names.index_get(i)) catch |_| { assert_msg(false, "remove fixture record") }
+        i += 1
+    }
+    cwd.remove(root) catch |_| { assert_msg(false, "remove filesystem fixture") }
+}
 
 fn expect_error[T](result: Result[T, BlobErr], expected: BlobErr, operation: String) -> void {
     match result {
@@ -396,8 +427,14 @@ fn verify_legacy_root(cwd: OsFs, root: String, fs: FsBlob) -> Result[void, BlobE
     record.set(6, 0) catch |_| { return Err(BlobErr.Corrupt) }
     record.set(7, 0) catch |_| { return Err(BlobErr.Corrupt) }
     cwd.mkdir_all(root ++ "/Legacy/Child") catch |_| { return Err(BlobErr.Corrupt) }
+    defer {
+        cwd.remove(root ++ "/Legacy/Child") catch |_| { assert_msg(false, "remove legacy child directory") }
+        cwd.remove(root ++ "/Legacy") catch |_| { assert_msg(false, "remove legacy directory") }
+    }
     cwd.write_bytes_atomic(root ++ "/Legacy/.keel-blob-data", record) catch |_| { return Err(BlobErr.Corrupt) }
+    defer { cwd.remove(root ++ "/Legacy/.keel-blob-data") catch |_| { assert_msg(false, "remove legacy record") } }
     cwd.write_bytes_atomic(root ++ "/Legacy/Child/.keel-blob-data", record) catch |_| { return Err(BlobErr.Corrupt) }
+    defer { cwd.remove(root ++ "/Legacy/Child/.keel-blob-data") catch |_| { assert_msg(false, "remove child record") } }
     let info = try fs.stat("Legacy")
     assert_eq(info.etag, tag)
     assert_eq(info.content_type, "t")
@@ -416,9 +453,24 @@ fn verify_legacy_root(cwd: OsFs, root: String, fs: FsBlob) -> Result[void, BlobE
     assert_eq(merged.index_get(0).etag, migrated)
     try fs.delete("Legacy")
     expect_error(fs.stat("Legacy"), BlobErr.NotFound, "deleting a migrated key must not expose stale data")
-    assert_msg(cwd.exists(root ++ "/Legacy/Child"), "parent delete must preserve legacy descendants")
+    assert_msg(cwd.exists(root ++ "/Legacy/.keel-blob-data"), "online migration must preserve legacy files")
+    let descendants = try fs.list_prefix("Legacy")
+    defer descendants.destroy()
+    assert_eq(descendants.len(), 1)
+    assert_eq(descendants.index_get(0).key, "Legacy/Child")
     try fs.delete("Legacy/Child")
-    assert_msg(!cwd.exists(root ++ "/Legacy"), "last legacy child must prune empty ancestors")
+    assert_msg(cwd.exists(root ++ "/Legacy/Child/.keel-blob-data"), "online delete must preserve legacy files")
+    let reopened = try FsBlob.open(root)
+    defer reopened.destroy()
+    expect_error(reopened.read("Legacy/Child", 3), BlobErr.NotFound, "legacy deletion must survive reopen")
+    let empty = try reopened.list_prefix("Legacy")
+    defer empty.destroy()
+    assert_eq(empty.len(), 0)
+    expect_error(reopened.put_with("Legacy", input, PutOpts.create("", false, Some(tag))),
+                 BlobErr.PreconditionFailed, "tombstone must not match the legacy ETag")
+    let recreated = try reopened.put_with("Legacy", input, PutOpts.create_only(""))
+    assert_eq((try fs.stat("Legacy")).etag, recreated)
+    try fs.delete("Legacy")
     return Ok(void)
 }
 
@@ -479,9 +531,9 @@ fn fs_conformance() -> void {
     let cwd = OsFs.open(".") catch |_| { assert_msg(false, "open cwd"); return }
     defer cwd.destroy()
     let root = cwd.temp_dir() catch |_| { assert_msg(false, "create filesystem root"); return }
-    defer { cwd.remove(root) catch |_| { assert_msg(false, "remove filesystem root") } }
+    defer remove_fs_fixture(cwd, root)
     let outside = cwd.temp_dir() catch |_| { assert_msg(false, "create sibling root"); return }
-    defer { cwd.remove(outside) catch |_| { assert_msg(false, "remove sibling root") } }
+    defer remove_fs_fixture(cwd, outside)
     let fs = FsBlob.open(root) catch |_| { assert_msg(false, "open filesystem backend"); return }
     defer fs.destroy()
     let second = FsBlob.open(root) catch |_| { assert_msg(false, "open second descriptor"); return }

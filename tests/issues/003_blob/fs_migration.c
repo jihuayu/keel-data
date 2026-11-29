@@ -13,9 +13,12 @@ static int migration_openat(int parent, const char *name, int flags, ...);
 
 static const char key[] = "legacy";
 static const char record[] = ".keel-blob-object-test";
+static const char old[] = "KBL1\0\0\0\0" "00000000000000000000000000000000" "old";
 static int migrating_root = -1;
 static const char *legacy_path;
 static bool migrated;
+static int relocating_root = -1;
+static int outside_root = -1;
 
 static int migration_openat(int parent, const char *name, int flags, ...) {
     if (flags & O_CREAT) {
@@ -35,6 +38,11 @@ static int migration_openat(int parent, const char *name, int flags, ...) {
         migrated = true;
         errno = ENOENT;
     }
+    if (fd >= 0 && relocating_root >= 0 && (flags & O_DIRECTORY) && strcmp(name, key) == 0) {
+        // Move the legacy directory after the mutation has obtained its fd.
+        assert(renameat(relocating_root, key, outside_root, key) == 0);
+        relocating_root = -1;
+    }
     return fd;
 }
 
@@ -51,7 +59,6 @@ static void verify_replacement(bool move_directory) {
     int root = open(path, O_RDONLY | O_DIRECTORY);
     assert(root >= 0);
     assert(mkdirat(root, key, 0700) == 0);
-    const char old[] = "KBL1\0\0\0\0" "00000000000000000000000000000000" "old";
     const char replacement[] = "KBL2\0\0\6\0" "11111111111111111111111111111111" "legacynew";
     write_fixture(root, "legacy/.keel-blob-data", old, sizeof(old) - 1);
     write_fixture(root, "stage", replacement, sizeof(replacement) - 1);
@@ -80,16 +87,58 @@ static void verify_replacement(bool move_directory) {
     assert(rmdir(path) == 0);
 }
 
+static void verify_relocation(bool publish) {
+    char path[] = "/tmp/keel-blob-root.XXXXXX";
+    char outside[] = "/tmp/keel-blob-outside.XXXXXX";
+    assert(mkdtemp(path));
+    assert(mkdtemp(outside));
+    int root = open(path, O_RDONLY | O_DIRECTORY);
+    assert(root >= 0);
+    outside_root = open(outside, O_RDONLY | O_DIRECTORY);
+    assert(outside_root >= 0);
+    assert(mkdirat(root, key, 0700) == 0);
+    write_fixture(root, "legacy/.keel-blob-data", old, sizeof(old) - 1);
+
+    relocating_root = root;
+    if (publish) {
+        int64_t stage = keel_blob_fs_stage(root, key, record, NULL, 0);
+        assert(stage >= 0);
+        assert(keel_blob_fs_append(stage, (const uint8_t *)"new", 3) == 0);
+        assert(keel_blob_fs_publish(stage, false, (const uint8_t *)old + 8, ETAG_BYTES) == 0);
+        keel_blob_fs_abort(stage);
+        int64_t published = open_snapshot(root, key, record, NULL);
+        assert(published >= 0);
+        keel_blob_fs_close_snapshot(published);
+    }
+    assert(keel_blob_fs_delete(root, key, record) == 0);
+    assert(relocating_root == -1);
+    int64_t untouched = open_snapshot(outside_root, key, record, NULL);
+    assert(untouched >= 0);
+    keel_blob_fs_close_snapshot(untouched);
+
+    assert(renameat(outside_root, key, root, key) == 0);
+    assert(open_snapshot(root, key, record, NULL) == BLOB_NOT_FOUND);
+    assert(unlinkat(root, record, 0) == 0);
+    assert(unlinkat(root, "legacy/.keel-blob-data", 0) == 0);
+    assert(unlinkat(root, key, AT_REMOVEDIR) == 0);
+    assert(close(root) == 0);
+    assert(close(outside_root) == 0);
+    assert(rmdir(path) == 0);
+    assert(rmdir(outside) == 0);
+}
+
 int main(void) {
     verify_replacement(false);
     verify_replacement(true);
+    verify_relocation(false);
+    verify_relocation(true);
 }
 
-// The fixture calls the synchronous snapshot helper to control syscall order.
+// The fixture uses synchronous native calls to control syscall order.
 bool keel_task_is_canceled(void) { return false; }
 struct keel_cancel_state *keel_task_ambient_cancel(void) { return NULL; }
 bool keel_cancel_is_canceled(const struct keel_cancel_state *state) { return state != NULL; }
-int32_t keel_crypto_random_bytes(uint8_t *out, size_t count) { (void)out; (void)count; abort(); }
+int32_t keel_crypto_random_bytes(uint8_t *out, size_t count) { memset(out, 0, count); return 0; }
 int64_t keel_sync_completion_create(void) { abort(); }
 void keel_sync_completion_complete(int64_t completion) { (void)completion; abort(); }
 int64_t keel_sync_completion_wait(int64_t completion) { (void)completion; abort(); }
