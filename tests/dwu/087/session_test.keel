@@ -126,6 +126,10 @@ fn broker_admin(stream: TlsStream) -> void {
     expect_bytes(stream, CHANNEL_CLOSE_OK, "client acknowledges crossed Channel.Close")
 
     broker_open_channel(stream)
+    expect_bytes(stream, CHANNEL_CLOSE, "explicit Channel.Close")
+    // In-flight Channel.Flow and Exchange.Delete-Ok are discarded after Channel.Close.
+    send_hex(stream, "010007000000050014001400ce0100070000000400280015ce" ++ CHANNEL_CLOSE_OK)
+    broker_open_channel(stream)
     expect_bytes(stream, CHANNEL_CLOSE, "graceful Channel.Close before Connection.Close")
     send_hex(stream, CHANNEL_CLOSE_OK)
     expect_bytes(stream, "0100000000000b000a003200c80000000000ce", "graceful Connection.Close")
@@ -296,6 +300,10 @@ fn exercise_admin(mgr: TaskMgr, ready: Channel) -> void {
     must_broker(session.channel_close(), 7, 403, "denied", 30)
     must(session.channel_open(7), "reopen after crossed Channel.Close")
 
+    must(session.channel_close(), "explicit Channel.Close discards in-flight methods")
+    assert_msg(session.is_open() && session.channel_id() == None, "explicit channel close preserves connection")
+    must(session.channel_close(), "repeated channel close")
+    must(session.channel_open(7), "reopen after explicit channel close")
     must(session.close(), "close channel and TLS session")
     assert_msg(!session.is_open() && session.channel_id() == None, "graceful close released channel and connection")
     must(session.close(), "repeated close")

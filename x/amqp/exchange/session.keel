@@ -123,7 +123,7 @@ impl ExchangeSession {
         return Ok(void)
     }
 
-    fn channel_method(mut self, channel: u16) -> Result[AmqpTlsFrame, AmqpTlsError] {
+    fn channel_method(mut self, channel: u16, closing: bool) -> Result[AmqpTlsFrame, AmqpTlsError] {
         while true {
             let frame = self.tls.read_frame() catch |e| { self.destroy(); return Err(e) }
             if frame.kind == 8 {
@@ -131,6 +131,12 @@ impl ExchangeSession {
                 if self.heartbeat_secs() != 0 {
                     self.send(8, 0, frame.payload) catch |e| { self.destroy(); return Err(e) }
                 }
+                continue
+            }
+            // In-flight methods can still arrive after sending Channel.Close.
+            if closing && (frame.channel != channel ||
+                (!frame.is_method(CHANNEL_CLASS, 40) && !frame.is_method(CHANNEL_CLASS, 41))) {
+                frame.destroy()
                 continue
             }
             if frame.channel != channel || frame.kind != 1 {
@@ -159,14 +165,14 @@ impl ExchangeSession {
     }
 
     fn reply(mut self, channel: u16, closing: bool) -> Result[AmqpTlsFrame, AmqpTlsError] {
-        let frame = try self.channel_method(channel)
+        let frame = try self.channel_method(channel, closing)
         if !frame.is_method(CHANNEL_CLASS, 40) { return Ok(frame) }
         defer frame.destroy()
         let error = self.ack_close(frame) catch |e| { self.destroy(); return Err(e) }
         self.channel = None
         if closing {
             // Both sides sent Channel.Close. Consume our Close-Ok before reusing the ID.
-            let confirmation = try self.channel_method(channel)
+            let confirmation = try self.channel_method(channel, true)
             defer confirmation.destroy()
             try self.check_close_ok(confirmation)
         }
