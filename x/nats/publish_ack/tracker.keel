@@ -247,14 +247,6 @@ fn js_validate_ack(expectation: PubAckExpectation, ack: PubAck) -> Option[PubAck
                 return Some(PubAckError.SequenceMismatch(expected, ack.seq))
             }
         }
-        if let Some(last) = expectation.last_subject_seq {
-            let expected = last.checked_add(1) orelse {
-                return Some(PubAckError.Invalid("invalid expected last subject sequence"))
-            }
-            if ack.seq != expected {
-                return Some(PubAckError.SequenceMismatch(expected, ack.seq))
-            }
-        }
     }
     return None
 }

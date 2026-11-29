@@ -18,16 +18,15 @@ pub const NATS_TTL_HEADER: String = "Nats-TTL"
 pub struct PubAckExpectation {
     pub stream: Option[String],
     pub last_seq: Option[i64],
-    pub last_subject_seq: Option[i64],
 }
 
 impl PubAckExpectation {
     pub fn none() -> PubAckExpectation {
-        return PubAckExpectation { stream: None, last_seq: None, last_subject_seq: None }
+        return PubAckExpectation { stream: None, last_seq: None }
     }
 
     pub fn is_empty(self) -> bool {
-        return self.stream == None && self.last_seq == None && self.last_subject_seq == None
+        return self.stream == None && self.last_seq == None
     }
 
     pub fn validate(self) -> Result[void, PubAckError] {
@@ -36,9 +35,6 @@ impl PubAckExpectation {
         }
         if let Some(seq) = self.last_seq {
             if seq < 0 { return Err(PubAckError.Invalid("invalid expected last sequence")) }
-        }
-        if let Some(seq) = self.last_subject_seq {
-            if seq < 0 { return Err(PubAckError.Invalid("invalid expected last subject sequence")) }
         }
         return Ok(void)
     }
@@ -129,7 +125,6 @@ impl PublishOptions {
     pub fn expectation(self) -> PubAckExpectation {
         return PubAckExpectation {
             stream: self.expected_stream, last_seq: self.expected_last_seq,
-            last_subject_seq: self.expected_last_subject_seq,
         }
     }
 
