@@ -245,7 +245,7 @@ impl PullSubscription {
                         continue
                     },
                     DeliveryError.Canceled => {
-                        if pull_control(self).canceled { return Err(DeliveryError.Canceled) }
+                        self.cancel()
                         return Err(DeliveryError.Canceled)
                     },
                     _ => {
@@ -340,7 +340,7 @@ impl PullSubscription {
 
     pub fn cancel(mut self) -> void {
         let mut control = pull_control(self)
-        if control.closed { return }
+        if control.closed || control.canceled { return }
         control.canceled = true
         pull_set_control(self, control)
         self.client.retire(self.sid)

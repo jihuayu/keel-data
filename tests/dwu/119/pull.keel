@@ -17,6 +17,7 @@ import std.bytes.{Bytes, ByteBuffer}
 import std.fmt.{fmt_i64}
 import std.io.{Reactor}
 import std.net.{NetErr, TcpListener, TcpStream, tcp_listen_loopback}
+import std.sync.{Completion}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
 import std.text.{parse_i64, split_vec}
 import std.text.{contains}
@@ -263,7 +264,9 @@ fn mock_expect_eof(stream: TcpStream) -> Result[void, NetErr] {
     return Ok(void)
 }
 
-fn broker_session(stream: TcpStream, mode: PullMode) -> Result[void, NetErr] {
+fn broker_session(stream: TcpStream, mode: PullMode,
+    cancel_ready: Option[Completion],
+) -> Result[void, NetErr] {
     try mock_handshake(stream)
     let request = try mock_pull_request(stream)
     if mode == PullMode.Batch {
@@ -321,13 +324,21 @@ fn broker_session(stream: TcpStream, mode: PullMode) -> Result[void, NetErr] {
         return mock_expect_unsub(stream, request.sid)
     }
     if mode == PullMode.Cancel {
-        try mock_expect_unsub(stream, request.sid)
+        try mock_send(stream, "PING\r\n")
+        try mock_expect(stream, "PONG")
+        if let Some(ready) = cancel_ready { ready.complete() }
+        try mock_expect(stream, "UNSUB " ++ request.sid)
+        try mock_expect(stream, "SUB test.after-cancel 2")
+        try mock_delivery(stream, request, ACK_ONE, "late")
+        try mock_send(stream, "MSG test.after-cancel 2 2\r\nok\r\n")
         return mock_expect_eof(stream)
     }
     return Ok(void)
 }
 
-fn broker(mut listener: TcpListener, mode: PullMode) -> Result[void, NetErr] {
+fn broker(mut listener: TcpListener, mode: PullMode,
+    cancel_ready: Option[Completion],
+) -> Result[void, NetErr] {
     let accepted = listener.accept()
     listener.close()
     let stream = try accepted
@@ -335,15 +346,21 @@ fn broker(mut listener: TcpListener, mode: PullMode) -> Result[void, NetErr] {
         let mut current = stream
         current.close()
     }
-    return broker_session(stream, mode)
+    return broker_session(stream, mode, cancel_ready)
 }
 
 fn start_broker(mode: PullMode) -> Result[BrokerRun, NetErr] {
+    return start_broker_with_signal(mode, None)
+}
+
+fn start_broker_with_signal(mode: PullMode,
+    cancel_ready: Option[Completion],
+) -> Result[BrokerRun, NetErr] {
     let listener = try tcp_listen_loopback()
     let manager = TaskMgr.isolated(1, 1)
     let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
     scope.spawn(move || {
-        broker(listener, mode) catch |error| {
+        broker(listener, mode, cancel_ready) catch |error| {
             require(false, "pull mock broker I/O: " ++ error_label(DeliveryError.Network(error)))
         }
     }) catch |_| {
@@ -519,12 +536,16 @@ fn test_buffered_expiry() -> void {
     expect_error(subscription.next(), DeliveryError.RequestTimeout, "partial frame at expiry")
 }
 
-fn test_cancellation() -> void {
-    let mut broker_run = start_broker(PullMode.Cancel) catch |_| {
+fn test_cancellation(cancel_task: bool) -> void {
+    let ready = Completion.create()
+    defer ready.destroy()
+    let mut broker_run = start_broker_with_signal(PullMode.Cancel, Some(ready)) catch |_| {
         require(false, "start cancellation broker")
         return
     }
-    let mut client = DeliveryClient.connect("127.0.0.1", broker_run.port, NatsConfig.create()) catch |_| {
+    let mut config = NatsConfig.create()
+    config.max_pending_messages = 0
+    let mut client = DeliveryClient.connect("127.0.0.1", broker_run.port, config) catch |_| {
         require(false, "connect cancellation client")
         broker_run.destroy()
         return
@@ -541,21 +562,29 @@ fn test_cancellation() -> void {
     let workers = TaskMgr.isolated(1, 1)
     let scope = TaskScope.create(workers, monotonic_now_ns() + 3000000000)
     scope.spawn(move || {
-        match waiter.next() {
-            Ok(_) => { require(false, "cancelled pull returned a delivery") },
-            Err(error) => { require(error == DeliveryError.Canceled, "cancelled pull error") },
-        }
+        expect_error(waiter.next(), DeliveryError.Canceled, "cancelled pull")
     }) catch |_| {
         require(false, "spawn cancelled pull waiter")
     }
-    let reactor = Reactor.create()
-    reactor.sleep_ns(100000000) catch |_| {}
-    reactor.destroy()
-    owner.cancel()
+    ready.wait_until(monotonic_now_ns() + 1000000000) catch |_| {
+        require(false, "broker did not see the pull waiter read")
+    }
+    if cancel_task { scope.cancel() } else { owner.cancel() }
     let joined = scope.join()
-    require(joined == 0, "cancelled pull waiter joined")
+    require(joined == (if cancel_task { -1 } else { 0 }), "cancelled pull waiter joined")
     scope.destroy()
     workers.destroy()
+    expect_error(owner.next(), DeliveryError.Canceled, "cancelled pull is terminal")
+    let sid = client.subscribe("test.after-cancel", None) catch |error| {
+        require(false, "subscribe after cancellation: " ++ error_label(error))
+        return
+    }
+    let message = client.receive_for(sid, monotonic_now_ns() + 1000000000) catch |error| {
+        require(false, "receive after cancellation: " ++ error_label(error))
+        return
+    }
+    require((message.payload.to_str() catch |_| { "" }) == "ok", "shared client after cancellation")
+    message.destroy()
     owner.destroy()
     client.destroy()
     broker_run.destroy()
@@ -593,7 +622,8 @@ fn main() -> i64 {
     test_partial_timeout()
     test_buffered_expiry()
     test_idle_timeout()
-    test_cancellation()
+    test_cancellation(false)
+    test_cancellation(true)
     test_disconnect()
     println("DWU 119 pull delivery PASS")
     return 0

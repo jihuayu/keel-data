@@ -269,7 +269,6 @@ impl PushSubscription {
             let message = self.client.receive_for(self.sid, slice_deadline) catch |error| {
                 match error {
                     DeliveryError.TimedOut => { continue },
-                    DeliveryError.Canceled => { return Err(DeliveryError.Canceled) },
                     _ => {
                         self.fail(error)
                         return Err(error)

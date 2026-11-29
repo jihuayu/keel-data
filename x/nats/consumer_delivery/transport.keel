@@ -21,7 +21,7 @@ import std.crypto.{random_hex}
 import std.fmt.{fmt_i64}
 import std.net.{NetErr, TcpStream}
 import std.sync.{Mutex, Semaphore}
-import std.task.{TaskMgr, TaskScope, is_canceled, monotonic_now_ns}
+import std.task.{TaskMgr, TaskScope, is_canceled, monotonic_now_ns, with_cancel_shield}
 import std.text.{parse_i64, trim_ascii}
 import std.text.scan.{byte_at, byte_len, byte_slice, starts_with}
 import std.tls.{TlsClientConfig, TlsErr, TlsStream}
@@ -269,6 +269,7 @@ fn delivery_read_error(error: DeliveryError, deadline_ns: i64) -> DeliveryError 
 fn wire_recv(reader: TaskMgr, wire: DeliveryWire,
     deadline_ns: i64,
 ) -> Result[ByteBuffer, DeliveryError] {
+    if is_canceled() { return Err(DeliveryError.Canceled) }
     if delivery_wait_expired(deadline_ns) { return Err(DeliveryError.TimedOut) }
     let outcome = Vec[DeliveryReadOutcome].try_owned_with_capacity(1) orelse {
         return Err(DeliveryError.OutOfMemory)
@@ -295,7 +296,7 @@ fn wire_recv(reader: TaskMgr, wire: DeliveryWire,
         outcome.push(result)
     }) catch |_| {
         scope.destroy()
-        return Err(DeliveryError.Closed)
+        return Err(delivery_read_error(DeliveryError.Closed, deadline_ns))
     }
     scope.join()
     scope.destroy()
@@ -736,10 +737,13 @@ impl DeliveryClient {
         defer self.io.release()
         let mut state = self.state.get()
         defer self.state.set(state)
+        if message_sid_retired(state, sid) { return }
         if !state.closed && state.wire != None {
-            let deadline = delivery_deadline_after_ms(self.request_timeout_ns / 1000000)
-            self.unsubscribe_locked(state, sid, None, deadline) catch |_| {
-                state.closed = true
+            let timeout_ms = self.request_timeout_ns / 1000000
+            with_cancel_shield(timeout_ms, || {
+                self.unsubscribe_locked(state, sid, None, delivery_deadline_after_ms(timeout_ms))
+            }) catch |_| {
+                state.close_wire()
             }
         }
         let mut i = 0
@@ -758,11 +762,7 @@ impl DeliveryClient {
         if state.retired_sids.len() >= DELIVERY_MAX_RETIRED_SIDS {
             let _ = state.retired_sids.remove(0)
         }
-        let mut found = false
-        for i in 0..state.retired_sids.len() {
-            if state.retired_sids.iter_get(i) == sid { found = true }
-        }
-        if !found { state.retired_sids.push(sid) }
+        state.retired_sids.push(sid)
     }
 
     pub fn next_inbox(self) -> Result[String, DeliveryError] {
@@ -863,6 +863,7 @@ impl DeliveryClient {
     ) -> Result[DeliveryMessage, DeliveryError] {
         self.io.acquire()
         defer self.io.release()
+        if is_canceled() { return Err(DeliveryError.Canceled) }
         let mut state = self.state.get()
         defer self.state.set(state)
         if state.closed || state.wire == None { return Err(DeliveryError.Closed) }
