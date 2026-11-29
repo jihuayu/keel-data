@@ -125,6 +125,37 @@ fn range_reader(client: S3Client, bucket: String, key: String, object_size: i64,
     }
 }
 
+fn range_object_head(client: S3Client, bucket: String, key: String,
+    config: RangeReaderConfig, cancel: Option[CancelToken],
+) -> Result[(i64, String), RangeError] {
+    if range_cancel_requested(cancel) {
+        return Err(RangeError.Canceled)
+    }
+    let head = match cancel {
+        Some(_) => {
+            let result = try fetch_head(
+                client,
+                bucket,
+                key,
+                config.presign_expires_secs,
+                config.tls,
+                cancel,
+            )
+            (result.content_length, result.etag)
+        },
+        None => {
+            let result = client.head_object(bucket, key) catch |e| {
+                return Err(RangeError.S3(e))
+            }
+            (result.content_length, result.etag)
+        },
+    }
+    if range_cancel_requested(cancel) {
+        return Err(RangeError.Canceled)
+    }
+    return Ok(head)
+}
+
 fn range_open_head(client: S3Client, bucket: String, key: String,
     config: RangeReaderConfig, cancel: Option[CancelToken],
 ) -> Result[RangeReader, RangeError] {
@@ -135,17 +166,17 @@ fn range_open_head(client: S3Client, bucket: String, key: String,
     if key == "" {
         return Err(RangeError.Invalid("object key is empty"))
     }
-    let head = client.head_object(bucket, key) catch |e| { return Err(RangeError.S3(e)) }
-    if head.content_length < 0 {
+    let (content_length, etag) = try range_object_head(client, bucket, key, config, cancel)
+    if content_length < 0 {
         return Err(RangeError.Protocol("negative object Content-Length"))
     }
-    if config.max_object_bytes >= 0 && head.content_length > config.max_object_bytes {
+    if config.max_object_bytes >= 0 && content_length > config.max_object_bytes {
         return Err(RangeError.Invalid("object exceeds max_object_bytes"))
     }
-    if head.etag == "" {
+    if etag == "" {
         return Err(RangeError.Invalid("range reader requires an object ETag"))
     }
-    return Ok(range_reader(client, bucket, key, head.content_length, head.etag, config, cancel))
+    return Ok(range_reader(client, bucket, key, content_length, etag, config, cancel))
 }
 
 fn range_open_suffix(client: S3Client, bucket: String, key: String, suffix_len: i64,
@@ -161,21 +192,21 @@ fn range_open_suffix(client: S3Client, bucket: String, key: String, suffix_len: 
     if key == "" {
         return Err(RangeError.Invalid("object key is empty"))
     }
-    let head = client.head_object(bucket, key) catch |e| { return Err(RangeError.S3(e)) }
-    if head.content_length < 0 {
+    let (content_length, etag) = try range_object_head(client, bucket, key, config, cancel)
+    if content_length < 0 {
         return Err(RangeError.Protocol("negative object Content-Length"))
     }
-    if config.max_object_bytes >= 0 && head.content_length > config.max_object_bytes {
+    if config.max_object_bytes >= 0 && content_length > config.max_object_bytes {
         return Err(RangeError.Invalid("object exceeds max_object_bytes"))
     }
-    if head.etag == "" {
+    if etag == "" {
         return Err(RangeError.Invalid("range reader requires an object ETag"))
     }
-    let start = if head.content_length > suffix_len { head.content_length - suffix_len } else { 0 }
+    let start = if content_length > suffix_len { content_length - suffix_len } else { 0 }
     let mut adjusted = config
     adjusted.offset = start
-    adjusted.len = head.content_length - start
-    return Ok(range_reader(client, bucket, key, head.content_length, head.etag, adjusted, cancel))
+    adjusted.len = content_length - start
+    return Ok(range_reader(client, bucket, key, content_length, etag, adjusted, cancel))
 }
 
 impl RangeReader {
