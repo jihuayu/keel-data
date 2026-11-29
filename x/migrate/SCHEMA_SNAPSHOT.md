@@ -12,8 +12,15 @@ try schema.save(fs, SQL_SCHEMA_FILENAME)
 ```
 
 `SqlSchema.load(fs, SQL_SCHEMA_FILENAME, max_bytes)` reads the versioned
-`keel.sql-schema.json` file. The JSON preserves table and column order and
-includes column names and their declared nullability.
+`keel.sql-schema.json` file. Version 2 records the SQL dialect and preserves
+table and column order, names and declared nullability. Version 1 snapshots
+remain readable and resolve unqualified names only to entries stored without
+a schema.
+
+Unqualified DDL and queries use `public` for PostgreSQL and `main` for
+SQLite. Qualify names in other schemas, including attached SQLite databases.
+MySQL snapshots require database-qualified table names because the selected
+database is unknown offline.
 
 The builder covers concrete `CREATE TABLE` declarations, column additions,
 drops and renames, table renames and drops, and `SET/DROP NOT NULL`. It

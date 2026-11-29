@@ -6,14 +6,19 @@ import dialect
 
 import std.collections.{Vec}
 import std.fs.{OsFs}
-import x.sql.{SqlSchema, SqlSchemaColumn, SqlSchemaErr, SqlSchemaTable, SqlTableName,
+import x.sql.{SqlSchema, SqlSchemaColumn, SqlSchemaDialect, SqlSchemaErr, SqlSchemaTable, SqlTableName,
     SqlTokenKind, SqlTokens, sql_schema_tokens}
 
 // The explicit path order is the order of migration application. Each path
 // is relative to fs. The caller owns the returned snapshot.
 pub fn build_sql_schema(fs: OsFs, up_files: []String, max_file_bytes: i64,
                         dialect: MigrateDialect) -> Result[SqlSchema, SqlSchemaErr] {
-    let schema = SqlSchema.create()
+    let sql_dialect = match dialect {
+        MigrateDialect.Postgres => SqlSchemaDialect.Postgres,
+        MigrateDialect.MySql => SqlSchemaDialect.MySql,
+        MigrateDialect.Sqlite => SqlSchemaDialect.Sqlite,
+    }
+    let schema = SqlSchema.for_dialect(sql_dialect)
     errdefer schema.destroy()
     for index in 0..up_files.len {
         let path = up_files[index]
@@ -86,7 +91,8 @@ impl SchemaDdl {
 
     fn create_table(mut self) -> Result[void, SqlSchemaErr] {
         let guarded = try self.if_exists(true)
-        let name = try self.tokens.table_name()
+        let name = self.schema.default_table_name(try self.tokens.table_name())
+        if name.schema == "" { return Err(SqlSchemaErr.UnknownTable(name.name)) }
         let table = try self.table_definition(name)
         if guarded && self.schema.exact_index(name) != None {
             table.columns.destroy()

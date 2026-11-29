@@ -31,10 +31,10 @@ fn roundtrip(fs: OsFs) -> Result[void, SqlSchemaErr] {
     defer loaded.destroy()
     assert_eq(loaded.to_json(), schema.to_json())
 
-    let expected = "{\"version\":1,\"tables\":[{\"schema\":\"app\",\"name\":\"accounts\",\"columns\":[" ++
+    let expected = "{\"version\":2,\"dialect\":\"postgres\",\"tables\":[{\"schema\":\"app\",\"name\":\"accounts\",\"columns\":[" ++
         "{\"name\":\"id\",\"nullable\":false},{\"name\":\"label\",\"nullable\":true}," ++
         "{\"name\":\"note\",\"nullable\":true},{\"name\":\"payload\",\"nullable\":false}]}," ++
-        "{\"schema\":\"\",\"name\":\"preferences\",\"columns\":[{\"name\":\"name\",\"nullable\":false}," ++
+        "{\"schema\":\"public\",\"name\":\"preferences\",\"columns\":[{\"name\":\"name\",\"nullable\":false}," ++
         "{\"name\":\"value\",\"nullable\":true}]}]}"
     assert_eq(schema.to_json(), expected)
     return Ok(void)
@@ -84,6 +84,30 @@ test "rejects a DDL mismatch" {
     match build_sql_schema(fs, paths[0..2], 8192, MigrateDialect.Postgres) {
         Err(SqlSchemaErr.UnknownColumn(name)) => assert_eq(name, "absent"),
         Ok(bad) => { bad.destroy(); assert(false) },
+        _ => assert(false),
+    }
+}
+
+test "unqualified DDL cannot modify a table outside the default schema" {
+    let fs = OsFs.open("tests/issues/002_sql_row") catch |_| { assert(false); return }
+    defer fs.destroy()
+    let paths = ["001_schema.sql", "invalid_search_path.sql"]
+    match build_sql_schema(fs, paths[0..2], 8192, MigrateDialect.Postgres) {
+        Err(SqlSchemaErr.UnknownTable(name)) => assert_eq(name, "accounts"),
+        Ok(bad) => { bad.destroy(); assert(false) },
+        _ => assert(false),
+    }
+}
+
+test "loads legacy snapshots without inferring a default from qualified names" {
+    let data = "{\"version\":1,\"tables\":[{\"schema\":\"\",\"name\":\"local\",\"columns\":[]}," ++
+        "{\"schema\":\"app\",\"name\":\"remote\",\"columns\":[]}]}"
+    let schema = SqlSchema.from_json(data) catch |_| { assert(false); return }
+    defer schema.destroy()
+    let local = schema.resolve(SqlTableName { schema: "", name: "local" }) catch |_| { assert(false); return }
+    assert_eq(local, 0)
+    match schema.resolve(SqlTableName { schema: "", name: "remote" }) {
+        Err(SqlSchemaErr.UnknownTable(_)) => {},
         _ => assert(false),
     }
 }
