@@ -5,6 +5,7 @@ package x.nats.kv
 import errors
 import model
 import wire
+import bucket
 import entry
 
 import std.bytes.{Bytes, ByteBuffer}
@@ -194,9 +195,7 @@ impl KeyValue {
                 failure = Some(error)
                 break
             }
-            let found = kv_entry_decode(
-                self.bucket, None, None, message, false,
-            ) catch |error| {
+            let found = kv_entry_from_delivery(self.bucket, None, message) catch |error| {
                 failure = Some(error)
                 break
             }
@@ -243,9 +242,7 @@ impl KeyValue {
                 failure = Some(error)
                 break
             }
-            let found = kv_entry_decode(
-                self.bucket, Some(key), None, message, false,
-            ) catch |error| {
+            let found = kv_entry_from_delivery(self.bucket, Some(key), message) catch |error| {
                 failure = Some(error)
                 break
             }
@@ -315,9 +312,7 @@ impl KeyValueWatcher {
         let message = try self.handle.connection.take_for(
             self.delivery_sid, None, deadline,
         )
-        return kv_entry_decode(
-            self.handle.bucket, None, None, message, false,
-        )
+        return kv_entry_from_delivery(self.handle.bucket, None, message)
     }
 
     pub fn cancel(mut self) -> void {

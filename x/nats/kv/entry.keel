@@ -5,10 +5,13 @@ package x.nats.kv
 import errors
 import model
 import wire
+import bucket
 
 import std.bytes.{Bytes, ByteBuffer}
 import std.fmt.{fmt_u64}
-import std.text.scan.{byte_len}
+import std.text.{parse_i64, split_vec}
+import std.text.scan.{byte_at, byte_len, byte_slice, starts_with}
+import std.time.{DateTime}
 
 pub enum KvOperation {
     None,
@@ -84,102 +87,139 @@ fn kv_entry_headers(operation: KvOperation, expected: Option[u64],
     return Ok(Some(out))
 }
 
-fn kv_entry_decode(bucket: String, expected_key: Option[String],
-    requested_revision: Option[u64], message: KvWireMessage, direct: bool,
+fn kv_entry_from_direct(bucket: String, key: String,
+    requested_revision: Option[u64], message: KvWireMessage,
 ) -> Result[KvEntry, KvError] {
+    errdefer message.payload.destroy()
     let headers = message.headers orelse {
-        message.payload.destroy()
         return Err(KvError.InvalidResponse("direct get response has no headers"))
     }
-    let header_meta = kv_wire_parse_headers(headers) catch |error| {
-        headers.destroy()
-        message.payload.destroy()
-        return Err(error)
-    }
-    headers.destroy()
-    if direct && header_meta.status_code == 404 {
-        message.payload.destroy()
-        return Err(KvError.NotFound)
-    }
-    if direct && (header_meta.status_code == 408 || header_meta.status_code == 413) {
-        message.payload.destroy()
+    defer headers.destroy()
+    let header_meta = try kv_wire_parse_headers(headers)
+    if header_meta.status_code == 404 { return Err(KvError.NotFound) }
+    if header_meta.status_code == 408 || header_meta.status_code == 413 {
         return Err(KvError.InvalidResponse("direct get request was rejected"))
     }
     if header_meta.status_code != 0 {
-        message.payload.destroy()
         return Err(KvError.InvalidResponse("unexpected JetStream direct response status"))
     }
     let sequence = header_meta.sequence orelse {
-        message.payload.destroy()
         return Err(KvError.InvalidResponse("direct get response has no Nats-Sequence"))
     }
     if sequence < 1 {
-        message.payload.destroy()
         return Err(KvError.InvalidResponse("invalid Nats-Sequence header"))
     }
     if let Some(value) = requested_revision {
         if sequence as u64 != value {
-            message.payload.destroy()
             return Err(KvError.InvalidResponse("direct get returned the wrong revision"))
         }
     }
     let subject = header_meta.subject orelse {
-        message.payload.destroy()
         return Err(KvError.InvalidResponse("direct get response has no Nats-Subject"))
     }
-    let key = match expected_key {
-        Some(value) => {
-            let expected_subject = kv_entry_subject(bucket, value)
-            if subject != expected_subject {
-                message.payload.destroy()
-                return Err(KvError.WrongKey(
-                    requested_revision orelse (sequence as u64),
-                    expected_subject,
-                    subject,
-                ))
-            }
-            value
-        },
-        None => {
-            let prefix = KV_SUBJECT_PREFIX ++ bucket ++ "."
-            if !starts_with(subject, prefix) {
-                message.payload.destroy()
-                return Err(KvError.InvalidResponse("stream entry has the wrong subject"))
-            }
-            let key = byte_slice(subject, byte_len(prefix), byte_len(subject))
-            if !key_valid(key) {
-                message.payload.destroy()
-                return Err(KvError.InvalidResponse("stream entry has an invalid key"))
-            }
-            key
-        },
+    let expected_subject = kv_entry_subject(bucket, key)
+    if subject != expected_subject {
+        return Err(KvError.WrongKey(
+            requested_revision orelse (sequence as u64), expected_subject, subject,
+        ))
     }
     let stream = header_meta.stream orelse {
-        message.payload.destroy()
         return Err(KvError.InvalidResponse("direct get response has no Nats-Stream"))
     }
     if stream != KV_STREAM_PREFIX ++ bucket {
-        message.payload.destroy()
         return Err(KvError.InvalidResponse("direct get response has the wrong stream"))
     }
     let created = header_meta.timestamp orelse {
-        message.payload.destroy()
         return Err(KvError.InvalidResponse("direct get response has no Nats-Time-Stamp"))
     }
-    let operation = kv_entry_operation(header_meta.operation) catch |error| {
-        message.payload.destroy()
-        return Err(error)
-    }
+    let operation = try kv_entry_operation(header_meta.operation)
     return Ok(KvEntry {
         bucket: bucket, key: key, value: message.payload, revision: sequence as u64,
         created: created, operation: operation,
     })
 }
 
-fn kv_entry_from_direct(bucket: String, key: String,
-    requested_revision: Option[u64], reply: KvWireMessage,
+fn kv_entry_delivery_revision(sequence: String) -> Result[u64, KvError] {
+    let mut revision: u64 = 0
+    for i in 0..byte_len(sequence) {
+        let digit = byte_at(sequence, i) - 48
+        if digit < 0 || digit > 9 || revision > (18446744073709551615 - digit as u64) / 10 {
+            return Err(KvError.InvalidResponse("invalid JetStream delivery revision"))
+        }
+        revision = revision * 10 + digit as u64
+    }
+    if revision == 0 {
+        return Err(KvError.InvalidResponse("invalid JetStream delivery revision"))
+    }
+    return Ok(revision)
+}
+
+fn kv_entry_delivery_time(timestamp: String) -> Result[String, KvError] {
+    let nanos = parse_i64(timestamp) orelse {
+        return Err(KvError.InvalidResponse("invalid JetStream delivery timestamp"))
+    }
+    let mut seconds = nanos / 1000000000
+    let mut fraction = nanos % 1000000000
+    if fraction < 0 {
+        seconds -= 1
+        fraction += 1000000000
+    }
+    let mut created = DateTime.from_unix_secs(seconds, 0) catch |_| {
+        return Err(KvError.InvalidResponse("invalid JetStream delivery timestamp"))
+    }
+    created.nanosecond = fraction
+    return Ok(created.format_rfc3339())
+}
+
+fn kv_entry_from_delivery(bucket: String, expected_key: Option[String],
+    message: KvWireMessage,
 ) -> Result[KvEntry, KvError] {
-    return kv_entry_decode(bucket, Some(key), requested_revision, reply, true)
+    errdefer message.destroy()
+    let reply = message.reply_to orelse {
+        return Err(KvError.InvalidResponse("JetStream delivery has no ACK subject"))
+    }
+    let fields = split_vec(reply, ".")
+    defer fields.destroy()
+    if (fields.len() != 9 && fields.len() < 11) || !starts_with(reply, "$JS.ACK.") {
+        return Err(KvError.InvalidResponse("invalid JetStream delivery ACK subject"))
+    }
+    // Domain and account hash precede the stream in the extended ACK subject.
+    let stream_index = if fields.len() == 9 { 2 } else { 4 }
+    if fields.iter_get(stream_index) != KV_STREAM_PREFIX ++ bucket {
+        return Err(KvError.InvalidResponse("JetStream delivery has the wrong stream"))
+    }
+    let revision = try kv_entry_delivery_revision(fields.iter_get(stream_index + 3))
+    let created = try kv_entry_delivery_time(fields.iter_get(stream_index + 5))
+
+    let subject = message.subject
+    let prefix = KV_SUBJECT_PREFIX ++ bucket ++ "."
+    if !starts_with(subject, prefix) {
+        return Err(KvError.InvalidResponse("stream entry has the wrong subject"))
+    }
+    let key = byte_slice(subject, byte_len(prefix), byte_len(subject))
+    if !key_valid(key) {
+        return Err(KvError.InvalidResponse("stream entry has an invalid key"))
+    }
+    if let Some(expected) = expected_key {
+        if key != expected {
+            return Err(KvError.WrongKey(revision, kv_entry_subject(bucket, expected), subject))
+        }
+    }
+    let mut operation = KvOperation.None
+    if let Some(headers) = message.headers {
+        let header_text = headers.to_str() catch |error| {
+            return Err(kv_wire_bytes_error(error))
+        }
+        if kv_wire_status(header_text) != 0 {
+            return Err(KvError.InvalidResponse("unexpected JetStream delivery status"))
+        }
+        operation = try kv_entry_operation(try kv_wire_header_value(header_text, "KV-Operation"))
+        headers.destroy()
+    }
+    return Ok(KvEntry {
+        bucket: bucket, key: key, value: message.payload, revision: revision,
+        created: created, operation: operation,
+    })
 }
 
 impl KeyValue {
