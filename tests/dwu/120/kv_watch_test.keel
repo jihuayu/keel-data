@@ -15,11 +15,12 @@ import std.collections.{Vec}
 import std.fmt.{fmt_i64}
 import std.io.{Reactor}
 import std.json.{JsonBuilder, json_get_string}
+import std.mem.{ArenaMgr}
 import std.net.{NetErr, TcpListener, TcpStream, tcp_listen_loopback}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
 import std.text.{parse_i64, split_vec}
 import std.text.scan.{byte_len, starts_with}
-import std.tls.{TlsErr, TlsServerConfig, TlsStream, backend_available}
+import std.tls.{TlsServerConfig, TlsStream, backend_available}
 
 const CERT_DIR: String = "tests/dwu/086/certs/"
 const BUCKET_STATUS: String = "{\"config\":{\"name\":\"KV_alpha\",\"subjects\":[\"$KV.alpha.>\"],\"storage\":\"memory\",\"discard\":\"new\",\"max_age\":0,\"max_msgs_per_subject\":8,\"num_replicas\":1,\"allow_rollup_hdrs\":true,\"deny_delete\":true,\"allow_direct\":true},\"state\":{\"messages\":0,\"bytes\":0,\"first_seq\":0,\"last_seq\":0,\"num_subjects\":0,\"consumer_count\":0}}"
@@ -191,6 +192,8 @@ fn plain_session(listener: TcpListener) -> Result[MockWire, NetErr] {
 
 fn tls_session(listener: TcpListener) -> Result[MockWire, NetErr] {
     let mut tcp = try listener.accept()
+    let mut upgraded = false
+    errdefer { if !upgraded { tcp.close() } }
     try tcp_send(tcp, "INFO {\"server_id\":\"kv-watch-tls\",\"headers\":true," ++
         "\"max_payload\":1048576,\"tls_required\":true,\"tls_available\":true}\r\n",
     )
@@ -199,10 +202,13 @@ fn tls_session(listener: TcpListener) -> Result[MockWire, NetErr] {
         cert_file: CERT_DIR ++ "server.pem", key_file: CERT_DIR ++ "server.key",
         deadline_ns: deadline as u64,
     }) catch |_| {
-        tcp.close()
         return Err(NetErr.IoFailed)
     }
-    return after_info(MockWire.Tls(stream))
+    upgraded = true
+    let wire = MockWire.Tls(stream)
+    errdefer wire.close()
+    let session = try after_info(wire)
+    return Ok(session)
 }
 
 struct Request {
@@ -346,18 +352,13 @@ fn stop_consumer(wire: MockWire, word: String) -> Result[void, NetErr] {
     return Ok(void)
 }
 
-fn reconnect_cleanup(listener: TcpListener, word: String) -> Result[void, NetErr] {
-    let mut cleanup = try plain_session(listener)
-    defer cleanup.close()
+fn reconnect_cleanup(cleanup: MockWire, word: String) -> Result[void, NetErr] {
     let remove = try request(cleanup)
     defer remove.destroy()
     require(remove.subject == "$JS.API.CONSUMER.DELETE.KV_alpha." ++ word,
         "consumer delete over a fresh connection",
     )
     try reply_message(cleanup, remove.inbox, "{\"success\":true}")
-    let tail = try cleanup.recv(1)
-    defer tail.destroy()
-    require(tail.is_empty(), "cleanup connection released")
     return Ok(void)
 }
 
@@ -438,7 +439,12 @@ fn plain_broker(listener: TcpListener) -> Result[void, NetErr] {
     let tail = try watch.recv(1)
     defer tail.destroy()
     require(tail.is_empty(), "partial delivery closes the connection")
-    try reconnect_cleanup(listener, "watch1")
+    let cleanup = try plain_session(listener)
+    defer cleanup.close()
+    try reconnect_cleanup(cleanup, "watch1")
+    let cleanup_tail = try cleanup.recv(1)
+    defer cleanup_tail.destroy()
+    require(cleanup_tail.is_empty(), "cleanup connection released")
     return Ok(void)
 }
 
@@ -455,7 +461,17 @@ fn tls_broker(listener: TcpListener) -> Result[void, NetErr] {
     )
     try deliver(watch, updates, "tls", 11, "", "ok")
     try stop_consumer(watch, "tls-watch")
-    return Ok(void)
+
+    let interrupted = try tls_session(listener)
+    defer interrupted.close()
+    let sub = try start_consumer(
+        interrupted, "$KV.alpha.>", "all", "tls-reconnect", 1,
+    )
+    try interrupted.send("MSG $KV.alpha.tls " ++ fmt_i64(sub.sid) ++ " 2\r\nok!!")
+
+    let cleanup = try tls_session(listener)
+    defer cleanup.close()
+    return reconnect_cleanup(cleanup, "tls-reconnect")
 }
 
 fn destroy_entries(entries: Vec[KvEntry]) -> void {
@@ -590,9 +606,10 @@ fn tls_fixture() -> void {
         return
     }
 
+    let deadline = monotonic_now_ns() + 5000000000
     let tls = NatsTlsConfig.create(CERT_DIR ++ "ca.pem")
         .with_server_name("localhost")
-        .with_deadline_ns((monotonic_now_ns() + 5000000000) as u64)
+        .with_deadline_ns(deadline as u64)
     let mut admin = KeyValueManager.connect_tls(
         "127.0.0.1", port, NatsConfig.create(), tls,
     ) catch |_| {
@@ -616,18 +633,45 @@ fn tls_fixture() -> void {
         value_text(found.value) == "ok", "TLS watch update")
     found.destroy()
     watcher.cancel()
+
+    let mut interrupted = kv.watch(">") catch |error| {
+        require(false, "TLS watch for cleanup: " ++ label(error))
+        return
+    }
+    let reactor = Reactor.create()
+    defer reactor.destroy()
+    let remaining = deadline - monotonic_now_ns()
+    if remaining > 0 {
+        reactor.sleep_ns(remaining) catch |_| {
+            require(false, "wait for original TLS deadline")
+            return
+        }
+    }
+    require(monotonic_now_ns() >= deadline, "original TLS deadline expired")
+    require(match interrupted.next(1000) {
+        Err(KvError.Protocol(message)) => message == "invalid NATS payload delimiter",
+        _ => false,
+    }, "malformed TLS delivery fails the watch read")
+    require(!interrupted.is_open(), "malformed TLS delivery closes the watcher connection")
+    interrupted.cancel()
     kv.close()
     require(scope.join() == 0, "TLS watch broker joined")
 }
 
-test "KV snapshots and plain and TLS watches" {
+fn run_fixtures() -> void {
     plain_fixture()
-    tls_fixture()
+    // Give the TLS sessions a separate arena for their INFO and consumer JSON.
+    let arena = ArenaMgr.create(262144)
+    defer arena.destroy()
+    with (mem: arena) { tls_fixture() }
+}
+
+test "KV snapshots and plain and TLS watches" {
+    run_fixtures()
 }
 
 fn main() -> i32 {
-    plain_fixture()
-    tls_fixture()
+    run_fixtures()
     println("DWU 120 KV watch OK")
     return 0
 }

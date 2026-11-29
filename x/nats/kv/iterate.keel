@@ -184,8 +184,15 @@ impl KeyValue {
     fn stop_consumer_reconnect(mut self,
         start: KvConsumerStart,
     ) -> Result[void, KvError] {
+        let mut tls = self.tls
+        if let Some(config) = tls {
+            // Cleanup can run long after the original handshake deadline.
+            let mut config = config
+            config.deadline_ns = kv_deadline_after_ms(self.timeout_ms) as u64
+            tls = Some(config)
+        }
         let mut connection = KvConnection.connect(
-            self.host, self.port, self.nats_config, self.tls,
+            self.host, self.port, self.nats_config, tls,
         ) catch |error| {
             return Err(error)
         }
