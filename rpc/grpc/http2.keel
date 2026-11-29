@@ -107,8 +107,8 @@ struct Http2Frame {
 }
 
 // These layouts mirror keel_cancel_state_t and keel_context_frame_t in
-// rt_conc.h and rt_internal.h. TcpStream.connect uses the current execution's
-// cancellation token for both DNS and the nonblocking TCP connect.
+// rt_conc.h and rt_internal.h. std.net uses the current execution's token
+// for DNS, nonblocking TCP connect, and socket I/O retries.
 @repr(.c)
 struct Http2CancelState {
     cancelled: bool,
@@ -129,11 +129,11 @@ struct Http2RuntimeFrame {
     deadline_ns: u64,
 }
 
-fn http2_connect_tcp(host: String, port: i64, deadline_ns: i64) -> Result[TcpStream, Http2Error] {
-    if deadline_ns <= 0 {
-        let stream = TcpStream.connect(host, port) catch |_| { return Err(Http2Error.Network) }
-        return Ok(stream)
-    }
+fn http2_with_io_deadline[T](
+    deadline_ns: i64,
+    operation: fn() -> Result[T, Http2Error],
+) -> Result[T, Http2Error] {
+    if deadline_ns <= 0 { return operation() }
     if monotonic_now_ns() >= deadline_ns { return Err(Http2Error.Timeout) }
 
     let cancel = __alloc_state(sizeof[Http2CancelState]())
@@ -149,15 +149,11 @@ fn http2_connect_tcp(host: String, port: i64, deadline_ns: i64) -> Result[TcpStr
     }
     defer { unsafe { ptr_store[Http2RuntimeFrame](frame, 0, previous) } }
 
-    let mut stream = TcpStream.connect(host, port) catch |_| {
+    let value = operation() catch |error| {
         if monotonic_now_ns() >= deadline_ns { return Err(Http2Error.Timeout) }
-        return Err(Http2Error.Network)
+        return Err(error)
     }
-    if monotonic_now_ns() >= deadline_ns {
-        stream.close()
-        return Err(Http2Error.Timeout)
-    }
-    return Ok(stream)
+    return Ok(value)
 }
 
 fn http2_byte(data: ByteBuffer, index: i64) -> i64 {
@@ -221,9 +217,13 @@ fn http2_fill(
 ) -> Result[void, Http2Error] {
     while output.len() < size {
         try http2_wait_readable(stream, deadline_ns)
-        let chunk = stream.recv_owned_bytes(size - output.len()) catch |_| {
-            return Err(Http2Error.Network)
-        }
+        let remaining = size - output.len()
+        let chunk = try http2_with_io_deadline[ByteBuffer](deadline_ns, || {
+            let data = stream.recv_owned_bytes(remaining) catch |_| {
+                return Err(Http2Error.Network)
+            }
+            return Ok(data)
+        })
         defer chunk.destroy()
         if chunk.is_empty() { return Err(Http2Error.Closed) }
         output.append_bytes(chunk) catch |_| {
@@ -242,11 +242,11 @@ fn http2_write_all(
     while offset < data.len() {
         try http2_wait_writable(stream, deadline_ns)
         let part = data.slice(offset, data.len()) catch |_| { return Err(Http2Error.OutOfMemory) }
-        let sent = stream.send_bytes(part) catch |_| {
-            part.destroy()
-            return Err(Http2Error.Network)
-        }
-        part.destroy()
+        defer part.destroy()
+        let sent = try http2_with_io_deadline[i64](deadline_ns, || {
+            let count = stream.send_bytes(part) catch |_| { return Err(Http2Error.Network) }
+            return Ok(count)
+        })
         if sent <= 0 { return Err(Http2Error.Network) }
         offset += sent
     }
@@ -427,7 +427,10 @@ impl Http2Transport {
         config: Http2Config,
         deadline_ns: i64,
     ) -> Result[Http2Transport, Http2Error] {
-        let mut stream = try http2_connect_tcp(host, port, deadline_ns)
+        let mut stream = try http2_with_io_deadline[TcpStream](deadline_ns, || {
+            let tcp = TcpStream.connect(host, port) catch |_| { return Err(Http2Error.Network) }
+            return Ok(tcp)
+        })
         let mut transport = Http2Transport.fresh(stream, config) catch |error| {
             stream.close()
             return Err(error)
