@@ -1,0 +1,438 @@
+//! Kubernetes API Machinery routing, kubeconfig/ServiceAccount loading, and a scripted kube-apiserver fixture.
+
+import x.k8s
+import std.bytes.{Bytes, ByteBuffer}
+import std.fmt.{fmt_i64}
+import std.fs.{OsFs}
+import std.http.{header_value}
+import std.net.{TcpStream, NetErr, tcp_listen_loopback}
+import std.sync.{Channel}
+import std.task.{TaskMgr, monotonic_now_ns}
+import std.text.{parse_i64, split_once}
+import std.text.scan.{byte_len, byte_slice, contains, find_byte_offset, starts_with}
+
+fn require(ok: bool, label: String) -> void {
+    if !ok { println(label) }
+    assert_eq(if ok { 1 } else { 0 }, 1)
+}
+
+fn own(text: String) -> ByteBuffer {
+    return Bytes.owned_from_str(text) catch |_| { require(false, "fixture allocation"); return own("") }
+}
+
+fn receive(stream: TcpStream, out: ByteBuffer, count: i64) -> Result[void, NetErr] {
+    while out.len() < count {
+        let chunk = try stream.recv_owned_bytes(count - out.len())
+        defer chunk.destroy()
+        if chunk.is_empty() { return Err(NetErr.IoFailed) }
+        out.append_bytes(chunk) catch |_| { return Err(NetErr.OutOfMemory) }
+    }
+    return Ok(void)
+}
+
+fn read_head(stream: TcpStream) -> Result[String, NetErr] {
+    let out = own("")
+    defer out.destroy()
+    let end = own("\r\n\r\n")
+    defer end.destroy()
+    while !out.ends_with(end) {
+        if out.len() == 8192 { return Err(NetErr.IoFailed) }
+        try receive(stream, out, out.len() + 1)
+    }
+    return Ok(out.to_str() catch |_| { return Err(NetErr.IoFailed) })
+}
+
+fn send_text(stream: TcpStream, text: String) -> Result[void, NetErr] {
+    let mut i = 0
+    while i < byte_len(text) {
+        let n = try stream.send(byte_slice(text, i, byte_len(text)))
+        if n <= 0 { return Err(NetErr.IoFailed) }
+        i += n
+    }
+    return Ok(void)
+}
+
+fn respond(stream: TcpStream, status: String, content_type: String, extra_headers: String, body: String) -> Result[void, NetErr] {
+    return send_text(stream, "HTTP/1.1 " ++ status ++ "\r\nContent-Type: " ++ content_type ++ "\r\n" ++
+        extra_headers ++ "Content-Length: " ++ fmt_i64(byte_len(body)) ++ "\r\n\r\n" ++ body)
+}
+
+fn field(headers: String, name: String) -> String {
+    return header_value(headers, name) orelse ""
+}
+
+fn verify_offline_machinery() -> Result[void, K8sError] {
+    // 1. Core vs named API group routing & path traversal rejection
+    require((try Gvr.pods().collection_path(Some("prod"))) == "/api/v1/namespaces/prod/pods", "namespaced pods collection")
+    require((try Gvr.pods().collection_path(None)) == "/api/v1/pods", "all-namespaces pods collection")
+    require((try Gvr.deployments().item_path(Some("prod"), "api-gw")) == "/apis/apps/v1/namespaces/prod/deployments/api-gw", "apps/v1 item path")
+    require((try Gvr.deployments().subresource_path(Some("prod"), "api-gw", "scale")) == "/apis/apps/v1/namespaces/prod/deployments/api-gw/scale", "scale subresource path")
+    require((try Gvr.nodes().collection_path(None)) == "/api/v1/nodes", "cluster-scoped nodes collection")
+    require((try Gvr.leases().item_path(Some("kube-system"), "leader")) == "/apis/coordination.k8s.io/v1/namespaces/kube-system/leases/leader", "lease item path")
+
+    let crd = Gvr.namespaced("kovar.io", "v1alpha1", "pipelines")
+    require(crd.api_version() == "kovar.io/v1alpha1", "CRD apiVersion")
+    require((try crd.item_path(Some("edge"), "ingest-0")) == "/apis/kovar.io/v1alpha1/namespaces/edge/pipelines/ingest-0", "CRD item path")
+
+    match Gvr.nodes().collection_path(Some("default")) {
+        Ok(_) => { require(false, "cluster-scoped resource accepted namespace") },
+        Err(_) => {},
+    }
+    match Gvr.pods().item_path(Some("default"), "../secret") {
+        Ok(_) => { require(false, "path traversal accepted") },
+        Err(_) => {},
+    }
+
+    // 2. LabelSelector and FieldSelector encoding
+    let mut ls = LabelSelector.create()
+    ls = ls.eq("app.kubernetes.io/name", "gateway") catch |e| { ls.destroy(); return Err(e) }
+    ls = ls.not_eq("tier", "canary") catch |e| { ls.destroy(); return Err(e) }
+    ls = ls.in_set("env", ["prod", "staging"]) catch |e| { ls.destroy(); return Err(e) }
+    ls = ls.not_exists("deprecated") catch |e| { ls.destroy(); return Err(e) }
+    require(ls.encode() == "app.kubernetes.io/name=gateway,tier!=canary,env in (prod,staging),!deprecated", "label selector")
+    ls.destroy()
+
+    let mut fs = FieldSelector.create()
+    fs = fs.eq("status.phase", "Running") catch |e| { fs.destroy(); return Err(e) }
+    fs = fs.not_eq("spec.nodeName", "cordoned-0") catch |e| { fs.destroy(); return Err(e) }
+    require(fs.encode() == "status.phase=Running,spec.nodeName!=cordoned-0", "field selector")
+    fs.destroy()
+
+    // 3. YAML & JSON kubeconfig parsing + ServiceAccount directory discovery
+    let yaml_kc =
+        "apiVersion: v1\n" ++
+        "kind: Config\n" ++
+        "current-context: prod-ctx # active cluster\n" ++
+        "clusters:\n" ++
+        "  - name: prod-cluster\n" ++
+        "    cluster:\n" ++
+        "      server: https://k8s.example.internal:6443/k8s/clusters/c-1/\n" ++
+        "      certificate-authority: /etc/kubernetes/pki/ca.crt\n" ++
+        "contexts:\n" ++
+        "  - name: prod-ctx\n" ++
+        "    context:\n" ++
+        "      cluster: prod-cluster\n" ++
+        "      user: ops-bot\n" ++
+        "      namespace: payments\n" ++
+        "users:\n" ++
+        "  - name: ops-bot\n" ++
+        "    user:\n" ++
+        "      token: \"eyJhbGciOiJSUzI1NiJ9.kovar\"\n"
+    let parsed_yaml = try K8sConfig.from_kubeconfig(yaml_kc, None)
+    require(parsed_yaml.default_namespace == "payments", "YAML kubeconfig namespace")
+    let kc_client = try K8sClient.create(parsed_yaml)
+    require(kc_client.default_namespace() == "payments", "client default namespace")
+
+    let json_kc = "{\"current-context\":\"dev\",\"clusters\":[{\"name\":\"c1\",\"cluster\":{\"server\":\"http://127.0.0.1:8080\"}}]," ++
+        "\"contexts\":[{\"name\":\"dev\",\"context\":{\"cluster\":\"c1\",\"user\":\"u1\",\"namespace\":\"dev-ns\"}}]," ++
+        "\"users\":[{\"name\":\"u1\",\"user\":{\"username\":\"admin\",\"password\":\"s3cr3t\"}}]}"
+    let parsed_json = try K8sConfig.from_kubeconfig(json_kc, None)
+    require(parsed_json.default_namespace == "dev-ns", "JSON kubeconfig namespace")
+    let _basic_client = try K8sClient.create(parsed_json)
+
+    let root_fs = OsFs.open(".") catch |_| { return Err(K8sError.Invalid("open current dir")) }
+    defer root_fs.destroy()
+    let sa_tmp = root_fs.temp_dir() catch |_| { return Err(K8sError.Invalid("create temp dir")) }
+    let sa_fs = OsFs.open(sa_tmp) catch |_| { return Err(K8sError.Invalid("open sa temp dir")) }
+    sa_fs.write_all("token", "sa-jwt-token-123\n") catch |_| { sa_fs.destroy(); return Err(K8sError.Invalid("write token")) }
+    sa_fs.write_all("namespace", "edge-system\n") catch |_| { sa_fs.destroy(); return Err(K8sError.Invalid("write ns")) }
+    sa_fs.write_all("ca.crt", "-----BEGIN CERTIFICATE-----\n") catch |_| { sa_fs.destroy(); return Err(K8sError.Invalid("write ca")) }
+    sa_fs.destroy()
+
+    let in_cluster = try K8sConfig.from_service_account_dir(sa_tmp, "10.96.0.1", "443")
+    require(in_cluster.endpoint == "https://10.96.0.1:443" && in_cluster.default_namespace == "edge-system", "in-cluster config")
+    let _clean_tok = root_fs.remove(sa_tmp ++ "/token")
+    let _clean_ns = root_fs.remove(sa_tmp ++ "/namespace")
+    let _clean_ca = root_fs.remove(sa_tmp ++ "/ca.crt")
+    let _clean_dir = root_fs.remove(sa_tmp)
+
+    return Ok(void)
+}
+
+fn mock_k8s_exchange(stream: TcpStream, index: i64) -> Result[void, NetErr] {
+    let head = try read_head(stream)
+    let first_end = find_byte_offset(head, "\r\n", 0) orelse { return Err(NetErr.IoFailed) }
+    let (method, rest) = split_once(byte_slice(head, 0, first_end), " ") orelse { return Err(NetErr.IoFailed) }
+    let (target, version) = split_once(rest, " ") orelse { return Err(NetErr.IoFailed) }
+    require(version == "HTTP/1.1", "K8s HTTP request version")
+    let headers = byte_slice(head, first_end + 2, byte_len(head))
+    let payload = own("")
+    defer payload.destroy()
+    try receive(stream, payload, parse_i64(field(headers, "content-length")) orelse 0)
+    let body = payload.to_str() catch |_| { return Err(NetErr.IoFailed) }
+
+    require(field(headers, "authorization") == "Bearer test-sa-token", "Bearer token header")
+    let (path, query) = split_once(target, "?") orelse (target, "")
+
+    // 0: /livez
+    if index == 0 {
+        require(method == "GET" && path == "/k8s/livez", "/livez path")
+        return respond(stream, "200 OK", "text/plain", "", "ok\n")
+    }
+    // 1: /version
+    if index == 1 {
+        require(method == "GET" && path == "/k8s/version", "/version path")
+        return respond(stream, "200 OK", "application/json", "",
+            "{\"major\":\"1\",\"minor\":\"31\",\"gitVersion\":\"v1.31.2\",\"platform\":\"linux/amd64\"}")
+    }
+    // 2: POST ConfigMap
+    if index == 2 {
+        require(method == "POST" && path == "/k8s/api/v1/namespaces/prod/configmaps" && query == "fieldManager=kovar-ctrl", "POST ConfigMap")
+        require(contains(body, "\"router.conf\":\"timeout=5s\""), "ConfigMap payload")
+        return respond(stream, "201 Created", "application/json", "",
+            "{\"apiVersion\":\"v1\",\"kind\":\"ConfigMap\",\"metadata\":{\"name\":\"app-cfg\",\"namespace\":\"prod\"," ++
+            "\"uid\":\"uid-cm-1\",\"resourceVersion\":\"101\",\"generation\":1,\"labels\":{\"app\":\"gw\"}},\"data\":{\"router.conf\":\"timeout=5s\"}}")
+    }
+    // 3: Server-Side Apply PATCH (verifies application/apply-patch+yaml + force=true)
+    if index == 3 {
+        require(method == "PATCH" && path == "/k8s/api/v1/namespaces/prod/configmaps/app-cfg", "SSA path")
+        require(query == "fieldManager=kovar-ctrl&force=true", "SSA query")
+        require(field(headers, "content-type") == "application/apply-patch+yaml", "SSA media type")
+        return respond(stream, "200 OK", "application/json", "",
+            "{\"apiVersion\":\"v1\",\"kind\":\"ConfigMap\",\"metadata\":{\"name\":\"app-cfg\",\"namespace\":\"prod\"," ++
+            "\"uid\":\"uid-cm-1\",\"resourceVersion\":\"102\"},\"data\":{\"router.conf\":\"timeout=10s\"}}")
+    }
+    // 4: PUT stale resourceVersion -> 409 Conflict
+    if index == 4 {
+        require(method == "PUT" && path == "/k8s/api/v1/namespaces/prod/configmaps/app-cfg", "PUT path")
+        return respond(stream, "409 Conflict", "application/json", "",
+            "{\"apiVersion\":\"v1\",\"kind\":\"Status\",\"status\":\"Failure\",\"reason\":\"Conflict\"," ++
+            "\"message\":\"Operation cannot be fulfilled on configmaps: the object has been modified\",\"code\":409}")
+    }
+    // 5 & 6: Paginated LIST across 2 pages (limit=2 -> continue=tok-2)
+    if index == 5 {
+        require(method == "GET" && path == "/k8s/api/v1/namespaces/prod/pods" && query == "labelSelector=app%3Dgw&limit=2", "LIST page 1")
+        return respond(stream, "200 OK", "application/json", "",
+            "{\"apiVersion\":\"v1\",\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"104\",\"continue\":\"tok-2\",\"remainingItemCount\":1}," ++
+            "\"items\":[{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"gw-0\",\"namespace\":\"prod\",\"resourceVersion\":\"103\"}}," ++
+            "{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"gw-1\",\"namespace\":\"prod\",\"resourceVersion\":\"104\"}}]}")
+    }
+    if index == 6 {
+        require(method == "GET" && path == "/k8s/api/v1/namespaces/prod/pods" && query == "labelSelector=app%3Dgw&limit=2&continue=tok-2", "LIST page 2")
+        return respond(stream, "200 OK", "application/json", "",
+            "{\"apiVersion\":\"v1\",\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"105\"}," ++
+            "\"items\":[{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"gw-2\",\"namespace\":\"prod\",\"resourceVersion\":\"105\"}}]}")
+    }
+    // 7: Table LIST
+    if index == 7 {
+        require(starts_with(field(headers, "accept"), "application/json;as=Table;"), "Table Accept header")
+        return respond(stream, "200 OK", "application/json", "",
+            "{\"apiVersion\":\"meta.k8s.io/v1\",\"kind\":\"Table\",\"metadata\":{\"resourceVersion\":\"105\"}," ++
+            "\"columnDefinitions\":[{\"name\":\"Name\",\"type\":\"string\",\"format\":\"name\",\"priority\":0},{\"name\":\"Ready\",\"type\":\"string\",\"format\":\"\",\"priority\":0}]," ++
+            "\"rows\":[{\"cells\":[\"gw-0\",\"1/1\"],\"object\":{\"metadata\":{\"name\":\"gw-0\"}}}]}")
+    }
+    // 8: Scale subresource PATCH
+    if index == 8 {
+        require(method == "PATCH" && path == "/k8s/apis/apps/v1/namespaces/prod/deployments/gw/scale", "Scale PATCH")
+        require(body == "{\"spec\":{\"replicas\":5}}", "Scale body")
+        return respond(stream, "200 OK", "application/json", "",
+            "{\"apiVersion\":\"autoscaling/v1\",\"kind\":\"Scale\",\"metadata\":{\"name\":\"gw\",\"namespace\":\"prod\",\"resourceVersion\":\"106\"}," ++
+            "\"spec\":{\"replicas\":5},\"status\":{\"replicas\":3,\"selector\":\"app=gw\"}}")
+    }
+    // 9: Pod logs subresource
+    if index == 9 {
+        require(method == "GET" && path == "/k8s/api/v1/namespaces/prod/pods/gw-0/log" &&
+            query == "container=proxy&tailLines=20&timestamps=true", "Pod logs query")
+        return respond(stream, "200 OK", "text/plain", "", "2026-11-29T10:00:00Z listening on :8443\n")
+    }
+    // 10: Coordination Lease create
+    if index == 10 {
+        require(method == "POST" && path == "/k8s/apis/coordination.k8s.io/v1/namespaces/prod/leases", "Lease POST")
+        return respond(stream, "201 Created", "application/json", "",
+            "{\"apiVersion\":\"coordination.k8s.io/v1\",\"kind\":\"Lease\",\"metadata\":{\"name\":\"ctrl-lock\",\"namespace\":\"prod\",\"resourceVersion\":\"107\"}," ++
+            "\"spec\":{\"holderIdentity\":\"node-a\",\"leaseDurationSeconds\":15,\"leaseTransitions\":1}}")
+    }
+    // 11: Streaming chunked Watch (split mid-JSON across chunks + Bookmark + 410 Gone ERROR)
+    if index == 11 {
+        require(method == "GET" && path == "/k8s/api/v1/namespaces/prod/pods" &&
+            query == "resourceVersion=105&watch=1&allowWatchBookmarks=true", "Watch query")
+        let ev1_a = "{\"type\":\"ADDED\",\"object\":{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"gw-3\",\"resourceVersion\":\"108\"}}}\n{\"type\":\"MODI"
+        let ev1_b = "FIED\",\"object\":{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"gw-3\",\"resourceVersion\":\"109\"},\"status\":{\"msg\":\"a}b\"}}}\n"
+        let ev_bm = "{\"type\":\"BOOKMARK\",\"object\":{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"resourceVersion\":\"112\"}}}"
+        let ev_err = "{\"type\":\"ERROR\",\"object\":{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"status\":\"Failure\",\"reason\":\"Expired\",\"code\":410,\"message\":\"too old resource version\"}}"
+        let chunked =
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n" ++
+            fmt_hex(byte_len(ev1_a)) ++ "\r\n" ++ ev1_a ++ "\r\n" ++
+            fmt_hex(byte_len(ev1_b)) ++ "\r\n" ++ ev1_b ++ "\r\n" ++
+            fmt_hex(byte_len(ev_bm)) ++ "\r\n" ++ ev_bm ++ "\r\n" ++
+            fmt_hex(byte_len(ev_err)) ++ "\r\n" ++ ev_err ++ "\r\n" ++
+            "0\r\n\r\n"
+        return send_text(stream, chunked)
+    }
+    // 12: 429 Too Many Requests with Retry-After header
+    if index == 12 {
+        return respond(stream, "429 Too Many Requests", "application/json", "Retry-After: 7\r\n",
+            "{\"apiVersion\":\"v1\",\"kind\":\"Status\",\"status\":\"Failure\",\"reason\":\"TooManyRequests\",\"message\":\"apiserver overloaded\",\"code\":429}")
+    }
+    // 13: Foreground DELETE with DeleteOptions body
+    require(method == "DELETE" && path == "/k8s/api/v1/namespaces/prod/configmaps/app-cfg", "DELETE ConfigMap")
+    require(contains(body, "\"propagationPolicy\":\"Foreground\"") && contains(body, "\"uid\":\"uid-cm-1\""), "DeleteOptions JSON")
+    return respond(stream, "200 OK", "application/json", "",
+        "{\"apiVersion\":\"v1\",\"kind\":\"Status\",\"status\":\"Success\",\"code\":200}")
+}
+
+fn fmt_hex(mut n: i64) -> String {
+    if n == 0 { return "0" }
+    let digits = "0123456789abcdef"
+    let mut out = ""
+    while n > 0 {
+        let rem = n % 16
+        out = byte_slice(digits, rem, rem + 1) ++ out
+        n = n / 16
+    }
+    return out
+}
+
+fn k8s_serve(port: Channel) -> Result[void, NetErr] {
+    let mut listener = try tcp_listen_loopback()
+    defer listener.close()
+    port.send(listener.port) catch |_| { return Err(NetErr.IoFailed) }
+    for index in 0..14 {
+        let mut stream = try listener.accept()
+        defer stream.close()
+        try mock_k8s_exchange(stream, index)
+    }
+    return Ok(void)
+}
+
+fn kovar_vthread_entry(entry: i64, arg: i64) -> void {
+    let port = Channel.from_task_arg(arg) orelse { require(false, "K8s mock channel"); return }
+    k8s_serve(port) catch |_| { require(false, "K8s mock I/O") }
+}
+
+fn live_k8s(port: i64) -> Result[void, K8sError] {
+    let cfg = K8sConfig.create("http://127.0.0.1:" ++ fmt_i64(port) ++ "/k8s/")
+        .with_bearer_token("test-sa-token")
+        .with_namespace("prod")
+        .with_field_manager("kovar-ctrl")
+    let client = try K8sClient.create(cfg)
+
+    require(try client.livez(), "apiserver livez")
+    let ver = try client.server_version()
+    require(ver.major == "1" && ver.minor == "31" && ver.git_version == "v1.31.2", "apiserver version")
+
+    let mb = ManifestBuilder.create("v1", "ConfigMap", "app-cfg")
+        .with_namespace("prod")
+        .add_label("app", "gw")
+        .add_data("router.conf", "timeout=5s")
+    let cm_manifest = mb.build() catch |e| { mb.destroy(); return Err(e) }
+    mb.destroy()
+
+    let created = try client.create_resource(Gvr.config_maps(), None, cm_manifest, false)
+    defer created.destroy()
+    require(created.metadata.uid == "uid-cm-1" && created.metadata.resource_version == "101", "created metadata")
+    require(created.label("app") == Some("gw"), "created label")
+    require((try created.data_field("router.conf")) == Some("timeout=5s"), "created ConfigMap data")
+
+    let applied = try client.apply(Gvr.config_maps(), None, "app-cfg", cm_manifest, true)
+    defer applied.destroy()
+    require(applied.metadata.resource_version == "102" && (try applied.data_field("router.conf")) == Some("timeout=10s"), "SSA apply")
+
+    let stale_mb = ManifestBuilder.create("v1", "ConfigMap", "app-cfg")
+        .with_namespace("prod")
+        .with_resource_version("101")
+    let stale_json = stale_mb.build() catch |e| { stale_mb.destroy(); return Err(e) }
+    stale_mb.destroy()
+    match client.replace(Gvr.config_maps(), None, "app-cfg", stale_json, false) {
+        Ok(res) => { res.destroy(); require(false, "409 Conflict was not surfaced") },
+        Err(err) => { require(err.is_conflict(), "expected 409 Conflict classification") },
+    }
+
+    let list_opts = ListOptions.create().with_labels("app=gw").with_limit(2)
+    let all_pods = try client.list_paginated(Gvr.pods(), None, list_opts)
+    defer all_pods.destroy()
+    require(all_pods.len() == 3 && all_pods.resource_version == "105", "paginated list items and final RV")
+    require(all_pods.items.iter_get(0).metadata.name == "gw-0" && all_pods.items.iter_get(2).metadata.name == "gw-2", "paginated pod names")
+
+    let tbl = try client.list_table(Gvr.pods(), None, ListOptions.create())
+    defer tbl.destroy()
+    require(tbl.columns.len() == 2 && tbl.rows.len() == 1 && tbl.rows.iter_get(0).cells.iter_get(0) == "gw-0", "Table list")
+
+    let scaled = try client.update_scale(Gvr.deployments(), None, "gw", 5)
+    require(scaled.spec_replicas == 5 && scaled.status_replicas == 3 && scaled.resource_version == "106", "Deployment scale")
+
+    let mut log_opts = PodLogOptions.create()
+    log_opts.container = "proxy"
+    log_opts.tail_lines = Some(20)
+    log_opts.timestamps = true
+    let logs = try client.get_pod_logs(None, "gw-0", log_opts)
+    require(contains(logs, "listening on :8443"), "Pod logs text")
+
+    let lease_req = K8sLease {
+        name: "ctrl-lock",
+        namespace: "prod",
+        resource_version: "",
+        holder_identity: "node-a",
+        lease_duration_seconds: 15,
+        acquire_time: "",
+        renew_time: "",
+        lease_transitions: 1,
+    }
+    let acquired = try client.acquire_or_renew_lease(lease_req)
+    require(acquired.holder_identity == "node-a" && acquired.resource_version == "107", "Lease acquisition")
+
+    let watch_opts = ListOptions.create().with_resource_version(all_pods.resource_version)
+    let mut watch_stream = try client.watch(Gvr.pods(), None, watch_opts)
+    defer watch_stream.close()
+
+    let ev1 = (try watch_stream.next_event()) orelse { return Err(K8sError.Protocol("missing Watch event 1")) }
+    let pod1 = try ev1.decode_resource()
+    defer pod1.destroy()
+    require(pod1.metadata.name == "gw-3" && ev1.resource_version == "108", "Watch ADDED")
+
+    let ev2 = (try watch_stream.next_event()) orelse { return Err(K8sError.Protocol("missing Watch event 2")) }
+    require(ev2.resource_version == "109" && watch_stream.last_resource_version() == "109", "split-chunk Watch MODIFIED")
+
+    let ev3 = (try watch_stream.next_event()) orelse { return Err(K8sError.Protocol("missing Watch bookmark")) }
+    require(ev3.is_bookmark() && watch_stream.last_resource_version() == "112", "Watch BOOKMARK advances RV")
+
+    let ev4 = (try watch_stream.next_event()) orelse { return Err(K8sError.Protocol("missing Watch 410 ERROR")) }
+    require(ev4.is_gone(), "Watch inline 410 Expired ERROR")
+    require((try watch_stream.next_event()) == None, "Watch clean chunked EOF")
+
+    match client.get(Gvr.pods(), None, "gw-0") {
+        Ok(res) => { res.destroy(); require(false, "429 should return Api error") },
+        Err(err) => {
+            require(err.is_rate_limited(), "429 classified as rate limited")
+            match err {
+                K8sError.Api(st) => { require(st.retry_after_seconds == 7, "Retry-After parsed") },
+                _ => { require(false, "expected K8sError.Api") },
+            }
+        },
+    }
+
+    let mut del_opts = DeleteOptions.foreground()
+    del_opts.preconditions_uid = Some("uid-cm-1")
+    let _del = try client.delete_resource(Gvr.config_maps(), None, "app-cfg", del_opts)
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    verify_offline_machinery() catch |e| {
+        match e {
+            K8sError.Invalid(msg) => { println("offline invalid: " ++ msg) },
+            K8sError.Protocol(msg) => { println("offline protocol: " ++ msg) },
+            _ => { println("offline k8s failure") },
+        }
+        return 1
+    }
+
+    let port = Channel.create(1)
+    defer port.destroy()
+    let manager = TaskMgr.isolated(1, 2)
+    defer manager.destroy()
+    manager.spawn(1, port.task_arg()) catch |_| { require(false, "start K8s mock") }
+    let ready = port.recv() catch |_| { require(false, "receive K8s mock port"); 0 }
+    live_k8s(ready) catch |e| {
+        match e {
+            K8sError.Invalid(msg) => { println("live invalid: " ++ msg) },
+            K8sError.Protocol(msg) => { println("live protocol: " ++ msg) },
+            K8sError.Api(st) => { println("live api " ++ fmt_i64(st.code) ++ ": " ++ st.reason ++ " " ++ st.message) },
+            _ => { println("live transport failure") },
+        }
+        require(false, "K8s live fixture")
+    }
+    require(manager.join(monotonic_now_ns() + 5000000000) && manager.completed() == 1, "join K8s mock")
+    println("x.k8s PASS")
+    return 0
+}

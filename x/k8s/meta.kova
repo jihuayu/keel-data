@@ -1,0 +1,845 @@
+//! Kubernetes ObjectMeta, ListMeta, dynamic K8sResource envelopes, ManifestBuilder, Patch/Delete options, Scale, and Lease models.
+
+package x.k8s
+
+import std.collections.{Vec}
+import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr, json_get_bool, json_get_i64, json_get_raw, json_get_string, json_valid}
+import std.text.{trim_ascii}
+import std.text.scan.{byte_at, byte_len, byte_slice}
+
+fn k8s_json_str(doc: String, path: String) -> Result[Option[String], K8sError] {
+    return json_get_string(doc, path) catch |e| { return Err(K8sError.Json(e)) }
+}
+
+fn k8s_json_raw(doc: String, path: String) -> Result[Option[String], K8sError] {
+    return json_get_raw(doc, path) catch |e| { return Err(K8sError.Json(e)) }
+}
+
+fn k8s_json_int(doc: String, path: String) -> Result[Option[i64], K8sError] {
+    return json_get_i64(doc, path) catch |e| { return Err(K8sError.Json(e)) }
+}
+
+fn k8s_json_bool(doc: String, path: String) -> Result[Option[bool], K8sError] {
+    return json_get_bool(doc, path) catch |e| { return Err(K8sError.Json(e)) }
+}
+
+pub struct KeyValue {
+    pub key: String,
+    pub value: String,
+}
+
+pub fn kv_lookup(items: Vec[KeyValue], key: String) -> Option[String] {
+    for i in 0..items.len() {
+        let entry = items.iter_get(i)
+        if entry.key == key { return Some(entry.value) }
+    }
+    return None
+}
+
+pub struct OwnerReference {
+    pub api_version: String,
+    pub kind: String,
+    pub name: String,
+    pub uid: String,
+    pub controller: bool,
+    pub block_owner_deletion: bool,
+}
+
+pub struct ObjectMeta {
+    pub name: String,
+    pub namespace: String,
+    pub uid: String,
+    pub resource_version: String,
+    pub generation: i64,
+    pub creation_timestamp: String,
+    pub deletion_timestamp: Option[String],
+    pub labels: Vec[KeyValue],
+    pub annotations: Vec[KeyValue],
+    pub finalizers: Vec[String],
+    pub owner_references: Vec[OwnerReference],
+}
+
+impl ObjectMeta {
+    pub fn empty() -> ObjectMeta {
+        return ObjectMeta {
+            name: "",
+            namespace: "",
+            uid: "",
+            resource_version: "",
+            generation: 0,
+            creation_timestamp: "",
+            deletion_timestamp: None,
+            labels: Vec[KeyValue].create(),
+            annotations: Vec[KeyValue].create(),
+            finalizers: Vec[String].create(),
+            owner_references: Vec[OwnerReference].create(),
+        }
+    }
+
+    pub fn label(self, key: String) -> Option[String] {
+        return kv_lookup(self.labels, key)
+    }
+
+    pub fn annotation(self, key: String) -> Option[String] {
+        return kv_lookup(self.annotations, key)
+    }
+
+    pub fn destroy(self) -> void {
+        self.labels.destroy()
+        self.annotations.destroy()
+        self.finalizers.destroy()
+        self.owner_references.destroy()
+    }
+}
+
+pub struct K8sResource {
+    pub api_version: String,
+    pub kind: String,
+    pub metadata: ObjectMeta,
+    pub raw: String,
+}
+
+impl K8sResource {
+    pub fn parse(raw: String) -> Result[K8sResource, K8sError] {
+        if !json_valid(raw) {
+            return Err(K8sError.Protocol("invalid Kubernetes JSON resource payload"))
+        }
+        let api_version = (try k8s_json_str(raw, "/apiVersion")) orelse ""
+        let kind = (try k8s_json_str(raw, "/kind")) orelse ""
+        let opt_meta = try k8s_json_raw(raw, "/metadata")
+        let meta = match opt_meta {
+            Some(meta_raw) => { try k8s_parse_object_meta(meta_raw) },
+            None => { ObjectMeta.empty() },
+        }
+        return Ok(K8sResource {
+            api_version: api_version,
+            kind: kind,
+            metadata: meta,
+            raw: raw,
+        })
+    }
+
+    pub fn spec_raw(self) -> Result[Option[String], K8sError] {
+        return k8s_json_raw(self.raw, "/spec")
+    }
+
+    pub fn status_raw(self) -> Result[Option[String], K8sError] {
+        return k8s_json_raw(self.raw, "/status")
+    }
+
+    // Look up a string entry under /data/{key} (e.g. ConfigMap or base64 Secret entry).
+    pub fn data_field(self, key: String) -> Result[Option[String], K8sError] {
+        let escaped = k8s_escape_json_pointer(key)
+        return k8s_json_str(self.raw, "/data/" ++ escaped)
+    }
+
+    pub fn label(self, key: String) -> Option[String] {
+        return self.metadata.label(key)
+    }
+
+    pub fn annotation(self, key: String) -> Option[String] {
+        return self.metadata.annotation(key)
+    }
+
+    pub fn destroy(self) -> void {
+        self.metadata.destroy()
+    }
+}
+
+pub struct K8sList {
+    pub api_version: String,
+    pub kind: String,
+    pub resource_version: String,
+    pub continue_token: Option[String],
+    pub remaining_item_count: Option[i64],
+    pub items: Vec[K8sResource],
+}
+
+impl K8sList {
+    pub fn parse(raw: String) -> Result[K8sList, K8sError] {
+        if !json_valid(raw) {
+            return Err(K8sError.Protocol("invalid Kubernetes List JSON payload"))
+        }
+        let api_version = (try k8s_json_str(raw, "/apiVersion")) orelse ""
+        let kind = (try k8s_json_str(raw, "/kind")) orelse ""
+        let rv = (try k8s_json_str(raw, "/metadata/resourceVersion")) orelse ""
+        let cont_raw = (try k8s_json_str(raw, "/metadata/continue")) orelse ""
+        let cont = if cont_raw == "" { None } else { Some(cont_raw) }
+        let rem = try k8s_json_int(raw, "/metadata/remainingItemCount")
+
+        let items = Vec[K8sResource].create()
+        let opt_items = k8s_json_raw(raw, "/items") catch |e| {
+            items.destroy()
+            return Err(e)
+        }
+        if let Some(items_raw) = opt_items {
+            let slices = Vec[String].create()
+            defer slices.destroy()
+            k8s_split_json_array(items_raw, slices) catch |e| {
+                items.destroy()
+                return Err(e)
+            }
+            for i in 0..slices.len() {
+                let parsed = K8sResource.parse(slices.iter_get(i)) catch |e| {
+                    for j in 0..items.len() { items.iter_get(j).destroy() }
+                    items.destroy()
+                    return Err(e)
+                }
+                items.push(parsed)
+            }
+        }
+        return Ok(K8sList {
+            api_version: api_version,
+            kind: kind,
+            resource_version: rv,
+            continue_token: cont,
+            remaining_item_count: rem,
+            items: items,
+        })
+    }
+
+    pub fn len(self) -> i64 {
+        return self.items.len()
+    }
+
+    pub fn destroy(self) -> void {
+        for i in 0..self.items.len() {
+            self.items.iter_get(i).destroy()
+        }
+        self.items.destroy()
+    }
+}
+
+pub struct ManifestBuilder {
+    api_version: String,
+    kind: String,
+    name: String,
+    namespace: Option[String],
+    resource_version: Option[String],
+    labels: Vec[KeyValue],
+    annotations: Vec[KeyValue],
+    finalizers: Vec[String],
+    owner_references: Vec[OwnerReference],
+    data_entries: Vec[KeyValue],
+    string_data_entries: Vec[KeyValue],
+    spec_json: Option[String],
+    status_json: Option[String],
+}
+
+impl ManifestBuilder {
+    pub fn create(api_version: String, kind: String, name: String) -> ManifestBuilder {
+        return ManifestBuilder {
+            api_version: api_version,
+            kind: kind,
+            name: name,
+            namespace: None,
+            resource_version: None,
+            labels: Vec[KeyValue].create(),
+            annotations: Vec[KeyValue].create(),
+            finalizers: Vec[String].create(),
+            owner_references: Vec[OwnerReference].create(),
+            data_entries: Vec[KeyValue].create(),
+            string_data_entries: Vec[KeyValue].create(),
+            spec_json: None,
+            status_json: None,
+        }
+    }
+
+    pub fn with_namespace(self, ns: String) -> ManifestBuilder {
+        let mut next = self
+        next.namespace = Some(ns)
+        return next
+    }
+
+    pub fn with_resource_version(self, rv: String) -> ManifestBuilder {
+        let mut next = self
+        next.resource_version = Some(rv)
+        return next
+    }
+
+    pub fn add_label(self, key: String, value: String) -> ManifestBuilder {
+        self.labels.push(KeyValue { key: key, value: value })
+        return self
+    }
+
+    pub fn add_annotation(self, key: String, value: String) -> ManifestBuilder {
+        self.annotations.push(KeyValue { key: key, value: value })
+        return self
+    }
+
+    pub fn add_finalizer(self, finalizer: String) -> ManifestBuilder {
+        self.finalizers.push(finalizer)
+        return self
+    }
+
+    pub fn add_owner_reference(self, owner: OwnerReference) -> ManifestBuilder {
+        self.owner_references.push(owner)
+        return self
+    }
+
+    pub fn add_data(self, key: String, value: String) -> ManifestBuilder {
+        self.data_entries.push(KeyValue { key: key, value: value })
+        return self
+    }
+
+    pub fn add_string_data(self, key: String, value: String) -> ManifestBuilder {
+        self.string_data_entries.push(KeyValue { key: key, value: value })
+        return self
+    }
+
+    pub fn with_spec_raw(self, spec_json: String) -> Result[ManifestBuilder, K8sError] {
+        if !json_valid(spec_json) {
+            return Err(K8sError.Invalid("ManifestBuilder spec_json is not valid JSON"))
+        }
+        let mut next = self
+        next.spec_json = Some(spec_json)
+        return Ok(next)
+    }
+
+    pub fn with_status_raw(self, status_json: String) -> Result[ManifestBuilder, K8sError] {
+        if !json_valid(status_json) {
+            return Err(K8sError.Invalid("ManifestBuilder status_json is not valid JSON"))
+        }
+        let mut next = self
+        next.status_json = Some(status_json)
+        return Ok(next)
+    }
+
+    pub fn build(self) -> Result[String, K8sError] {
+        if self.api_version == "" || self.kind == "" || self.name == "" {
+            return Err(K8sError.Invalid("ManifestBuilder requires api_version, kind, and name"))
+        }
+        try k8s_validate_object_name(self.name)
+        let mut b = JsonBuilder.create()
+        defer b.close()
+        b.begin_object()
+        b.field_str("apiVersion", self.api_version)
+        b.field_str("kind", self.kind)
+        b.begin_field_object("metadata")
+        b.field_str("name", self.name)
+        if let Some(ns) = self.namespace {
+            try k8s_validate_dns_label(ns, "namespace")
+            b.field_str("namespace", ns)
+        }
+        if let Some(rv) = self.resource_version {
+            if rv != "" { b.field_str("resourceVersion", rv) }
+        }
+        if !self.labels.is_empty() {
+            b.begin_field_object("labels")
+            for i in 0..self.labels.len() {
+                let kv = self.labels.iter_get(i)
+                b.field_str(kv.key, kv.value)
+            }
+            b.end_object()
+        }
+        if !self.annotations.is_empty() {
+            b.begin_field_object("annotations")
+            for i in 0..self.annotations.len() {
+                let kv = self.annotations.iter_get(i)
+                b.field_str(kv.key, kv.value)
+            }
+            b.end_object()
+        }
+        if !self.finalizers.is_empty() {
+            b.begin_field_array("finalizers")
+            for i in 0..self.finalizers.len() {
+                b.elem_str(self.finalizers.iter_get(i))
+            }
+            b.end_array()
+        }
+        if !self.owner_references.is_empty() {
+            b.begin_field_array("ownerReferences")
+            for i in 0..self.owner_references.len() {
+                let o = self.owner_references.iter_get(i)
+                b.begin_object()
+                b.field_str("apiVersion", o.api_version)
+                b.field_str("kind", o.kind)
+                b.field_str("name", o.name)
+                b.field_str("uid", o.uid)
+                if o.controller { b.field_bool("controller", true) }
+                if o.block_owner_deletion { b.field_bool("blockOwnerDeletion", true) }
+                b.end_object()
+            }
+            b.end_array()
+        }
+        b.end_object()
+
+        if !self.data_entries.is_empty() {
+            b.begin_field_object("data")
+            for i in 0..self.data_entries.len() {
+                let kv = self.data_entries.iter_get(i)
+                b.field_str(kv.key, kv.value)
+            }
+            b.end_object()
+        }
+        if !self.string_data_entries.is_empty() {
+            b.begin_field_object("stringData")
+            for i in 0..self.string_data_entries.len() {
+                let kv = self.string_data_entries.iter_get(i)
+                b.field_str(kv.key, kv.value)
+            }
+            b.end_object()
+        }
+        if let Some(spec) = self.spec_json {
+            b.field_raw("spec", spec)
+        }
+        if let Some(st) = self.status_json {
+            b.field_raw("status", st)
+        }
+        b.end_object()
+        return Ok(b.finish())
+    }
+
+    pub fn destroy(self) -> void {
+        self.labels.destroy()
+        self.annotations.destroy()
+        self.finalizers.destroy()
+        self.owner_references.destroy()
+        self.data_entries.destroy()
+        self.string_data_entries.destroy()
+    }
+}
+
+pub enum ResourceVersionMatch {
+    Unset,
+    NotOlderThan,
+    Exact,
+}
+
+pub struct ListOptions {
+    pub label_selector: String,
+    pub field_selector: String,
+    pub limit: i64,
+    pub continue_token: String,
+    pub resource_version: String,
+    pub resource_version_match: ResourceVersionMatch,
+    pub timeout_seconds: i64,
+    pub allow_watch_bookmarks: bool,
+    pub send_initial_events: bool,
+}
+
+impl ListOptions {
+    pub fn create() -> ListOptions {
+        return ListOptions {
+            label_selector: "",
+            field_selector: "",
+            limit: 0,
+            continue_token: "",
+            resource_version: "",
+            resource_version_match: ResourceVersionMatch.Unset,
+            timeout_seconds: 0,
+            allow_watch_bookmarks: true,
+            send_initial_events: false,
+        }
+    }
+
+    pub fn with_labels(self, selector: String) -> ListOptions {
+        let mut next = self
+        next.label_selector = selector
+        return next
+    }
+
+    pub fn with_fields(self, selector: String) -> ListOptions {
+        let mut next = self
+        next.field_selector = selector
+        return next
+    }
+
+    pub fn with_limit(self, limit: i64) -> ListOptions {
+        let mut next = self
+        next.limit = limit
+        return next
+    }
+
+    pub fn with_continue(self, token: String) -> ListOptions {
+        let mut next = self
+        next.continue_token = token
+        return next
+    }
+
+    pub fn with_resource_version(self, rv: String) -> ListOptions {
+        let mut next = self
+        next.resource_version = rv
+        return next
+    }
+
+    pub fn with_timeout(self, seconds: i64) -> ListOptions {
+        let mut next = self
+        next.timeout_seconds = seconds
+        return next
+    }
+}
+
+// Kubernetes API Machinery patch media types.
+// Server-Side Apply uses "application/apply-patch+yaml" (JSON is valid YAML 1.2).
+pub enum PatchType {
+    Merge,
+    StrategicMerge,
+    JsonPatch,
+    ServerSideApply,
+}
+
+impl PatchType {
+    pub fn content_type(self) -> String {
+        match self {
+            PatchType.Merge => { return "application/merge-patch+json" },
+            PatchType.StrategicMerge => { return "application/strategic-merge-patch+json" },
+            PatchType.JsonPatch => { return "application/json-patch+json" },
+            PatchType.ServerSideApply => { return "application/apply-patch+yaml" },
+        }
+    }
+}
+
+pub struct PatchOptions {
+    pub field_manager: String,
+    pub force: bool,
+    pub dry_run: bool,
+}
+
+impl PatchOptions {
+    pub fn create() -> PatchOptions {
+        return PatchOptions { field_manager: "", force: false, dry_run: false }
+    }
+}
+
+pub enum PropagationPolicy {
+    Default,
+    Background,
+    Foreground,
+    Orphan,
+}
+
+pub struct DeleteOptions {
+    pub grace_period_seconds: Option[i64],
+    pub propagation_policy: PropagationPolicy,
+    pub preconditions_uid: Option[String],
+    pub preconditions_resource_version: Option[String],
+    pub dry_run: bool,
+}
+
+impl DeleteOptions {
+    pub fn create() -> DeleteOptions {
+        return DeleteOptions {
+            grace_period_seconds: None,
+            propagation_policy: PropagationPolicy.Default,
+            preconditions_uid: None,
+            preconditions_resource_version: None,
+            dry_run: false,
+        }
+    }
+
+    pub fn foreground() -> DeleteOptions {
+        let mut opts = DeleteOptions.create()
+        opts.propagation_policy = PropagationPolicy.Foreground
+        return opts
+    }
+
+    pub fn background() -> DeleteOptions {
+        let mut opts = DeleteOptions.create()
+        opts.propagation_policy = PropagationPolicy.Background
+        return opts
+    }
+
+    pub fn to_json(self) -> String {
+        let mut b = JsonBuilder.create()
+        defer b.close()
+        b.begin_object()
+        b.field_str("apiVersion", "v1")
+        b.field_str("kind", "DeleteOptions")
+        if let Some(gp) = self.grace_period_seconds {
+            b.field_i64("gracePeriodSeconds", gp)
+        }
+        match self.propagation_policy {
+            PropagationPolicy.Default => {},
+            PropagationPolicy.Background => { b.field_str("propagationPolicy", "Background") },
+            PropagationPolicy.Foreground => { b.field_str("propagationPolicy", "Foreground") },
+            PropagationPolicy.Orphan => { b.field_str("propagationPolicy", "Orphan") },
+        }
+        if self.preconditions_uid != None || self.preconditions_resource_version != None {
+            b.begin_field_object("preconditions")
+            if let Some(uid) = self.preconditions_uid {
+                b.field_str("uid", uid)
+            }
+            if let Some(rv) = self.preconditions_resource_version {
+                b.field_str("resourceVersion", rv)
+            }
+            b.end_object()
+        }
+        if self.dry_run {
+            b.begin_field_array("dryRun")
+            b.elem_str("All")
+            b.end_array()
+        }
+        b.end_object()
+        return b.finish()
+    }
+}
+
+pub struct PodLogOptions {
+    pub container: String,
+    pub tail_lines: Option[i64],
+    pub since_seconds: Option[i64],
+    pub limit_bytes: Option[i64],
+    pub timestamps: bool,
+    pub previous: bool,
+}
+
+impl PodLogOptions {
+    pub fn create() -> PodLogOptions {
+        return PodLogOptions {
+            container: "",
+            tail_lines: None,
+            since_seconds: None,
+            limit_bytes: None,
+            timestamps: false,
+            previous: false,
+        }
+    }
+}
+
+pub struct K8sScale {
+    pub name: String,
+    pub namespace: String,
+    pub resource_version: String,
+    pub spec_replicas: i64,
+    pub status_replicas: i64,
+    pub status_selector: String,
+}
+
+pub struct K8sLease {
+    pub name: String,
+    pub namespace: String,
+    pub resource_version: String,
+    pub holder_identity: String,
+    pub lease_duration_seconds: i64,
+    pub acquire_time: String,
+    pub renew_time: String,
+    pub lease_transitions: i64,
+}
+
+impl K8sLease {
+    pub fn to_manifest_json(self) -> Result[String, K8sError] {
+        try k8s_validate_object_name(self.name)
+        try k8s_validate_dns_label(self.namespace, "namespace")
+        let mut spec = JsonBuilder.create()
+        defer spec.close()
+        spec.begin_object()
+        if self.holder_identity != "" { spec.field_str("holderIdentity", self.holder_identity) }
+        if self.lease_duration_seconds > 0 { spec.field_i64("leaseDurationSeconds", self.lease_duration_seconds) }
+        if self.acquire_time != "" { spec.field_str("acquireTime", self.acquire_time) }
+        if self.renew_time != "" { spec.field_str("renewTime", self.renew_time) }
+        if self.lease_transitions >= 0 { spec.field_i64("leaseTransitions", self.lease_transitions) }
+        spec.end_object()
+
+        let mut mb = ManifestBuilder.create("coordination.k8s.io/v1", "Lease", self.name)
+            .with_namespace(self.namespace)
+        if self.resource_version != "" {
+            mb = mb.with_resource_version(self.resource_version)
+        }
+        mb = mb.with_spec_raw(spec.finish()) catch |e| { mb.destroy(); return Err(e) }
+        let out = mb.build()
+        mb.destroy()
+        return out
+    }
+
+    pub fn from_resource(res: K8sResource) -> Result[K8sLease, K8sError] {
+        let holder = (try k8s_json_str(res.raw, "/spec/holderIdentity")) orelse ""
+        let dur = (try k8s_json_int(res.raw, "/spec/leaseDurationSeconds")) orelse 0
+        let acq = (try k8s_json_str(res.raw, "/spec/acquireTime")) orelse ""
+        let ren = (try k8s_json_str(res.raw, "/spec/renewTime")) orelse ""
+        let tr = (try k8s_json_int(res.raw, "/spec/leaseTransitions")) orelse 0
+        return Ok(K8sLease {
+            name: res.metadata.name,
+            namespace: res.metadata.namespace,
+            resource_version: res.metadata.resource_version,
+            holder_identity: holder,
+            lease_duration_seconds: dur,
+            acquire_time: acq,
+            renew_time: ren,
+            lease_transitions: tr,
+        })
+    }
+}
+
+pub struct K8sTableColumn {
+    pub name: String,
+    pub col_type: String,
+    pub format: String,
+    pub priority: i64,
+}
+
+pub struct K8sTableRow {
+    pub cells: Vec[String],
+    pub raw_object: Option[String],
+}
+
+impl K8sTableRow {
+    pub fn destroy(self) -> void {
+        self.cells.destroy()
+    }
+}
+
+pub struct K8sTable {
+    pub resource_version: String,
+    pub columns: Vec[K8sTableColumn],
+    pub rows: Vec[K8sTableRow],
+}
+
+impl K8sTable {
+    pub fn destroy(self) -> void {
+        self.columns.destroy()
+        for i in 0..self.rows.len() {
+            self.rows.iter_get(i).destroy()
+        }
+        self.rows.destroy()
+    }
+}
+
+fn k8s_escape_json_pointer(segment: String) -> String {
+    let mut out = ""
+    for i in 0..byte_len(segment) {
+        let ch = byte_at(segment, i)
+        if ch == 126 {
+            out = out ++ "~0"
+        } else if ch == 47 {
+            out = out ++ "~1"
+        } else {
+            out = out ++ byte_slice(segment, i, i + 1)
+        }
+    }
+    return out
+}
+
+fn k8s_parse_kv_map(raw_obj: String, out: Vec[KeyValue]) -> Result[void, K8sError] {
+    let cur = JsonCursor.create(raw_obj)
+    cur.expect_object_start() catch |e| { return Err(K8sError.Json(e)) }
+    while true {
+        let next = cur.next_object_field() catch |e| { return Err(K8sError.Json(e)) }
+        let key = next orelse { break }
+        if cur.is_null() {
+            cur.read_null() catch |e| { return Err(K8sError.Json(e)) }
+        } else {
+            let val = cur.read_string() catch |e| { return Err(K8sError.Json(e)) }
+            out.push(KeyValue { key: key, value: val })
+        }
+    }
+    return Ok(void)
+}
+
+fn k8s_parse_string_array(raw_arr: String, out: Vec[String]) -> Result[void, K8sError] {
+    let cur = JsonCursor.create(raw_arr)
+    cur.expect_array_start() catch |e| { return Err(K8sError.Json(e)) }
+    while true {
+        let has_elem = cur.next_array_elem() catch |e| { return Err(K8sError.Json(e)) }
+        if !has_elem { break }
+        let val = cur.read_string() catch |e| { return Err(K8sError.Json(e)) }
+        out.push(val)
+    }
+    return Ok(void)
+}
+
+fn k8s_split_json_array(raw_arr: String, out: Vec[String]) -> Result[void, K8sError] {
+    let trimmed = trim_ascii(raw_arr)
+    let n = byte_len(trimmed)
+    if n < 2 || byte_at(trimmed, 0) != 91 || byte_at(trimmed, n - 1) != 93 {
+        return Err(K8sError.Protocol("expected JSON array"))
+    }
+    let mut i = 1
+    while i < n - 1 {
+        while i < n - 1 {
+            let ws = byte_at(trimmed, i)
+            if ws == 32 || ws == 9 || ws == 10 || ws == 13 || ws == 44 { i += 1 } else { break }
+        }
+        if i >= n - 1 { break }
+        let start = i
+        let mut depth = 0
+        let mut in_str = false
+        let mut escaped = false
+        while i < n - 1 {
+            let ch = byte_at(trimmed, i)
+            if in_str {
+                if escaped {
+                    escaped = false
+                } else if ch == 92 {
+                    escaped = true
+                } else if ch == 34 {
+                    in_str = false
+                }
+            } else {
+                if ch == 34 {
+                    in_str = true
+                } else if ch == 123 || ch == 91 {
+                    depth += 1
+                } else if ch == 125 || ch == 93 {
+                    depth -= 1
+                    if depth < 0 { return Err(K8sError.Protocol("unbalanced JSON array element")) }
+                } else if ch == 44 && depth == 0 {
+                    break
+                }
+            }
+            i += 1
+        }
+        if in_str || depth != 0 {
+            return Err(K8sError.Protocol("unterminated JSON array element"))
+        }
+        let elem = trim_ascii(byte_slice(trimmed, start, i))
+        if elem != "" { out.push(elem) }
+        if i < n - 1 && byte_at(trimmed, i) == 44 { i += 1 }
+    }
+    return Ok(void)
+}
+
+fn k8s_parse_object_meta_inner(meta_raw: String, mut meta: ObjectMeta) -> Result[ObjectMeta, K8sError] {
+    meta.name = (try k8s_json_str(meta_raw, "/name")) orelse ""
+    meta.namespace = (try k8s_json_str(meta_raw, "/namespace")) orelse ""
+    meta.uid = (try k8s_json_str(meta_raw, "/uid")) orelse ""
+    meta.resource_version = (try k8s_json_str(meta_raw, "/resourceVersion")) orelse ""
+    meta.generation = (try k8s_json_int(meta_raw, "/generation")) orelse 0
+    meta.creation_timestamp = (try k8s_json_str(meta_raw, "/creationTimestamp")) orelse ""
+    meta.deletion_timestamp = try k8s_json_str(meta_raw, "/deletionTimestamp")
+
+    if let Some(lbl_raw) = try k8s_json_raw(meta_raw, "/labels") {
+        if lbl_raw != "null" {
+            try k8s_parse_kv_map(lbl_raw, meta.labels)
+        }
+    }
+    if let Some(ann_raw) = try k8s_json_raw(meta_raw, "/annotations") {
+        if ann_raw != "null" {
+            try k8s_parse_kv_map(ann_raw, meta.annotations)
+        }
+    }
+    if let Some(fin_raw) = try k8s_json_raw(meta_raw, "/finalizers") {
+        if fin_raw != "null" {
+            try k8s_parse_string_array(fin_raw, meta.finalizers)
+        }
+    }
+    if let Some(own_raw) = try k8s_json_raw(meta_raw, "/ownerReferences") {
+        if own_raw != "null" {
+            let entries = Vec[String].create()
+            defer entries.destroy()
+            try k8s_split_json_array(own_raw, entries)
+            for i in 0..entries.len() {
+                let item = entries.iter_get(i)
+                let av = (try k8s_json_str(item, "/apiVersion")) orelse ""
+                let kd = (try k8s_json_str(item, "/kind")) orelse ""
+                let nm = (try k8s_json_str(item, "/name")) orelse ""
+                let uid = (try k8s_json_str(item, "/uid")) orelse ""
+                let ctrl = (try k8s_json_bool(item, "/controller")) orelse false
+                let blk = (try k8s_json_bool(item, "/blockOwnerDeletion")) orelse false
+                meta.owner_references.push(OwnerReference {
+                    api_version: av, kind: kd, name: nm, uid: uid,
+                    controller: ctrl, block_owner_deletion: blk,
+                })
+            }
+        }
+    }
+    return Ok(meta)
+}
+
+fn k8s_parse_object_meta(meta_raw: String) -> Result[ObjectMeta, K8sError] {
+    let meta = ObjectMeta.empty()
+    return k8s_parse_object_meta_inner(meta_raw, meta) catch |e| {
+        meta.destroy()
+        return Err(e)
+    }
+}

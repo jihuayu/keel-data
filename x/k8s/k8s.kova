@@ -1,0 +1,573 @@
+//! Kubernetes API Machinery wire client, authentication, kubeconfig/in-cluster discovery, and Status errors.
+
+package x.k8s
+
+import gvr
+import meta
+import transport
+import operations
+import watch
+
+import std.bytes.{Bytes, BytesErr}
+import std.collections.{Vec}
+import std.encoding.{base64_encode}
+import std.fs.{OsFs}
+import std.json.{JsonDecodeErr, json_get_i64, json_get_raw, json_get_string}
+import std.net.{NetErr}
+import std.text.{lines, parse_i64, split_once, strip_prefix, strip_suffix, to_lower, trim_ascii}
+import std.text.scan.{byte_at, byte_len, byte_slice, contains, ends_with, starts_with}
+import std.tls.{TlsClientConfig, TlsErr}
+import std.url.{Url}
+
+pub struct K8sStatus {
+    pub code: i64,
+    pub status: String,
+    pub reason: String,
+    pub message: String,
+    pub retry_after_seconds: i64,
+}
+
+impl K8sStatus {
+    pub fn is_not_found(self) -> bool {
+        return self.code == 404 || self.reason == "NotFound"
+    }
+
+    pub fn is_already_exists(self) -> bool {
+        return self.reason == "AlreadyExists"
+    }
+
+    pub fn is_conflict(self) -> bool {
+        return self.code == 409 || self.reason == "Conflict"
+    }
+
+    pub fn is_gone(self) -> bool {
+        return self.code == 410 || self.reason == "Expired" || self.reason == "Gone"
+    }
+
+    pub fn is_unauthorized(self) -> bool {
+        return self.code == 401 || self.reason == "Unauthorized"
+    }
+
+    pub fn is_forbidden(self) -> bool {
+        return self.code == 403 || self.reason == "Forbidden"
+    }
+
+    pub fn is_invalid(self) -> bool {
+        return self.code == 422 || self.reason == "Invalid"
+    }
+
+    pub fn is_rate_limited(self) -> bool {
+        return self.code == 429 || self.reason == "TooManyRequests" || self.retry_after_seconds > 0
+    }
+}
+
+pub enum K8sError {
+    Invalid(String),
+    Protocol(String),
+    Network(NetErr),
+    Tls(TlsErr),
+    Bytes(BytesErr),
+    Json(JsonDecodeErr),
+    Api(K8sStatus),
+}
+
+impl K8sError {
+    pub fn is_not_found(self) -> bool {
+        match self {
+            K8sError.Api(status) => { return status.is_not_found() },
+            _ => { return false },
+        }
+    }
+
+    pub fn is_conflict(self) -> bool {
+        match self {
+            K8sError.Api(status) => { return status.is_conflict() },
+            _ => { return false },
+        }
+    }
+
+    pub fn is_gone(self) -> bool {
+        match self {
+            K8sError.Api(status) => { return status.is_gone() },
+            _ => { return false },
+        }
+    }
+
+    pub fn is_rate_limited(self) -> bool {
+        match self {
+            K8sError.Api(status) => { return status.is_rate_limited() },
+            _ => { return false },
+        }
+    }
+}
+
+pub enum K8sAuth {
+    None,
+    Bearer(String),
+    Basic(String, String),
+}
+
+pub struct K8sConfig {
+    pub endpoint: String,
+    pub default_namespace: String,
+    pub auth: K8sAuth,
+    pub tls: Option[TlsClientConfig],
+    pub user_agent: String,
+    pub field_manager: String,
+    pub max_response_bytes: i64,
+}
+
+impl K8sConfig {
+    pub fn create(endpoint: String) -> K8sConfig {
+        return K8sConfig {
+            endpoint: endpoint,
+            default_namespace: "default",
+            auth: K8sAuth.None,
+            tls: None,
+            user_agent: "kovar-k8s/0.1",
+            field_manager: "kovar-k8s",
+            max_response_bytes: 67108864,
+        }
+    }
+
+    pub fn with_bearer_token(self, token: String) -> K8sConfig {
+        let mut next = self
+        next.auth = K8sAuth.Bearer(token)
+        return next
+    }
+
+    pub fn with_basic_auth(self, username: String, password: String) -> K8sConfig {
+        let mut next = self
+        next.auth = K8sAuth.Basic(username, password)
+        return next
+    }
+
+    pub fn with_namespace(self, namespace: String) -> K8sConfig {
+        let mut next = self
+        next.default_namespace = namespace
+        return next
+    }
+
+    pub fn with_field_manager(self, manager: String) -> K8sConfig {
+        let mut next = self
+        next.field_manager = manager
+        return next
+    }
+
+    pub fn with_ca_file(self, ca_file: String) -> K8sConfig {
+        let mut next = self
+        let base = next.tls orelse TlsClientConfig.create("")
+        next.tls = Some(base.with_ca(ca_file))
+        return next
+    }
+
+    // Load Pod ServiceAccount credentials from a mounted serviceaccount directory
+    // (conventionally "/var/run/secrets/kubernetes.io/serviceaccount").
+    pub fn from_service_account_dir(sa_dir: String, service_host: String, service_port: String) -> Result[K8sConfig, K8sError] {
+        if sa_dir == "" || service_host == "" || service_port == "" {
+            return Err(K8sError.Invalid("missing in-cluster serviceaccount directory or host/port"))
+        }
+        let port_num = parse_i64(trim_ascii(service_port)) orelse {
+            return Err(K8sError.Invalid("invalid KUBERNETES_SERVICE_PORT"))
+        }
+        if port_num < 1 || port_num > 65535 {
+            return Err(K8sError.Invalid("out-of-range KUBERNETES_SERVICE_PORT"))
+        }
+        let fs = OsFs.open(sa_dir) catch |_| {
+            return Err(K8sError.Invalid("unable to open serviceaccount directory"))
+        }
+        defer fs.destroy()
+        let raw_token = fs.read_to_string("token", 65536) catch |_| {
+            return Err(K8sError.Invalid("missing serviceaccount token"))
+        }
+        let token = trim_ascii(raw_token)
+        if token == "" { return Err(K8sError.Invalid("empty serviceaccount token")) }
+        let raw_ns = fs.read_to_string("namespace", 4096) catch |_| { "default" }
+        let ns = trim_ascii(raw_ns)
+        let host_part = if contains(service_host, ":") && !starts_with(service_host, "[") {
+            "[" ++ service_host ++ "]"
+        } else {
+            service_host
+        }
+        let mut cfg = K8sConfig.create("https://" ++ host_part ++ ":" ++ trim_ascii(service_port))
+            .with_bearer_token(token)
+            .with_namespace(if ns == "" { "default" } else { ns })
+        if fs.is_file("ca.crt") {
+            let ca_path = if ends_with(sa_dir, "/") { sa_dir ++ "ca.crt" } else { sa_dir ++ "/ca.crt" }
+            cfg = cfg.with_ca_file(ca_path)
+        }
+        return Ok(cfg)
+    }
+
+    // Parse either JSON or standard multi-line YAML kubeconfig text.
+    // Pass None for context_name to use current-context.
+    pub fn from_kubeconfig(source: String, context_name: Option[String]) -> Result[K8sConfig, K8sError] {
+        let trimmed = trim_ascii(source)
+        if trimmed == "" { return Err(K8sError.Invalid("empty kubeconfig")) }
+        if starts_with(trimmed, "{") {
+            return k8s_parse_json_kubeconfig(trimmed, context_name)
+        }
+        return k8s_parse_yaml_kubeconfig(source, context_name)
+    }
+}
+
+pub struct K8sClient {
+    config: K8sConfig,
+    endpoint: Url,
+    base_path: String,
+    auth_header: Option[String],
+}
+
+fn k8s_valid_header_value(value: String) -> bool {
+    if value == "" { return false }
+    for i in 0..byte_len(value) {
+        let ch = byte_at(value, i)
+        if ch < 32 || ch == 127 { return false }
+    }
+    return true
+}
+
+fn k8s_build_auth_header(auth: K8sAuth) -> Result[Option[String], K8sError] {
+    match auth {
+        K8sAuth.None => { return Ok(None) },
+        K8sAuth.Bearer(token) => {
+            let clean = trim_ascii(token)
+            if !k8s_valid_header_value(clean) || contains(clean, " ") {
+                return Err(K8sError.Invalid("invalid Bearer token"))
+            }
+            return Ok(Some("Bearer " ++ clean))
+        },
+        K8sAuth.Basic(user, pass) => {
+            if contains(user, ":") || !k8s_valid_header_value(user) {
+                return Err(K8sError.Invalid("invalid Basic auth username"))
+            }
+            for i in 0..byte_len(pass) {
+                let ch = byte_at(pass, i)
+                if ch < 32 || ch == 127 { return Err(K8sError.Invalid("invalid Basic auth password")) }
+            }
+            return Ok(Some("Basic " ++ base64_encode(user ++ ":" ++ pass)))
+        },
+    }
+}
+
+impl K8sClient {
+    pub fn create(config: K8sConfig) -> Result[K8sClient, K8sError] {
+        if config.max_response_bytes < 1024 {
+            return Err(K8sError.Invalid("max_response_bytes must be >= 1024"))
+        }
+        let endpoint = Url.parse(config.endpoint) catch |_| {
+            return Err(K8sError.Invalid("invalid Kubernetes API server endpoint URL"))
+        }
+        if (endpoint.scheme != "https" && endpoint.scheme != "http") || endpoint.host == "" ||
+            contains(config.endpoint, "@") || contains(config.endpoint, "?") || endpoint.fragment != None {
+            return Err(K8sError.Invalid("expected HTTP(S) endpoint with no userinfo, query, or fragment"))
+        }
+        try k8s_validate_dns_label(config.default_namespace, "default_namespace")
+        if !k8s_valid_header_value(config.user_agent) {
+            return Err(K8sError.Invalid("invalid user_agent"))
+        }
+        if config.field_manager == "" || !k8s_valid_header_value(config.field_manager) {
+            return Err(K8sError.Invalid("invalid field_manager"))
+        }
+        let auth_header = try k8s_build_auth_header(config.auth)
+        let raw_base = if endpoint.path == "/" { "" } else { endpoint.path }
+        let base_path = if ends_with(raw_base, "/") {
+            byte_slice(raw_base, 0, byte_len(raw_base) - 1)
+        } else {
+            raw_base
+        }
+        return Ok(K8sClient {
+            config: config,
+            endpoint: endpoint,
+            base_path: base_path,
+            auth_header: auth_header,
+        })
+    }
+
+    pub fn default_namespace(self) -> String {
+        return self.config.default_namespace
+    }
+
+    pub fn endpoint(self) -> String {
+        return self.config.endpoint
+    }
+}
+
+fn k8s_parse_status_body(http_code: i64, source: String, retry_header: i64) -> K8sStatus {
+    let mut code = http_code
+    let mut status_text = "Failure"
+    let mut reason = ""
+    let mut message = trim_ascii(source)
+    let mut retry_after = retry_header
+    let trimmed = trim_ascii(source)
+    if starts_with(trimmed, "{") {
+        if let Ok(opt_c) = json_get_i64(trimmed, "/code") {
+            if let Some(c) = opt_c {
+                if c > 0 { code = c }
+            }
+        }
+        if let Ok(opt_s) = json_get_string(trimmed, "/status") {
+            if let Some(s) = opt_s { status_text = s }
+        }
+        if let Ok(opt_r) = json_get_string(trimmed, "/reason") {
+            if let Some(r) = opt_r { reason = r }
+        }
+        if let Ok(opt_m) = json_get_string(trimmed, "/message") {
+            if let Some(m) = opt_m { message = m }
+        }
+        if let Ok(opt_ra) = json_get_i64(trimmed, "/details/retryAfterSeconds") {
+            if let Some(ra) = opt_ra {
+                if ra > 0 { retry_after = ra }
+            }
+        }
+    }
+    if reason == "" {
+        if code == 401 { reason = "Unauthorized" }
+        else if code == 403 { reason = "Forbidden" }
+        else if code == 404 { reason = "NotFound" }
+        else if code == 409 { reason = "Conflict" }
+        else if code == 410 { reason = "Gone" }
+        else if code == 422 { reason = "Invalid" }
+        else if code == 429 { reason = "TooManyRequests" }
+    }
+    return K8sStatus {
+        code: code,
+        status: status_text,
+        reason: reason,
+        message: message,
+        retry_after_seconds: retry_after,
+    }
+}
+
+struct KubeClusterEntry {
+    name: String,
+    server: String,
+    ca_file: String,
+}
+
+struct KubeContextEntry {
+    name: String,
+    cluster: String,
+    user: String,
+    namespace: String,
+}
+
+struct KubeUserEntry {
+    name: String,
+    token: String,
+    username: String,
+    password: String,
+}
+
+fn k8s_unquote_yaml(raw: String) -> String {
+    let s = trim_ascii(raw)
+    let n = byte_len(s)
+    if n >= 2 {
+        let first = byte_at(s, 0)
+        let last = byte_at(s, n - 1)
+        if (first == 34 && last == 34) || (first == 39 && last == 39) {
+            return byte_slice(s, 1, n - 1)
+        }
+    }
+    return s
+}
+
+fn k8s_strip_yaml_comment(line: String) -> String {
+    let mut quote = 0
+    for i in 0..byte_len(line) {
+        let ch = byte_at(line, i)
+        if quote != 0 {
+            if ch == quote { quote = 0 }
+        } else if ch == 34 || ch == 39 {
+            quote = ch
+        } else if ch == 35 && (i == 0 || byte_at(line, i - 1) == 32 || byte_at(line, i - 1) == 9) {
+            return byte_slice(line, 0, i)
+        }
+    }
+    return line
+}
+
+fn k8s_indent_spaces(line: String) -> i64 {
+    let mut n = 0
+    while n < byte_len(line) && byte_at(line, n) == 32 { n += 1 }
+    return n
+}
+
+fn k8s_assemble_kubeconfig(
+    target_ctx: String,
+    clusters: Vec[KubeClusterEntry],
+    contexts: Vec[KubeContextEntry],
+    users: Vec[KubeUserEntry]
+) -> Result[K8sConfig, K8sError] {
+    if target_ctx == "" { return Err(K8sError.Invalid("kubeconfig has no current-context")) }
+    let mut found_ctx: Option[KubeContextEntry] = None
+    for i in 0..contexts.len() {
+        let c = contexts.iter_get(i)
+        if c.name == target_ctx { found_ctx = Some(c) }
+    }
+    let ctx = found_ctx orelse { return Err(K8sError.Invalid("kubeconfig context not found: " ++ target_ctx)) }
+
+    let mut found_cluster: Option[KubeClusterEntry] = None
+    for i in 0..clusters.len() {
+        let cl = clusters.iter_get(i)
+        if cl.name == ctx.cluster { found_cluster = Some(cl) }
+    }
+    let cluster = found_cluster orelse { return Err(K8sError.Invalid("kubeconfig cluster not found: " ++ ctx.cluster)) }
+    if cluster.server == "" { return Err(K8sError.Invalid("kubeconfig cluster missing server URL")) }
+
+    let mut cfg = K8sConfig.create(cluster.server)
+    if ctx.namespace != "" {
+        cfg = cfg.with_namespace(ctx.namespace)
+    }
+    if cluster.ca_file != "" {
+        cfg = cfg.with_ca_file(cluster.ca_file)
+    }
+    if ctx.user != "" {
+        for i in 0..users.len() {
+            let u = users.iter_get(i)
+            if u.name == ctx.user {
+                if u.token != "" {
+                    cfg = cfg.with_bearer_token(u.token)
+                } else if u.username != "" {
+                    cfg = cfg.with_basic_auth(u.username, u.password)
+                }
+            }
+        }
+    }
+    return Ok(cfg)
+}
+
+fn k8s_parse_yaml_kubeconfig(source: String, context_override: Option[String]) -> Result[K8sConfig, K8sError] {
+    let raw_lines = lines(source)
+    defer raw_lines.destroy()
+    let clusters = Vec[KubeClusterEntry].create()
+    defer clusters.destroy()
+    let contexts = Vec[KubeContextEntry].create()
+    defer contexts.destroy()
+    let users = Vec[KubeUserEntry].create()
+    defer users.destroy()
+
+    let mut current_ctx = ""
+    let mut section = ""
+    let mut cur_cluster = KubeClusterEntry { name: "", server: "", ca_file: "" }
+    let mut has_cluster = false
+    let mut cur_ctx = KubeContextEntry { name: "", cluster: "", user: "", namespace: "" }
+    let mut has_ctx = false
+    let mut cur_user = KubeUserEntry { name: "", token: "", username: "", password: "" }
+    let mut has_user = false
+
+    for i in 0..raw_lines.len() {
+        let cleaned = trim_ascii(k8s_strip_yaml_comment(raw_lines.iter_get(i)))
+        if cleaned == "" || cleaned == "---" { continue }
+        let indent = k8s_indent_spaces(raw_lines.iter_get(i))
+        if indent == 0 {
+            let (k, v) = split_once(cleaned, ":") orelse { continue }
+            let key = trim_ascii(k)
+            let val = k8s_unquote_yaml(v)
+            if key == "current-context" {
+                current_ctx = val
+                section = ""
+            } else if key == "clusters" || key == "contexts" || key == "users" {
+                section = key
+            } else {
+                section = ""
+            }
+            continue
+        }
+        let mut content = cleaned
+        let is_item = starts_with(content, "- ") || content == "-"
+        if is_item {
+            if section == "clusters" && has_cluster { clusters.push(cur_cluster) }
+            if section == "contexts" && has_ctx { contexts.push(cur_ctx) }
+            if section == "users" && has_user { users.push(cur_user) }
+            if section == "clusters" {
+                cur_cluster = KubeClusterEntry { name: "", server: "", ca_file: "" }
+                has_cluster = true
+            } else if section == "contexts" {
+                cur_ctx = KubeContextEntry { name: "", cluster: "", user: "", namespace: "" }
+                has_ctx = true
+            } else if section == "users" {
+                cur_user = KubeUserEntry { name: "", token: "", username: "", password: "" }
+                has_user = true
+            }
+            content = trim_ascii(strip_prefix(content, "-") orelse "")
+            if content == "" { continue }
+        }
+        let (rk, rv) = split_once(content, ":") orelse { continue }
+        let key = trim_ascii(rk)
+        let val = k8s_unquote_yaml(rv)
+        if val == "" { continue }
+        if section == "clusters" && has_cluster {
+            if key == "name" { cur_cluster.name = val }
+            else if key == "server" { cur_cluster.server = val }
+            else if key == "certificate-authority" { cur_cluster.ca_file = val }
+        } else if section == "contexts" && has_ctx {
+            if key == "name" { cur_ctx.name = val }
+            else if key == "cluster" { cur_ctx.cluster = val }
+            else if key == "user" { cur_ctx.user = val }
+            else if key == "namespace" { cur_ctx.namespace = val }
+        } else if section == "users" && has_user {
+            if key == "name" { cur_user.name = val }
+            else if key == "token" { cur_user.token = val }
+            else if key == "username" { cur_user.username = val }
+            else if key == "password" { cur_user.password = val }
+        }
+    }
+    if has_cluster { clusters.push(cur_cluster) }
+    if has_ctx { contexts.push(cur_ctx) }
+    if has_user { users.push(cur_user) }
+
+    let selected = context_override orelse current_ctx
+    return k8s_assemble_kubeconfig(selected, clusters, contexts, users)
+}
+
+fn k8s_parse_json_kubeconfig(doc: String, context_override: Option[String]) -> Result[K8sConfig, K8sError] {
+    let clusters = Vec[KubeClusterEntry].create()
+    defer clusters.destroy()
+    let contexts = Vec[KubeContextEntry].create()
+    defer contexts.destroy()
+    let users = Vec[KubeUserEntry].create()
+    defer users.destroy()
+
+    let current = (try k8s_json_str(doc, "/current-context")) orelse ""
+    if let Some(raw_clusters) = try k8s_json_raw(doc, "/clusters") {
+        let items = Vec[String].create()
+        defer items.destroy()
+        try k8s_split_json_array(raw_clusters, items)
+        for i in 0..items.len() {
+            let item = items.iter_get(i)
+            let name = (try k8s_json_str(item, "/name")) orelse ""
+            let server = (try k8s_json_str(item, "/cluster/server")) orelse ""
+            let ca = (try k8s_json_str(item, "/cluster/certificate-authority")) orelse ""
+            clusters.push(KubeClusterEntry { name: name, server: server, ca_file: ca })
+        }
+    }
+    if let Some(raw_contexts) = try k8s_json_raw(doc, "/contexts") {
+        let items = Vec[String].create()
+        defer items.destroy()
+        try k8s_split_json_array(raw_contexts, items)
+        for i in 0..items.len() {
+            let item = items.iter_get(i)
+            let name = (try k8s_json_str(item, "/name")) orelse ""
+            let cl = (try k8s_json_str(item, "/context/cluster")) orelse ""
+            let usr = (try k8s_json_str(item, "/context/user")) orelse ""
+            let ns = (try k8s_json_str(item, "/context/namespace")) orelse ""
+            contexts.push(KubeContextEntry { name: name, cluster: cl, user: usr, namespace: ns })
+        }
+    }
+    if let Some(raw_users) = try k8s_json_raw(doc, "/users") {
+        let items = Vec[String].create()
+        defer items.destroy()
+        try k8s_split_json_array(raw_users, items)
+        for i in 0..items.len() {
+            let item = items.iter_get(i)
+            let name = (try k8s_json_str(item, "/name")) orelse ""
+            let tok = (try k8s_json_str(item, "/user/token")) orelse ""
+            let uname = (try k8s_json_str(item, "/user/username")) orelse ""
+            let pwd = (try k8s_json_str(item, "/user/password")) orelse ""
+            users.push(KubeUserEntry { name: name, token: tok, username: uname, password: pwd })
+        }
+    }
+    let selected = context_override orelse current
+    return k8s_assemble_kubeconfig(selected, clusters, contexts, users)
+}

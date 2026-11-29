@@ -1,0 +1,449 @@
+//! Kubernetes REST CRUD, pagination, Server-Side Apply, subresources (status, scale, eviction, logs), Table view, and cluster probes.
+
+package x.k8s
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.json.{JsonBuilder, JsonCursor, json_get_i64, json_get_raw, json_get_string, json_valid}
+import std.text.{trim_ascii}
+
+pub struct K8sVersionInfo {
+    pub major: String,
+    pub minor: String,
+    pub git_version: String,
+    pub platform: String,
+}
+
+fn k8s_append_list_query(params: Vec[K8sQueryParam], opts: ListOptions, for_watch: bool) -> Result[void, K8sError] {
+    if opts.label_selector != "" {
+        params.push(k8s_param("labelSelector", opts.label_selector))
+    }
+    if opts.field_selector != "" {
+        params.push(k8s_param("fieldSelector", opts.field_selector))
+    }
+    if !for_watch {
+        if opts.limit < 0 { return Err(K8sError.Invalid("ListOptions.limit cannot be negative")) }
+        if opts.limit > 0 {
+            params.push(k8s_param("limit", fmt_i64(opts.limit)))
+        }
+        if opts.continue_token != "" {
+            params.push(k8s_param("continue", opts.continue_token))
+        }
+    }
+    if opts.resource_version != "" {
+        params.push(k8s_param("resourceVersion", opts.resource_version))
+    }
+    if !for_watch {
+        match opts.resource_version_match {
+            ResourceVersionMatch.Unset => {},
+            ResourceVersionMatch.NotOlderThan => { params.push(k8s_param("resourceVersionMatch", "NotOlderThan")) },
+            ResourceVersionMatch.Exact => { params.push(k8s_param("resourceVersionMatch", "Exact")) },
+        }
+    }
+    if opts.timeout_seconds < 0 {
+        return Err(K8sError.Invalid("ListOptions.timeout_seconds cannot be negative"))
+    }
+    if opts.timeout_seconds > 0 {
+        params.push(k8s_param("timeoutSeconds", fmt_i64(opts.timeout_seconds)))
+    }
+    if for_watch {
+        params.push(k8s_param("watch", "1"))
+        if opts.allow_watch_bookmarks {
+            params.push(k8s_param("allowWatchBookmarks", "true"))
+        }
+        if opts.send_initial_events {
+            params.push(k8s_param("sendInitialEvents", "true"))
+        }
+    }
+    return Ok(void)
+}
+
+impl K8sClient {
+    fn resolve_ns(self, gvr: Gvr, namespace: Option[String]) -> Option[String] {
+        if !gvr.namespaced { return None }
+        if let Some(ns) = namespace { return Some(ns) }
+        return Some(self.config.default_namespace)
+    }
+
+    // Probe /livez or /readyz health endpoint (returns true when response body is "ok").
+    pub fn livez(self) -> Result[bool, K8sError] {
+        let body = try self.exchange_json("GET", "/livez", "", "text/plain", "", None)
+        return Ok(trim_ascii(body) == "ok")
+    }
+
+    pub fn readyz(self) -> Result[bool, K8sError] {
+        let body = try self.exchange_json("GET", "/readyz", "", "text/plain", "", None)
+        return Ok(trim_ascii(body) == "ok")
+    }
+
+    // Query API server /version discovery metadata.
+    pub fn server_version(self) -> Result[K8sVersionInfo, K8sError] {
+        let raw = try self.exchange_json("GET", "/version", "", "application/json", "", None)
+        if !json_valid(raw) { return Err(K8sError.Protocol("invalid /version JSON")) }
+        let major = (json_get_string(raw, "/major") catch |e| { return Err(K8sError.Json(e)) }) orelse ""
+        let minor = (json_get_string(raw, "/minor") catch |e| { return Err(K8sError.Json(e)) }) orelse ""
+        let git_v = (json_get_string(raw, "/gitVersion") catch |e| { return Err(K8sError.Json(e)) }) orelse ""
+        let plat = (json_get_string(raw, "/platform") catch |e| { return Err(K8sError.Json(e)) }) orelse ""
+        return Ok(K8sVersionInfo { major: major, minor: minor, git_version: git_v, platform: plat })
+    }
+
+    // GET a single resource (uses default_namespace when gvr is namespaced and namespace == None).
+    pub fn get(self, gvr: Gvr, namespace: Option[String], name: String) -> Result[K8sResource, K8sError] {
+        let ns = self.resolve_ns(gvr, namespace)
+        let path = try gvr.item_path(ns, name)
+        let raw = try self.exchange_json("GET", path, "", "application/json", "", None)
+        return K8sResource.parse(raw)
+    }
+
+    // LIST a resource collection. Pass Some(ns) for a single namespace, or use list_all_namespaces for cluster-wide list.
+    pub fn list(self, gvr: Gvr, namespace: Option[String], opts: ListOptions) -> Result[K8sList, K8sError] {
+        let ns = self.resolve_ns(gvr, namespace)
+        return self.list_internal(gvr, ns, opts)
+    }
+
+    pub fn list_all_namespaces(self, gvr: Gvr, opts: ListOptions) -> Result[K8sList, K8sError] {
+        return self.list_internal(gvr, None, opts)
+    }
+
+    fn list_internal(self, gvr: Gvr, namespace: Option[String], opts: ListOptions) -> Result[K8sList, K8sError] {
+        let path = try gvr.collection_path(namespace)
+        let params = Vec[K8sQueryParam].create()
+        defer params.destroy()
+        try k8s_append_list_query(params, opts, false)
+        let raw = try self.exchange_json("GET", path, k8s_encode_query(params), "application/json", "", None)
+        return K8sList.parse(raw)
+    }
+
+    // Automatically follow metadata.continue tokens across all pages, returning a combined K8sList
+    // stamped with the final page's resourceVersion for seamless Watch handoff.
+    pub fn list_paginated(self, gvr: Gvr, namespace: Option[String], mut opts: ListOptions) -> Result[K8sList, K8sError] {
+        let ns = self.resolve_ns(gvr, namespace)
+        let combined = Vec[K8sResource].create()
+        let mut api_version = ""
+        let mut kind = ""
+        let mut final_rv = ""
+        let mut pages = 0
+        while true {
+            pages += 1
+            if pages > 10000 {
+                for i in 0..combined.len() { combined.iter_get(i).destroy() }
+                combined.destroy()
+                return Err(K8sError.Protocol("pagination exceeded 10000 pages"))
+            }
+            let page = self.list_internal(gvr, ns, opts) catch |e| {
+                for i in 0..combined.len() { combined.iter_get(i).destroy() }
+                combined.destroy()
+                return Err(e)
+            }
+            api_version = page.api_version
+            kind = page.kind
+            final_rv = page.resource_version
+            for i in 0..page.items.len() {
+                combined.push(page.items.iter_get(i))
+            }
+            page.items.destroy()
+            if let Some(next_token) = page.continue_token {
+                opts.continue_token = next_token
+                opts.resource_version = ""
+            } else {
+                break
+            }
+        }
+        return Ok(K8sList {
+            api_version: api_version,
+            kind: kind,
+            resource_version: final_rv,
+            continue_token: None,
+            remaining_item_count: None,
+            items: combined,
+        })
+    }
+
+    // Server-side Table printing (Accept: application/json;as=Table;g=meta.k8s.io;v=v1).
+    pub fn list_table(self, gvr: Gvr, namespace: Option[String], opts: ListOptions) -> Result[K8sTable, K8sError] {
+        let ns = self.resolve_ns(gvr, namespace)
+        let path = try gvr.collection_path(ns)
+        let params = Vec[K8sQueryParam].create()
+        defer params.destroy()
+        try k8s_append_list_query(params, opts, false)
+        let accept = "application/json;as=Table;v=v1;g=meta.k8s.io,application/json"
+        let raw = try self.exchange_json("GET", path, k8s_encode_query(params), accept, "", None)
+        return k8s_parse_table(raw)
+    }
+
+    // POST a new resource manifest to its collection endpoint.
+    pub fn create_resource(self, gvr: Gvr, namespace: Option[String], manifest_json: String, dry_run: bool) -> Result[K8sResource, K8sError] {
+        if !json_valid(manifest_json) {
+            return Err(K8sError.Invalid("create_resource manifest_json is not valid JSON"))
+        }
+        let ns = self.resolve_ns(gvr, namespace)
+        let path = try gvr.collection_path(ns)
+        let params = Vec[K8sQueryParam].create()
+        defer params.destroy()
+        params.push(k8s_param("fieldManager", self.config.field_manager))
+        if dry_run { params.push(k8s_param("dryRun", "All")) }
+        let raw = try self.exchange_json("POST", path, k8s_encode_query(params), "application/json", "application/json", Some(manifest_json))
+        return K8sResource.parse(raw)
+    }
+
+    // PUT a full replacement manifest. Requires metadata.resourceVersion for optimistic concurrency control.
+    pub fn replace(self, gvr: Gvr, namespace: Option[String], name: String, manifest_json: String, dry_run: bool) -> Result[K8sResource, K8sError] {
+        if !json_valid(manifest_json) {
+            return Err(K8sError.Invalid("replace manifest_json is not valid JSON"))
+        }
+        let rv = (json_get_string(manifest_json, "/metadata/resourceVersion") catch |e| { return Err(K8sError.Json(e)) }) orelse ""
+        if rv == "" {
+            return Err(K8sError.Invalid("replace requires non-empty metadata.resourceVersion"))
+        }
+        let ns = self.resolve_ns(gvr, namespace)
+        let path = try gvr.item_path(ns, name)
+        let params = Vec[K8sQueryParam].create()
+        defer params.destroy()
+        params.push(k8s_param("fieldManager", self.config.field_manager))
+        if dry_run { params.push(k8s_param("dryRun", "All")) }
+        let raw = try self.exchange_json("PUT", path, k8s_encode_query(params), "application/json", "application/json", Some(manifest_json))
+        return K8sResource.parse(raw)
+    }
+
+    // PATCH a resource using Merge, StrategicMerge, JsonPatch, or ServerSideApply.
+    pub fn patch(
+        self,
+        gvr: Gvr,
+        namespace: Option[String],
+        name: String,
+        patch_type: PatchType,
+        patch_body: String,
+        opts: PatchOptions
+    ) -> Result[K8sResource, K8sError] {
+        if !json_valid(patch_body) {
+            return Err(K8sError.Invalid("patch_body is not valid JSON"))
+        }
+        let ns = self.resolve_ns(gvr, namespace)
+        let path = try gvr.item_path(ns, name)
+        let params = Vec[K8sQueryParam].create()
+        defer params.destroy()
+        let manager = if opts.field_manager == "" { self.config.field_manager } else { opts.field_manager }
+        params.push(k8s_param("fieldManager", manager))
+        if opts.force {
+            match patch_type {
+                PatchType.ServerSideApply => { params.push(k8s_param("force", "true")) },
+                _ => { return Err(K8sError.Invalid("PatchOptions.force is only valid with PatchType.ServerSideApply")) },
+            }
+        }
+        if opts.dry_run { params.push(k8s_param("dryRun", "All")) }
+        let raw = try self.exchange_json("PATCH", path, k8s_encode_query(params), "application/json", patch_type.content_type(), Some(patch_body))
+        return K8sResource.parse(raw)
+    }
+
+    // Declarative Server-Side Apply shorthand (PATCH with application/apply-patch+yaml + fieldManager).
+    pub fn apply(self, gvr: Gvr, namespace: Option[String], name: String, manifest_json: String, force: bool) -> Result[K8sResource, K8sError] {
+        let mut opts = PatchOptions.create()
+        opts.field_manager = self.config.field_manager
+        opts.force = force
+        return self.patch(gvr, namespace, name, PatchType.ServerSideApply, manifest_json, opts)
+    }
+
+    // DELETE a single resource with optional gracePeriodSeconds, propagationPolicy, and UID/RV preconditions.
+    pub fn delete_resource(self, gvr: Gvr, namespace: Option[String], name: String, opts: DeleteOptions) -> Result[String, K8sError] {
+        let ns = self.resolve_ns(gvr, namespace)
+        let path = try gvr.item_path(ns, name)
+        let params = Vec[K8sQueryParam].create()
+        defer params.destroy()
+        if opts.dry_run { params.push(k8s_param("dryRun", "All")) }
+        let body = opts.to_json()
+        return self.exchange_json("DELETE", path, k8s_encode_query(params), "application/json", "application/json", Some(body))
+    }
+
+    // Subresource: /status (GET, PUT, PATCH)
+    pub fn get_status(self, gvr: Gvr, namespace: Option[String], name: String) -> Result[K8sResource, K8sError] {
+        let ns = self.resolve_ns(gvr, namespace)
+        let path = try gvr.subresource_path(ns, name, "status")
+        let raw = try self.exchange_json("GET", path, "", "application/json", "", None)
+        return K8sResource.parse(raw)
+    }
+
+    pub fn patch_status(self, gvr: Gvr, namespace: Option[String], name: String, status_patch_json: String) -> Result[K8sResource, K8sError] {
+        if !json_valid(status_patch_json) {
+            return Err(K8sError.Invalid("status_patch_json is not valid JSON"))
+        }
+        let ns = self.resolve_ns(gvr, namespace)
+        let path = try gvr.subresource_path(ns, name, "status")
+        let params = Vec[K8sQueryParam].create()
+        defer params.destroy()
+        params.push(k8s_param("fieldManager", self.config.field_manager))
+        let raw = try self.exchange_json("PATCH", path, k8s_encode_query(params), "application/json", PatchType.Merge.content_type(), Some(status_patch_json))
+        return K8sResource.parse(raw)
+    }
+
+    // Subresource: /scale (autoscaling/v1 Scale)
+    pub fn get_scale(self, gvr: Gvr, namespace: Option[String], name: String) -> Result[K8sScale, K8sError] {
+        let ns = self.resolve_ns(gvr, namespace)
+        let path = try gvr.subresource_path(ns, name, "scale")
+        let raw = try self.exchange_json("GET", path, "", "application/json", "", None)
+        return k8s_parse_scale(raw)
+    }
+
+    pub fn update_scale(self, gvr: Gvr, namespace: Option[String], name: String, replicas: i64) -> Result[K8sScale, K8sError] {
+        if replicas < 0 { return Err(K8sError.Invalid("replicas cannot be negative")) }
+        let ns = self.resolve_ns(gvr, namespace)
+        let path = try gvr.subresource_path(ns, name, "scale")
+        let mut b = JsonBuilder.create()
+        defer b.close()
+        b.begin_object()
+        b.begin_field_object("spec")
+        b.field_i64("replicas", replicas)
+        b.end_object()
+        b.end_object()
+        let raw = try self.exchange_json("PATCH", path, "", "application/json", PatchType.Merge.content_type(), Some(b.finish()))
+        return k8s_parse_scale(raw)
+    }
+
+    // Subresource: Pod /eviction (policy/v1 Eviction)
+    pub fn evict_pod(self, namespace: Option[String], pod_name: String, opts: DeleteOptions) -> Result[void, K8sError] {
+        let pods = Gvr.pods()
+        let ns = self.resolve_ns(pods, namespace)
+        let ns_val = ns orelse self.config.default_namespace
+        let path = try pods.subresource_path(Some(ns_val), pod_name, "eviction")
+        let mut b = JsonBuilder.create()
+        defer b.close()
+        b.begin_object()
+        b.field_str("apiVersion", "policy/v1")
+        b.field_str("kind", "Eviction")
+        b.begin_field_object("metadata")
+        b.field_str("name", pod_name)
+        b.field_str("namespace", ns_val)
+        b.end_object()
+        b.field_raw("deleteOptions", opts.to_json())
+        b.end_object()
+        let _raw = try self.exchange_json("POST", path, "", "application/json", "application/json", Some(b.finish()))
+        return Ok(void)
+    }
+
+    // Subresource: Pod /log (plain text container logs)
+    pub fn get_pod_logs(self, namespace: Option[String], pod_name: String, opts: PodLogOptions) -> Result[String, K8sError] {
+        let pods = Gvr.pods()
+        let ns = self.resolve_ns(pods, namespace)
+        let path = try pods.subresource_path(ns, pod_name, "log")
+        let params = Vec[K8sQueryParam].create()
+        defer params.destroy()
+        if opts.container != "" {
+            try k8s_validate_dns_label(opts.container, "container")
+            params.push(k8s_param("container", opts.container))
+        }
+        if let Some(tail) = opts.tail_lines {
+            if tail < 0 { return Err(K8sError.Invalid("tail_lines cannot be negative")) }
+            params.push(k8s_param("tailLines", fmt_i64(tail)))
+        }
+        if let Some(since) = opts.since_seconds {
+            if since <= 0 { return Err(K8sError.Invalid("since_seconds must be positive")) }
+            params.push(k8s_param("sinceSeconds", fmt_i64(since)))
+        }
+        if let Some(limit) = opts.limit_bytes {
+            if limit <= 0 { return Err(K8sError.Invalid("limit_bytes must be positive")) }
+            params.push(k8s_param("limitBytes", fmt_i64(limit)))
+        }
+        if opts.timestamps { params.push(k8s_param("timestamps", "true")) }
+        if opts.previous { params.push(k8s_param("previous", "true")) }
+        return self.exchange_json("GET", path, k8s_encode_query(params), "text/plain", "", None)
+    }
+
+    // Coordination Lease helpers (coordination.k8s.io/v1 Lease for leader election)
+    pub fn get_lease(self, namespace: Option[String], name: String) -> Result[K8sLease, K8sError] {
+        let res = try self.get(Gvr.leases(), namespace, name)
+        defer res.destroy()
+        return K8sLease.from_resource(res)
+    }
+
+    pub fn acquire_or_renew_lease(self, mut lease: K8sLease) -> Result[K8sLease, K8sError] {
+        if lease.namespace == "" { lease.namespace = self.config.default_namespace }
+        let body = try lease.to_manifest_json()
+        let res = if lease.resource_version == "" {
+            try self.create_resource(Gvr.leases(), Some(lease.namespace), body, false)
+        } else {
+            try self.replace(Gvr.leases(), Some(lease.namespace), lease.name, body, false)
+        }
+        defer res.destroy()
+        return K8sLease.from_resource(res)
+    }
+}
+
+fn k8s_parse_scale(raw: String) -> Result[K8sScale, K8sError] {
+    if !json_valid(raw) { return Err(K8sError.Protocol("invalid Scale JSON")) }
+    let name = (json_get_string(raw, "/metadata/name") catch |e| { return Err(K8sError.Json(e)) }) orelse ""
+    let ns = (json_get_string(raw, "/metadata/namespace") catch |e| { return Err(K8sError.Json(e)) }) orelse ""
+    let rv = (json_get_string(raw, "/metadata/resourceVersion") catch |e| { return Err(K8sError.Json(e)) }) orelse ""
+    let spec_rep = (json_get_i64(raw, "/spec/replicas") catch |e| { return Err(K8sError.Json(e)) }) orelse 0
+    let st_rep = (json_get_i64(raw, "/status/replicas") catch |e| { return Err(K8sError.Json(e)) }) orelse 0
+    let sel = (json_get_string(raw, "/status/selector") catch |e| { return Err(K8sError.Json(e)) }) orelse ""
+    return Ok(K8sScale {
+        name: name,
+        namespace: ns,
+        resource_version: rv,
+        spec_replicas: spec_rep,
+        status_replicas: st_rep,
+        status_selector: sel,
+    })
+}
+
+fn k8s_parse_table_inner(raw: String, cols: Vec[K8sTableColumn], rows: Vec[K8sTableRow]) -> Result[String, K8sError] {
+    let rv = (try k8s_json_str(raw, "/metadata/resourceVersion")) orelse ""
+    if let Some(cols_raw) = try k8s_json_raw(raw, "/columnDefinitions") {
+        let slices = Vec[String].create()
+        defer slices.destroy()
+        try k8s_split_json_array(cols_raw, slices)
+        for i in 0..slices.len() {
+            let item = slices.iter_get(i)
+            let name = (try k8s_json_str(item, "/name")) orelse ""
+            let ctype = (try k8s_json_str(item, "/type")) orelse ""
+            let fmt = (try k8s_json_str(item, "/format")) orelse ""
+            let prio = (try k8s_json_int(item, "/priority")) orelse 0
+            cols.push(K8sTableColumn { name: name, col_type: ctype, format: fmt, priority: prio })
+        }
+    }
+    if let Some(rows_raw) = try k8s_json_raw(raw, "/rows") {
+        let slices = Vec[String].create()
+        defer slices.destroy()
+        try k8s_split_json_array(rows_raw, slices)
+        for i in 0..slices.len() {
+            let row_json = slices.iter_get(i)
+            let cells = Vec[String].create()
+            let opt_cells = k8s_json_raw(row_json, "/cells") catch |e| {
+                cells.destroy()
+                return Err(e)
+            }
+            if let Some(cells_raw) = opt_cells {
+                let cell_slices = Vec[String].create()
+                defer cell_slices.destroy()
+                k8s_split_json_array(cells_raw, cell_slices) catch |e| {
+                    cells.destroy()
+                    return Err(e)
+                }
+                for c in 0..cell_slices.len() {
+                    let raw_cell = cell_slices.iter_get(c)
+                    let cur = JsonCursor.create(raw_cell)
+                    if let Ok(s) = cur.read_string() {
+                        cells.push(s)
+                    } else {
+                        cells.push(raw_cell)
+                    }
+                }
+            }
+            let obj_raw = json_get_raw(row_json, "/object") catch |_| { None }
+            rows.push(K8sTableRow { cells: cells, raw_object: obj_raw })
+        }
+    }
+    return Ok(rv)
+}
+
+fn k8s_parse_table(raw: String) -> Result[K8sTable, K8sError] {
+    if !json_valid(raw) { return Err(K8sError.Protocol("invalid Table JSON")) }
+    let cols = Vec[K8sTableColumn].create()
+    let rows = Vec[K8sTableRow].create()
+    let rv = k8s_parse_table_inner(raw, cols, rows) catch |e| {
+        for j in 0..rows.len() { rows.iter_get(j).destroy() }
+        cols.destroy()
+        rows.destroy()
+        return Err(e)
+    }
+    return Ok(K8sTable { resource_version: rv, columns: cols, rows: rows })
+}
