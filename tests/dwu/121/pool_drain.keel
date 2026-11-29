@@ -251,11 +251,13 @@ fn test_stale_lease_after_destroy(mgr: TaskMgr) -> void {
     let held = pool.acquire_channel_with_confirms(deadline()) catch |_| {
         return fail[void]("hold stale lease")
     }
-    let stale = AmqpPool.from_task_arg(pool.task_arg()) orelse {
+    let token = pool.task_arg()
+    let stale = AmqpPool.from_task_arg(token) orelse {
         return fail[void]("copy pool handle before destruction")
     }
     pool.close() catch |_| { fail[void]("close before stale lease") }
     pool.destroy() catch |_| { fail[void]("destroy before stale lease") }
+    assert_msg(AmqpPool.from_task_arg(token) == None, "retired task token cannot read freed state")
     assert_msg(!held.is_open(), "stale lease reports closed after pool destruction")
     match held.release() {
         Ok(_) => { fail[void]("stale release unexpectedly succeeded") },

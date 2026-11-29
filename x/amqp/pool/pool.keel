@@ -14,7 +14,8 @@ import std.tls.{TlsClientConfig, TlsErr, TlsStream}
 import x.amqp.confirms.{ConfirmError, ConfirmOutcome, ConfirmTracker, PublishConfirmation, ReturnedPublish}
 import x.amqp.tls.{AmqpEndpoint, AmqpTlsConfig, AmqpTlsError, AmqpTlsFrame, amqp_select_tls}
 
-extern "c" fn keel_atomic_i64_fetch_add(address: usize, delta: i64, order: i32) -> i64
+extern "c" fn keel_borrow_read_begin(address: usize) -> bool
+extern "c" fn keel_borrow_read_end(address: usize) -> void
 
 extern "c" fn keel_bytes_valid_text(handle: i64) -> i32
 extern "c" fn keel_bytes_borrow_cstr(handle: i64, start: i64) -> String
@@ -67,7 +68,6 @@ struct PoolPollFd {
     revents: i16,
 }
 
-const POOL_ACQ_REL_ORDER: i32 = 3
 const NO_INDEX: i64 = -1
 const I64_MAX: i64 = 9223372036854775807
 const CHANNEL_CLASS: u16 = 20
@@ -847,17 +847,24 @@ fn pool_state_store(reference: ArenaRef[AmqpPoolState], state: AmqpPoolState) ->
 }
 
 impl AmqpPool {
-    // The arena borrow protects admission against destroy. The registered
-    // user count keeps the pool alive across mutex waits and transport I/O.
+    // The arena borrow excludes destruction while registering a user. The
+    // pool gate then protects the count across waits and transport I/O.
     fn enter(self) -> bool {
         if !self.identity.try_borrow_read() { return false }
         defer self.identity.end_borrow_read()
-        let _ = unsafe { keel_atomic_i64_fetch_add(self.identity.address(), 1, POOL_ACQ_REL_ORDER) }
+        self.count_user(1)
         return true
     }
 
-    fn leave(self) -> void {
-        let _ = unsafe { keel_atomic_i64_fetch_add(self.identity.address(), -1, POOL_ACQ_REL_ORDER) }
+    fn leave(self) -> void { self.count_user(-1) }
+
+    fn count_user(self, delta: i64) -> void {
+        let gate = self.mutex()
+        gate.lock()
+        defer gate.unlock()
+        let address = self.identity.address() as i64
+        let users = unsafe { ptr_load[i64](address, 0) }
+        unsafe { ptr_store[i64](address, 0, users + delta) }
     }
 
     fn mutex(self) -> CoMutex {
@@ -1253,10 +1260,17 @@ impl AmqpPool {
 
     // Stable task token for a non-owning pool handle. The owner keeps the
     // pool alive until every task using the token has joined.
-    pub fn task_arg(self) -> i64 { return self.share }
+    pub fn task_arg(self) -> i64 {
+        if !self.enter() { return 0 }
+        defer self.leave()
+        return self.share
+    }
 
     pub fn from_task_arg(token: i64) -> Option[AmqpPool] {
         if token <= 0 { return None }
+        let address = token as usize
+        if !unsafe { keel_borrow_read_begin(address) } { return None }
+        defer { unsafe { keel_borrow_read_end(address) } }
         let pool = unsafe { ptr_load[AmqpPool](token, 0) }
         if !pool.enter() { return None }
         defer pool.leave()
@@ -2077,6 +2091,8 @@ impl AmqpPool {
     pub fn with_connection[R](self, deadline_ns: i64,
         use_connection: fn(ConnectionLease) -> R,
     ) -> Result[R, AmqpPoolError] {
+        if !self.enter() { return Err(AmqpPoolError.Closed) }
+        defer self.leave()
         let lease = try self.acquire_connection(deadline_ns)
         defer { lease.release() catch |_| {} }
         return Ok(use_connection(lease))
@@ -2085,6 +2101,8 @@ impl AmqpPool {
     pub fn with_channel[R](self, deadline_ns: i64,
         use_channel: fn(ChannelLease) -> R,
     ) -> Result[R, AmqpPoolError] {
+        if !self.enter() { return Err(AmqpPoolError.Closed) }
+        defer self.leave()
         let lease = try self.acquire_channel(deadline_ns)
         defer { lease.release() catch |_| {} }
         return Ok(use_channel(lease))
@@ -2093,6 +2111,8 @@ impl AmqpPool {
     pub fn with_confirm_channel[R](self, deadline_ns: i64,
         use_channel: fn(ChannelLease) -> R,
     ) -> Result[R, AmqpPoolError] {
+        if !self.enter() { return Err(AmqpPoolError.Closed) }
+        defer self.leave()
         let lease = try self.acquire_channel_with_confirms(deadline_ns)
         defer { lease.release() catch |_| {} }
         return Ok(use_channel(lease))
@@ -3056,10 +3076,10 @@ impl AmqpPool {
             return Ok(void)
         }
         defer identity.end_borrow_write()
-        if unsafe { keel_atomic_i64_fetch_add(identity.address(), 0, POOL_ACQ_REL_ORDER) } != 0 {
-            return Err(AmqpPoolError.Busy)
-        }
-        let state = pool_state_load(self.state)
+        let state = self.lock()
+        let users = unsafe { ptr_load[i64](identity.address() as i64, 0) }
+        self.unlock()
+        if users != 0 { return Err(AmqpPoolError.Busy) }
         for slot in 0..state.conns.len() {
             if let Some(reference) = state.conns.index_get(slot).runtime {
                 let runtime = conn_runtime_load(reference)
