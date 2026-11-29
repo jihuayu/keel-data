@@ -3,7 +3,7 @@ package main
 import std.bytes.{Bytes}
 import std.resilience.{RetryPolicy}
 import std.task.{monotonic_now_ns}
-import x.blob.{BlobErr, BlobOperator, BlobPolicy, BlobPolicyConfig, ChaosBlob, ChaosConfig, MemBlob}
+import x.blob.{BlobErr, BlobOperator, BlobPolicy, BlobPolicyConfig, ChaosBlob, ChaosConfig, MemBlob, PutOpts}
 
 fn hedge_policy() -> void {
     let mem = MemBlob.create()
@@ -149,11 +149,72 @@ fn snapshot_retries() -> void {
     snapshot_retry(false, true) catch |_| { assert_msg(false, "slice snapshot retry exhaustion") }
 }
 
+fn open_retry(writer: bool) -> Result[void, BlobErr] {
+    let mem = MemBlob.create()
+    defer mem.destroy()
+    let data = Bytes.owned_from_str("abc") catch |_| { return Err(BlobErr.Corrupt) }
+    defer data.destroy()
+    let _ = try mem.put("object", data)
+    let mut faults = ChaosConfig.create(2)
+    faults.rate_limit_per_million = 500000
+    let chaos = ChaosBlob.create(mem, faults)
+    defer chaos.destroy()
+    let mut config = BlobPolicyConfig.create()
+    config.burst = 2
+    config.retry = RetryPolicy.create(2, 1, 1)
+    let policy = BlobPolicy.create(chaos, config)
+    defer policy.destroy()
+
+    // The first backend open is rate limited. The second succeeds, using
+    // the last token. Both returned handles still enforce policy admission.
+    if writer {
+        using let mut upload = try policy.open_multipart_writer_with("new", "", PutOpts.create_only(""))
+        match upload.write_part(data) {
+            Err(BlobErr.RateLimited) => {},
+            _ => assert_msg(false, "opened writer must enforce admission"),
+        }
+    } else {
+        using let mut reader = try policy.get_reader_bounded("object", 3)
+        assert_eq(reader.size(), 3)
+        let dst: []mut u8 = [0]
+        match reader.read(dst) {
+            Err(BlobErr.RateLimited) => {},
+            _ => assert_msg(false, "opened reader must enforce admission"),
+        }
+    }
+    let before = policy.stats()
+    assert_eq(before.admitted, 2)
+    if writer {
+        match policy.open_multipart_writer_with("new", "", PutOpts.create_only("")) {
+            Err(BlobErr.RateLimited) => {},
+            _ => assert_msg(false, "writer open must exhaust admission retries"),
+        }
+    } else {
+        match policy.get_reader_bounded("object", 3) {
+            Err(BlobErr.RateLimited) => {},
+            _ => assert_msg(false, "reader open must exhaust admission retries"),
+        }
+    }
+    let after = policy.stats()
+    assert_eq(after.admitted, 2)
+    assert_eq(after.throttled - before.throttled, 2)
+    assert_eq(after.retries - before.retries, 1)
+    assert_eq(after.active, 0)
+    assert_eq(mem.object_count(), 1)
+    return Ok(void)
+}
+
+fn open_retries() -> void {
+    open_retry(false) catch |_| { assert_msg(false, "reader open retry") }
+    open_retry(true) catch |_| { assert_msg(false, "multipart open retry") }
+}
+
 fn main() -> void {
     hedge_policy()
     retry_and_rate_policy()
     bandwidth_policy()
     snapshot_retries()
+    open_retries()
 }
 
 test "tail-cut hedged read" { hedge_policy() }
@@ -161,3 +222,4 @@ test "bounded retries and token bucket" { retry_and_rate_policy() }
 
 test "byte bandwidth admission" { bandwidth_policy() }
 test "short snapshot transfers use the retry budget" { snapshot_retries() }
+test "reader and multipart opens use the retry budget" { open_retries() }

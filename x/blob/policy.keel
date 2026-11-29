@@ -230,11 +230,12 @@ fn blob_policy_once[T](self: BlobPolicy, bytes: i64, op: fn() -> Result[T, BlobE
 fn blob_policy_run[T](self: BlobPolicy, bytes: i64, read: bool, op: fn() -> Result[T, BlobErr]) -> Result[T, BlobErr] {
     let mut attempt = 0
     while true {
-        match blob_policy_once[T](self, bytes, op) {
-            Ok(value) => { return Ok(value) },
-            Err(error) => try blob_policy_retry(self, error, attempt, read),
+        let value = blob_policy_once[T](self, bytes, op) catch |error| {
+            try blob_policy_retry(self, error, attempt, read)
+            attempt += 1
+            continue
         }
-        attempt += 1
+        return Ok(move value)
     }
     return Err(BlobErr.Corrupt)
 }
@@ -513,9 +514,8 @@ impl BlobOperator for BlobPolicy {
     }
 
     pub fn get_reader_bounded(self, key: String, max_bytes: i64) -> Result[BlobReader, BlobErr] {
-        try blob_policy_admit(self, 0)
-        defer blob_policy_release(self)
-        using let mut reader = try self.inner.get_reader_bounded(key, max_bytes)
+        using let mut reader = try blob_policy_run[BlobReader](self, 0, true,
+            || self.inner.get_reader_bounded(key, max_bytes))
         reader.apply_policy(self)
         return Ok(move reader)
     }
@@ -545,9 +545,8 @@ impl BlobOperator for BlobPolicy {
            (opts.if_match_etag != None && !capability.write_if_match) {
             return Err(BlobErr.UnsupportedCapability)
         }
-        try blob_policy_admit(self, 0)
-        defer blob_policy_release(self)
-        using let mut writer = try self.inner.open_multipart_writer_with(key, content_type, opts)
+        using let mut writer = try blob_policy_run[MultipartWriter](self, 0, false,
+            || self.inner.open_multipart_writer_with(key, content_type, opts))
         writer.apply_policy(self)
         return Ok(move writer)
     }
