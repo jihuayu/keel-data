@@ -287,7 +287,18 @@ fn wire_validate_request(request: RangeRequest) -> Result[void, RangeError] {
     if wire_has_newline(request.etag) {
         return Err(RangeError.Invalid("invalid object ETag"))
     }
+    match request.spec {
+        RangeSpec.Bounded(start, end) => {
+            if end - start >= 9223372036854775807 {
+                return Err(RangeError.Invalid("bounded range length overflows i64"))
+            }
+        },
+        _ => {},
+    }
     let expected = request.spec.expected_len(request.total_length)
+    if expected < -1 {
+        return Err(RangeError.Invalid("range length overflows i64"))
+    }
     if expected > request.max_bytes {
         return Err(RangeError.Invalid("requested range exceeds max_bytes"))
     }
