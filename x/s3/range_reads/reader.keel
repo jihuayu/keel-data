@@ -305,6 +305,13 @@ impl RangeReader {
     }
 
     fn release_current(mut self) -> void {
+        // The fetch cursor advances by the whole chunk, but the public
+        // position tracks bytes delivered to the caller. Rewind the cursor
+        // before dropping unread bytes so position() stays resumable.
+        let unread = self.buffered()
+        if unread > 0 {
+            self.position -= unread
+        }
         if self.current != None {
             self.released_buffers += 1
         }

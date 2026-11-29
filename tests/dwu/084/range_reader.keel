@@ -113,6 +113,8 @@ fn request_count(mode: i64) -> i64 {
         3
     } else if mode == 2 || mode == 3 {
         2 + (if has_head(mode) { 1 } else { 0 })
+    } else if mode == 12 {
+        2
     } else if mode == 7 || mode == 8 || mode == 9 {
         2
     } else {
@@ -629,6 +631,7 @@ fn test_cancel(port: i64) -> Result[void, RangeError] {
     defer out.destroy()
     require((try reader.read_into(out, 2)) == 2, "cancel first read")
     require(reader.stats().buffered == 2, "cancel retained buffer")
+    require(reader.position() == 2, "cancel position before release")
     token.cancel()
     match reader.read_into(out, 2) {
         Ok(_) => { return Err(RangeError.Invalid("canceled reader advanced")) },
@@ -639,8 +642,28 @@ fn test_cancel(port: i64) -> Result[void, RangeError] {
     require(stats.canceled && stats.state == RangeState.Canceled && stats.buffered == 0,
         "cancel reader state",
     )
+    require(reader.position() == 2 && stats.position == 2, "cancel preserved position")
     require(stats.active_transfers == 0 && stats.transfers_started == 1 &&
         stats.transfers_closed == 1 && stats.released_buffers >= 1, "cancel reader cleanup")
+
+    let mut closed_reader = try RangeReader.open_known(
+        client,
+        "bucket",
+        "dir/object",
+        10,
+        "\"pin\"",
+        config,
+        None,
+    )
+    defer closed_reader.destroy()
+    let closed_out = Bytes.owned_with_capacity(0) catch |e| { return Err(RangeError.Bytes(e)) }
+    defer closed_out.destroy()
+    require((try closed_reader.read_into(closed_out, 2)) == 2, "close first read")
+    require(closed_reader.position() == 2, "close position before release")
+    closed_reader.close()
+    let closed_stats = closed_reader.stats()
+    require(closed_reader.position() == 2 && closed_stats.position == 2 &&
+        closed_stats.closed && closed_stats.buffered == 0, "close preserved position")
     return Ok(void)
 }
 
