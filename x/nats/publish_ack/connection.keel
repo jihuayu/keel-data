@@ -509,12 +509,18 @@ impl JsConnection {
         scope.destroy()
         let read = result.first() orelse {
             self.release(false)
+            if deadline_ns != 0 && monotonic_now_ns() >= deadline_ns {
+                return Err(PubAckError.TimedOut)
+            }
             return Err(PubAckError.Closed)
         }
         self.tls = Some(read.stream)
         let chunk = read.chunk catch |error| {
             self.release(false)
             if error == TlsErr.TimedOut { return Err(PubAckError.TimedOut) }
+            if error == TlsErr.Canceled && monotonic_now_ns() >= deadline_ns {
+                return Err(PubAckError.TimedOut)
+            }
             return Err(js_tls_read_error(error))
         }
         return Ok(chunk)

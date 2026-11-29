@@ -65,7 +65,12 @@ fn js_read_pub_ack(cursor: JsonCursor) -> Result[JsPubAck, JsonDecodeErr] {
         } else if key == "seq" {
             seq = Some(try cursor.read_i64())
         } else if key == "domain" {
-            domain = Some(try cursor.read_string())
+            if cursor.is_null() {
+                try cursor.read_null()
+                domain = None
+            } else {
+                domain = Some(try cursor.read_string())
+            }
         } else if key == "duplicate" {
             duplicate = Some(try cursor.read_bool())
         } else if key == "error" {

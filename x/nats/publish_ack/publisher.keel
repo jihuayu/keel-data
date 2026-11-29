@@ -106,7 +106,9 @@ impl JetStreamPublisher {
         if let Some(error) = self.tracker.failure() { return Err(error) }
         try js_check_deadline(deadline_ns)
         let message = self.connection.next_ack(deadline_ns) catch |error| {
-            if error == PubAckError.TimedOut { return Err(error) }
+            if error == PubAckError.TimedOut && self.connection.is_open() {
+                return Err(error)
+            }
             self.fail(error)
             return Err(error)
         }
@@ -171,7 +173,9 @@ impl JetStreamPublisher {
     ) -> Result[Vec[TrackedPubAck], PubAckError] {
         while self.tracker.inflight() > 0 {
             self.poll(deadline_ns) catch |error| {
-                if self.tracker.inflight() > 0 { return Err(error) }
+                if self.tracker.inflight() > 0 || self.tracker.failure() != None {
+                    return Err(error)
+                }
             }
         }
         return self.tracker.take_all()
