@@ -10,6 +10,7 @@ import types
 import std.bytes.{Bytes, ByteBuffer}
 import std.crypto.{sha256_hex}
 import std.fmt.{fmt_i64}
+import std.mem.{__alloc_state, __free_state}
 import std.net.{NetErr, TcpStream}
 import std.sync.{Completion, Mutex, SyncErr}
 import std.task.{SpawnErr, TaskMgr, TaskScope, monotonic_now_ns}
@@ -23,6 +24,38 @@ import x.s3.{S3Client, stream_client_tls}
 
 const WIRE_TIMEOUT_NS: i64 = 30000000000
 const WIRE_CANCEL_CHECK_NS: i64 = 10000000
+
+// Native ABI in rt_core.h. The runtime links this storage into the worker's
+// cleanup chain for the duration of the operation.
+const KEEL_SCOPED_SLOT_NET_EGRESS: i32 = 1
+
+@repr(.c)
+struct WireScopedSlot {
+    cleanup_previous: usize,
+    cleanup_callback: usize,
+    cleanup_context: usize,
+    cleanup_kind: u32,
+    cleanup_armed: u32,
+    id: i32,
+    value: usize,
+    dispose: usize,
+}
+
+extern "c" fn keel_scoped_slot_current(id: i32) -> usize
+extern "c" fn keel_scoped_slot_push(slot: i64, id: i32, value: usize, dispose: usize) -> void
+extern "c" fn keel_scoped_slot_pop(slot: i64) -> void
+// keel_attenuation_cap_t is passed as a single u64 ABI word.
+extern "c" fn keel_cap_current() -> u64
+extern "c" fn keel_cap_push_attenuated(cap: u64) -> u64
+extern "c" fn keel_cap_pop(previous: u64) -> void
+
+fn wire_bind_egress(policy: usize) -> i64 {
+    if policy == 0 { return 0 }
+    let slot = __alloc_state(sizeof[WireScopedSlot]())
+    assert_msg(slot != 0, "cannot allocate range egress binding")
+    unsafe { keel_scoped_slot_push(slot, KEEL_SCOPED_SLOT_NET_EGRESS, policy, 0) }
+    return slot
+}
 
 // A stream_io token is a shared flag. Bridge it to the child scope without
 // putting a short deadline on any of the child's socket operations.
@@ -70,10 +103,23 @@ fn wire_run[T](https: bool, cancel: Option[CancelToken],
     defer done.destroy()
     let manager = TaskMgr.isolated(1, 1)
     defer manager.destroy()
+    let policy = unsafe { keel_scoped_slot_current(KEEL_SCOPED_SLOT_NET_EGRESS) }
+    let capabilities = unsafe { keel_cap_current() }
     // TCP connect (including DNS), TCP I/O, and TLS all inherit this deadline.
     let scope = TaskScope.create(manager, deadline)
     defer scope.destroy()
     scope.spawn(move || {
+        let previous = unsafe { keel_cap_push_attenuated(capabilities) }
+        defer { unsafe { keel_cap_pop(previous) } }
+        // The policy and its outer scopes are read-only. Joining the worker
+        // keeps the caller's policy live until the borrowed binding is removed.
+        let slot = wire_bind_egress(policy)
+        defer {
+            if slot != 0 {
+                unsafe { keel_scoped_slot_pop(slot) }
+                __free_state(slot)
+            }
+        }
         match operation() {
             Ok(value) => { result.set(WireOutcome.Value(value)) },
             Err(e) => { result.set(WireOutcome.Failure(e)) },
