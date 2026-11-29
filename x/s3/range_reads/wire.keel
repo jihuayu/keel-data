@@ -42,7 +42,7 @@ struct WireScopedSlot {
 }
 
 extern "c" fn keel_scoped_slot_current(id: i32) -> usize
-extern "c" fn keel_scoped_slot_push(slot: i64, id: i32, value: usize, dispose: usize) -> void
+extern "c" fn keel_scoped_slot_push(slot: i64, id: i32, value: usize, dispose: fn(i64) -> void) -> void
 extern "c" fn keel_scoped_slot_pop(slot: i64) -> void
 // keel_attenuation_cap_t is passed as a single u64 ABI word.
 extern "c" fn keel_cap_current() -> u64
@@ -53,7 +53,7 @@ fn wire_bind_egress(policy: usize) -> i64 {
     if policy == 0 { return 0 }
     let slot = __alloc_state(sizeof[WireScopedSlot]())
     assert_msg(slot != 0, "cannot allocate range egress binding")
-    unsafe { keel_scoped_slot_push(slot, KEEL_SCOPED_SLOT_NET_EGRESS, policy, 0) }
+    unsafe { keel_scoped_slot_push(slot, KEEL_SCOPED_SLOT_NET_EGRESS, policy, __free_state) }
     return slot
 }
 
@@ -110,17 +110,16 @@ fn wire_run[T](https: bool, cancel: Option[CancelToken],
     defer scope.destroy()
     scope.spawn(move || {
         let previous = unsafe { keel_cap_push_attenuated(capabilities) }
-        defer { unsafe { keel_cap_pop(previous) } }
         // The policy and its outer scopes are read-only. Joining the worker
         // keeps the caller's policy live until the borrowed binding is removed.
         let slot = wire_bind_egress(policy)
-        defer {
-            if slot != 0 {
-                unsafe { keel_scoped_slot_pop(slot) }
-                __free_state(slot)
-            }
-        }
-        match operation() {
+        let outcome = operation()
+        // Pop after the operation's defers have run. A defer here could
+        // remove the cleanup mark it is unwinding to. The native slot
+        // disposers also release storage on trap unwind.
+        if slot != 0 { unsafe { keel_scoped_slot_pop(slot) } }
+        unsafe { keel_cap_pop(previous) }
+        match outcome {
             Ok(value) => { result.set(WireOutcome.Value(value)) },
             Err(e) => { result.set(WireOutcome.Failure(e)) },
         }
