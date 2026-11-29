@@ -19,6 +19,10 @@ const MALFORMED_CLOSE: i64 = 3
 const WRONG_CHANNEL: i64 = 4
 const CONNECTION_CLOSE: i64 = 5
 const DISCONNECT: i64 = 6
+const STALL_DECLARE: i64 = 7
+const STALL_CLOSE: i64 = 8
+const STALL_CLIENT_DECLARE: i64 = 9
+const STALL_CLIENT_CLOSE: i64 = 10
 
 const HEARTBEAT: String = "08000000000000ce"
 const CHANNEL_CLOSE: String = "0100070000000b0014002800c80000000000ce"
@@ -167,7 +171,54 @@ fn broker_failure(stream: TlsStream, mode: i64) -> void {
     stream.abort()
 }
 
+fn broker_stall(stream: TlsStream, closing: bool) -> void {
+    if closing {
+        expect_bytes(stream, CHANNEL_CLOSE, "Channel.Close before stalled reply")
+    } else {
+        expect_bytes(stream, PASSIVE_MISSING, "Declare before stalled reply")
+    }
+    match stream.recv_owned_bytes(1) {
+        Ok(data) => {
+            defer data.destroy()
+            assert_msg(data.is_empty(), "stalled client did not close its TLS stream")
+        },
+        Err(TlsErr.IoFailed) => {},
+        Err(_) => { fail[void]("stalled client closed with an unexpected TLS error") },
+    }
+    stream.abort()
+}
+
+fn stall_client(mode: i64, ready: Channel) -> void {
+    let mut session = dial_with_timeout(ready, 500)
+    defer session.destroy()
+    must(session.channel_open(7), "open exchange channel before stalled reply")
+    let started = monotonic_now_ns()
+    if mode == STALL_CLIENT_DECLARE {
+        let mut opts = ExchangeDeclareOpts.create()
+        opts.passive = true
+        match session.declare("missing", ExchangeType.Topic, opts) {
+            Err(AmqpTlsError.Tls(TlsErr.TimedOut)) => {},
+            _ => { fail[void]("stalled Declare did not time out") },
+        }
+    } else {
+        match session.channel_close() {
+            Err(AmqpTlsError.Tls(TlsErr.TimedOut)) => {},
+            _ => { fail[void]("stalled Channel.Close did not time out") },
+        }
+    }
+    let elapsed = monotonic_now_ns() - started
+    assert_msg(elapsed >= 400000000 && elapsed < 3000000000,
+        "exchange operation timeout bounded the stalled reply")
+    assert_msg(!session.is_open() && session.channel_id() == None,
+        "timed-out reply released the transport and channel")
+}
+
 fn keel_vthread_entry(mode: i64, arg: i64) -> void {
+    if mode == STALL_CLIENT_DECLARE || mode == STALL_CLIENT_CLOSE {
+        let ready = Channel.from_task_arg(arg) orelse { return fail[void]("borrow broker port channel") }
+        stall_client(mode, ready)
+        return
+    }
     let ready = Channel.from_task_arg(arg) orelse { return fail[void]("borrow broker port channel") }
     let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| { return fail[void]("bind loopback broker") }
     defer listener.close()
@@ -182,6 +233,8 @@ fn keel_vthread_entry(mode: i64, arg: i64) -> void {
     if mode == ADMIN {
         broker_admin(stream)
         stream.close() catch |_| { fail[void]("broker TLS shutdown") }
+    } else if mode == STALL_DECLARE || mode == STALL_CLOSE {
+        broker_stall(stream, mode == STALL_CLOSE)
     } else {
         broker_failure(stream, mode)
     }
@@ -199,6 +252,16 @@ fn dial(ready: Channel) -> ExchangeSession {
         .with_deadline_ns((monotonic_now_ns() + 10000000000) as u64)
     let url = "amqps://alice:p%40ss@127.0.0.1:" ++ fmt_i64(port) ++ "/%2Fprod"
     return ExchangeSession.connect(url, Some(config)) catch |_| { return fail[ExchangeSession]("connect exchange session") }
+}
+
+fn dial_with_timeout(ready: Channel, timeout_ms: i64) -> ExchangeSession {
+    let port = ready.recv() catch |_| { return fail[ExchangeSession]("read broker port") }
+    let config = AmqpTlsConfig.create(CERTS ++ "ca.pem")
+        .with_deadline_ns((monotonic_now_ns() + 10000000000) as u64)
+    let url = "amqps://alice:p%40ss@127.0.0.1:" ++ fmt_i64(port) ++ "/%2Fprod"
+    return ExchangeSession.connect_with_timeout(url, Some(config), timeout_ms) catch |_| {
+        return fail[ExchangeSession]("connect bounded exchange session")
+    }
 }
 
 fn must(result: Result[void, AmqpTlsError], label: String) -> void {
@@ -336,6 +399,28 @@ fn exercise_failure(mgr: TaskMgr, ready: Channel, mode: i64) -> void {
     assert_msg(scope.join() == 0, "broker observed failure cleanup")
 }
 
+fn exercise_stall(mgr: TaskMgr, ready: Channel, mode: i64) -> void {
+    let broker = launch(mgr, ready, mode)
+    defer broker.destroy()
+    let clients = TaskMgr.isolated(1, 1)
+    defer clients.destroy()
+    let client = TaskScope.create(clients, monotonic_now_ns() + 10000000000)
+    let client_mode = if mode == STALL_DECLARE { STALL_CLIENT_DECLARE } else { STALL_CLIENT_CLOSE }
+    client.spawn(client_mode, ready.task_arg()) catch |_| { fail[void]("spawn stalled exchange client") }
+    let client_status = client.join()
+    client.destroy()
+    assert_msg(client_status == 0, "stalled exchange client failed")
+    assert_msg(broker.join() == 0, "stalled broker observed client cleanup")
+}
+
+fn exercise_stall_without_task(mgr: TaskMgr, ready: Channel, mode: i64) -> void {
+    let broker = launch(mgr, ready, mode)
+    defer broker.destroy()
+    let client_mode = if mode == STALL_DECLARE { STALL_CLIENT_DECLARE } else { STALL_CLIENT_CLOSE }
+    stall_client(client_mode, ready)
+    assert_msg(broker.join() == 0, "stalled broker observed synchronous client cleanup")
+}
+
 fn main() -> i64 {
     assert_msg(backend_available(), "OpenSSL 3 backend available for the mock broker")
     let ready = Channel.create(1)
@@ -343,6 +428,10 @@ fn main() -> i64 {
     let mgr = TaskMgr.isolated(1, 1)
     defer mgr.destroy()
     exercise_admin(mgr, ready)
+    exercise_stall(mgr, ready, STALL_DECLARE)
+    exercise_stall(mgr, ready, STALL_CLOSE)
+    exercise_stall_without_task(mgr, ready, STALL_DECLARE)
+    exercise_stall_without_task(mgr, ready, STALL_CLOSE)
     for mode in MALFORMED_OK..(DISCONNECT + 1) { exercise_failure(mgr, ready, mode) }
     println("AMQP exchange session PASS")
     return 0

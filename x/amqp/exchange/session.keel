@@ -3,27 +3,170 @@
 package x.amqp.exchange
 
 import std.bytes.{ByteBuffer}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns, with_cancel_shield, worker_index}
+import std.tls.{TlsErr}
 import x.amqp.tls.{AmqpTlsConfig, AmqpTlsError, AmqpTlsFrame, AmqpTlsSession}
 
-// Owns one AMQPS connection and at most one channel. Serialize calls on one
-// mutable owner. Call channel_open again after a broker closes the channel.
-pub struct ExchangeSession {
+// Bound each exchange operation, including replies and acknowledgements.
+pub const EXCHANGE_OPERATION_TIMEOUT_MS: i64 = 30000
+
+struct ExchangeSessionState {
     tls: AmqpTlsSession,
     channel: Option[u16],
 }
 
-impl ExchangeSession {
-    pub fn connect(url: String, config: Option[AmqpTlsConfig]) -> Result[ExchangeSession, AmqpTlsError] {
-        let tls = try AmqpTlsSession.connect(url, config)
-        return Ok(ExchangeSession { tls: tls, channel: None })
+struct ExchangeOutcome[T] {
+    result: Result[T, AmqpTlsError],
+}
+
+struct ExchangeSlot[T] {
+    storage: ByteBuffer,
+}
+
+impl[T] ExchangeSlot[T] {
+    fn create(value: T) -> Result[ExchangeSlot[T], AmqpTlsError] {
+        let slot = ExchangeSlot[T] { storage: try exchange_buffer(sizeof[T]()) }
+        slot.set(value)
+        return Ok(slot)
     }
 
-    pub fn is_open(self) -> bool { return self.tls.is_open() }
-    pub fn channel_id(self) -> Option[u16] { return self.channel }
-    pub fn heartbeat_secs(self) -> u16 { return self.tls.heartbeat_secs() }
+    fn get(self) -> T {
+        let address = unsafe { self.storage.as_mut_ptr() as *mut T }
+        return unsafe { *address }
+    }
 
-    pub fn channel_open(mut self, channel: u16) -> Result[void, AmqpTlsError] {
-        if !self.is_open() { return Err(AmqpTlsError.Closed) }
+    fn set(self, value: T) -> void {
+        let address = unsafe { self.storage.as_mut_ptr() as *mut T }
+        unsafe { *address = value }
+    }
+
+    fn destroy(self) -> void { self.storage.destroy() }
+}
+
+// Keep mutable state at a stable address so an operation closure cannot copy
+// the session and leave the caller's channel state stale.
+pub struct ExchangeSession {
+    state: ByteBuffer,
+    operation_timeout_ms: i64,
+}
+
+impl ExchangeSession {
+    pub fn connect(url: String, config: Option[AmqpTlsConfig]) -> Result[ExchangeSession, AmqpTlsError] {
+        return ExchangeSession.connect_with_timeout(url, config, EXCHANGE_OPERATION_TIMEOUT_MS)
+    }
+
+    // The timeout bounds every post-connect exchange operation.
+    pub fn connect_with_timeout(url: String, config: Option[AmqpTlsConfig],
+        timeout_ms: i64,
+    ) -> Result[ExchangeSession, AmqpTlsError] {
+        if timeout_ms < 1 || timeout_ms > 2147483647 {
+            return Err(AmqpTlsError.Invalid("invalid AMQP exchange operation timeout"))
+        }
+        let state = try exchange_buffer(sizeof[ExchangeSessionState]())
+        let tls = AmqpTlsSession.connect(url, config) catch |e| {
+            state.destroy()
+            return Err(e)
+        }
+        exchange_state_store(state, ExchangeSessionState { tls: tls, channel: None })
+        return Ok(ExchangeSession { state: state, operation_timeout_ms: timeout_ms })
+    }
+
+    pub fn is_open(self) -> bool {
+        let state = exchange_state_load(self.state)
+        return state.tls.is_open()
+    }
+
+    pub fn channel_id(self) -> Option[u16] {
+        let state = exchange_state_load(self.state)
+        return state.channel
+    }
+
+    pub fn heartbeat_secs(self) -> u16 {
+        let state = exchange_state_load(self.state)
+        return state.tls.heartbeat_secs()
+    }
+
+    pub fn channel_open(self, channel: u16) -> Result[void, AmqpTlsError] {
+        let slot = self.state
+        return exchange_operation(self.operation_timeout_ms, || {
+            let mut state = exchange_state_load(slot)
+            defer { exchange_state_store(slot, state) }
+            return state.channel_open(channel)
+        })
+    }
+
+    pub fn channel_close(self) -> Result[void, AmqpTlsError] {
+        let slot = self.state
+        return exchange_operation(self.operation_timeout_ms, || {
+            let mut state = exchange_state_load(slot)
+            defer { exchange_state_store(slot, state) }
+            return state.channel_close()
+        })
+    }
+
+    pub fn close(self) -> Result[void, AmqpTlsError] {
+        let slot = self.state
+        return exchange_operation(self.operation_timeout_ms, || {
+            let mut state = exchange_state_load(slot)
+            defer { exchange_state_store(slot, state) }
+            return state.close()
+        })
+    }
+
+    pub fn destroy(self) -> void {
+        let mut state = exchange_state_load(self.state)
+        state.destroy()
+        self.state.destroy()
+    }
+
+    // Send at the negotiated interval when the connection is idle.
+    pub fn heartbeat(self) -> Result[void, AmqpTlsError] {
+        let slot = self.state
+        return exchange_operation(self.operation_timeout_ms, || {
+            let mut state = exchange_state_load(slot)
+            defer { exchange_state_store(slot, state) }
+            return state.heartbeat()
+        })
+    }
+
+    pub fn declare(self, name: String, kind: ExchangeType,
+        opts: ExchangeDeclareOpts,
+    ) -> Result[void, AmqpTlsError] {
+        return self.rpc(ExchangeRequest.Declare(name, kind, opts))
+    }
+
+    pub fn delete(self, name: String, opts: ExchangeDeleteOpts) -> Result[void, AmqpTlsError] {
+        return self.rpc(ExchangeRequest.Delete(name, opts))
+    }
+
+    // Routes matching messages from source to destination.
+    pub fn bind(self, destination: String, source: String, routing_key: String,
+        opts: ExchangeBindOpts,
+    ) -> Result[void, AmqpTlsError] {
+        return self.rpc(ExchangeRequest.Bind(destination, source, routing_key, opts))
+    }
+
+    pub fn unbind(self, destination: String, source: String, routing_key: String,
+        opts: ExchangeBindOpts,
+    ) -> Result[void, AmqpTlsError] {
+        return self.rpc(ExchangeRequest.Unbind(destination, source, routing_key, opts))
+    }
+
+    // For nowait methods, success means the frame was sent. A broker error
+    // from that request can surface at the next reply, including channel_close.
+    fn rpc(self, request: ExchangeRequest) -> Result[void, AmqpTlsError] {
+        let slot = self.state
+        return exchange_operation(self.operation_timeout_ms, || {
+            let mut state = exchange_state_load(slot)
+            defer { exchange_state_store(slot, state) }
+            return state.rpc(request)
+        })
+    }
+}
+
+impl ExchangeSessionState {
+    fn channel_open(mut self, channel: u16) -> Result[void, AmqpTlsError] {
+        if !self.tls.is_open() { return Err(AmqpTlsError.Closed) }
         if self.channel != None || channel == 0 || channel > self.tls.channel_max() {
             return Err(AmqpTlsError.Invalid("invalid or already open AMQP exchange channel"))
         }
@@ -42,7 +185,7 @@ impl ExchangeSession {
         return Ok(void)
     }
 
-    pub fn channel_close(mut self) -> Result[void, AmqpTlsError] {
+    fn channel_close(mut self) -> Result[void, AmqpTlsError] {
         let channel = self.channel orelse { return Ok(void) }
         let data = try exchange_method(CHANNEL_CLASS, 40)
         defer data.destroy()
@@ -56,7 +199,7 @@ impl ExchangeSession {
         return Ok(void)
     }
 
-    pub fn close(mut self) -> Result[void, AmqpTlsError] {
+    fn close(mut self) -> Result[void, AmqpTlsError] {
         self.channel_close() catch |e| {
             self.tls.close() catch |_| {}
             self.channel = None
@@ -65,45 +208,21 @@ impl ExchangeSession {
         return self.tls.close()
     }
 
-    pub fn destroy(mut self) -> void {
+    fn destroy(mut self) -> void {
         self.channel = None
         self.tls.destroy()
     }
 
-    // Send at the negotiated interval when the connection is idle.
-    pub fn heartbeat(mut self) -> Result[void, AmqpTlsError] {
-        if !self.is_open() { return Err(AmqpTlsError.Closed) }
-        if self.heartbeat_secs() == 0 { return Ok(void) }
+    fn heartbeat(mut self) -> Result[void, AmqpTlsError] {
+        if !self.tls.is_open() { return Err(AmqpTlsError.Closed) }
+        if self.tls.heartbeat_secs() == 0 { return Ok(void) }
         let empty = try exchange_buffer(0)
         defer empty.destroy()
         return self.send(8, 0, empty)
     }
 
-    pub fn declare(mut self, name: String, kind: ExchangeType, opts: ExchangeDeclareOpts) -> Result[void, AmqpTlsError] {
-        return self.rpc(ExchangeRequest.Declare(name, kind, opts))
-    }
-
-    pub fn delete(mut self, name: String, opts: ExchangeDeleteOpts) -> Result[void, AmqpTlsError] {
-        return self.rpc(ExchangeRequest.Delete(name, opts))
-    }
-
-    // Routes matching messages from source to destination.
-    pub fn bind(mut self, destination: String, source: String, routing_key: String,
-        opts: ExchangeBindOpts,
-    ) -> Result[void, AmqpTlsError] {
-        return self.rpc(ExchangeRequest.Bind(destination, source, routing_key, opts))
-    }
-
-    pub fn unbind(mut self, destination: String, source: String, routing_key: String,
-        opts: ExchangeBindOpts,
-    ) -> Result[void, AmqpTlsError] {
-        return self.rpc(ExchangeRequest.Unbind(destination, source, routing_key, opts))
-    }
-
-    // For nowait methods, success means the frame was sent. A broker error
-    // from that request can surface at the next reply, including channel_close.
     fn rpc(mut self, request: ExchangeRequest) -> Result[void, AmqpTlsError] {
-        if !self.is_open() { return Err(AmqpTlsError.Closed) }
+        if !self.tls.is_open() { return Err(AmqpTlsError.Closed) }
         let channel = self.channel orelse { return Err(AmqpTlsError.ChannelClosed(0)) }
         let data = try request.encode()
         defer data.destroy()
@@ -117,7 +236,7 @@ impl ExchangeSession {
 
     fn send(mut self, kind: i64, channel: u16, data: ByteBuffer) -> Result[void, AmqpTlsError] {
         self.tls.send_frame(kind, channel, data) catch |e| {
-            if !self.is_open() { self.channel = None }
+            if !self.tls.is_open() { self.channel = None }
             return Err(e)
         }
         return Ok(void)
@@ -128,7 +247,7 @@ impl ExchangeSession {
             let frame = self.tls.read_frame() catch |e| { self.destroy(); return Err(e) }
             if frame.kind == 8 {
                 defer frame.destroy()
-                if self.heartbeat_secs() != 0 {
+                if self.tls.heartbeat_secs() != 0 {
                     self.send(8, 0, frame.payload) catch |e| { self.destroy(); return Err(e) }
                 }
                 continue
@@ -198,4 +317,41 @@ impl ExchangeSession {
         self.destroy()
         return AmqpTlsError.Protocol(message)
     }
+}
+
+fn exchange_state_load(slot: ByteBuffer) -> ExchangeSessionState {
+    let address = unsafe { slot.as_mut_ptr() as *mut ExchangeSessionState }
+    return unsafe { *address }
+}
+
+fn exchange_state_store(slot: ByteBuffer, state: ExchangeSessionState) -> void {
+    let address = unsafe { slot.as_mut_ptr() as *mut ExchangeSessionState }
+    unsafe { *address = state }
+}
+
+fn exchange_operation[T](timeout_ms: i64,
+    operation: fn() -> Result[T, AmqpTlsError],
+) -> Result[T, AmqpTlsError] {
+    if worker_index() >= 0 {
+        return with_cancel_shield(timeout_ms, operation)
+    }
+    // Socket calls inherit deadlines from a Keel task. Enter one when a
+    // synchronous caller has no scheduler worker of its own.
+    let outcome = ExchangeSlot[ExchangeOutcome[T]].create(ExchangeOutcome[T] {
+        result: Err(AmqpTlsError.Tls(TlsErr.TimedOut)),
+    }) catch |e| { return Err(e) }
+    defer outcome.destroy()
+    let manager = TaskMgr.isolated(1, 1)
+    defer manager.destroy()
+    let deadline = monotonic_now_ns() + timeout_ms * 1000000
+    let scope = TaskScope.create(manager, deadline)
+    scope.spawn(move || {
+        outcome.set(ExchangeOutcome[T] { result: operation() })
+    }) catch |_| {
+        scope.destroy()
+        return Err(AmqpTlsError.Tls(TlsErr.Canceled))
+    }
+    let _status = scope.join()
+    scope.destroy()
+    return outcome.get().result
 }
