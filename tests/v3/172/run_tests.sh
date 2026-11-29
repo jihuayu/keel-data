@@ -59,8 +59,9 @@ if [[ -f "$suite/loopback_test.keel" ]]; then
     run_keel loopback_test
 fi
 if [[ -f "$suite/interop.py" ]]; then
-    python3 "$suite/interop.py" --keep-scratch="$scratch"
-    python3 "$suite/interop.py" --keep-scratch="$scratch" --sanitize=mem
+    printf '\nRunning independent Python HTTP/2 interop\n'
+    KEELC="$keelc_bin" python3 "$suite/interop.py" --keep-scratch="$scratch"
+    KEELC="$keelc_bin" python3 "$suite/interop.py" --keep-scratch="$scratch" --sanitize=mem
 fi
 
 printf '\nPASS DWU 172 (0 skipped)\n'
