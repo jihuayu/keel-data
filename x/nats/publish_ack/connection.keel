@@ -20,6 +20,7 @@ import std.bytes.{Bytes, BytesErr, ByteBuffer}
 import std.collections.{Vec}
 import std.crypto.{random_hex}
 import std.fmt.{fmt_i64}
+import std.io.{IoErr}
 import std.net.{NetErr, TcpStream}
 import std.task.{TaskMgr, TaskScope, is_canceled, monotonic_now_ns}
 import std.text.scan.{byte_at, byte_len, byte_slice, ends_with, starts_with}
@@ -149,6 +150,7 @@ pub struct JsConnection {
     next_inbox: i64,
     reader: TaskMgr,
     write_progress: i64,
+    write_interrupted: bool,
     closed: bool,
 }
 
@@ -207,7 +209,8 @@ impl JsConnection {
             plain: Some(stream), tls: None, chunk: None, line_buf: None, frame: None, offset: 0,
             max_message_bytes: config.max_message_bytes,
             server_max_payload: 1048576, headers: false, sid: 1,
-            inbox_prefix: "", next_inbox: 1, reader: reader, write_progress: 0, closed: false,
+            inbox_prefix: "", next_inbox: 1, reader: reader, write_progress: 0,
+            write_interrupted: false, closed: false,
         }
         if let Some(client_config) = tls_config {
             connection.upgrade_tls(client_config) catch |error| {
@@ -321,6 +324,9 @@ impl JsConnection {
     pub fn is_open(self) -> bool { return !self.closed && (self.plain != None || self.tls != None) }
     pub fn inbox_prefix(self) -> String { return self.inbox_prefix }
     pub fn write_progress(self) -> i64 { return self.write_progress }
+    pub fn can_release_write_reservation(self) -> bool {
+        return self.write_interrupted && self.write_progress == 0 && self.is_open()
+    }
 
     pub fn next_inbox_subject(mut self) -> Result[String, PubAckError] {
         if self.next_inbox == 9223372036854775807 {
@@ -359,6 +365,7 @@ impl JsConnection {
         payload: ByteBuffer, options: PublishOptions, deadline_ns: i64,
     ) -> Result[void, PubAckError] {
         self.write_progress = 0
+        self.write_interrupted = false
         if options.is_empty() {
             let command = "PUB " ++ subject ++ " " ++ reply ++ " " ++ fmt_i64(payload.len()) ++ "\r\n"
             try self.send_text_until(command, deadline_ns)
@@ -558,7 +565,8 @@ impl JsConnection {
 
     fn wait_readable(self, deadline_ns: i64) -> Result[void, PubAckError] {
         let stream = self.plain orelse { return Err(PubAckError.Closed) }
-        return js_wait_fd(stream.fd, 1, deadline_ns)
+        js_wait_fd(stream.fd, 1, deadline_ns) catch |error| { return Err(js_wait_error(error)) }
+        return Ok(void)
     }
 
     fn recv_chunk(mut self, deadline_ns: i64) -> Result[ByteBuffer, PubAckError] {
@@ -635,7 +643,7 @@ impl JsConnection {
     fn send_bytes_until(mut self, data: ByteBuffer,
         deadline_ns: i64,
     ) -> Result[void, PubAckError] {
-        try self.check_write_deadline(deadline_ns)
+        try self.check_before_send(deadline_ns)
         let mut sent = 0
         while sent < data.len() {
             let last = if data.len() - sent > 65536 { sent + 65536 } else { data.len() }
@@ -666,16 +674,28 @@ impl JsConnection {
         return Ok(void)
     }
 
+    fn check_before_send(mut self, deadline_ns: i64) -> Result[void, PubAckError] {
+        self.check_write_deadline(deadline_ns) catch |error| {
+            // With a valid deadline this check fails only on interruption.
+            self.write_interrupted = deadline_ns >= 0
+            return Err(error)
+        }
+        return Ok(void)
+    }
+
     fn send_part_until(mut self, data: ByteBuffer,
         deadline_ns: i64,
     ) -> Result[i64, PubAckError] {
-        try self.check_write_deadline(deadline_ns)
+        try self.check_before_send(deadline_ns)
         if let Some(stream) = self.plain {
             while true {
                 // The reactor also checks the task's inherited deadline,
                 // even when the socket is already writable.
-                try js_wait_fd(stream.fd, 2, deadline_ns)
-                try self.check_write_deadline(deadline_ns)
+                js_wait_fd(stream.fd, 2, deadline_ns) catch |error| {
+                    self.write_interrupted = error == IoErr.Canceled || error == IoErr.TimedOut
+                    return Err(js_wait_error(error))
+                }
+                try self.check_before_send(deadline_ns)
                 let progress = try js_send_once(stream.fd, data)
                 if let Some(count) = progress { return Ok(count) }
             }
@@ -871,7 +891,7 @@ fn js_read_info_line(stream: TcpStream, deadline_ns: u64) -> Result[String, PubA
     let deadline = if deadline_ns > 9223372036854775807 { 9223372036854775807 } else { deadline_ns as i64 }
     while out.len() <= 65536 {
         if deadline > 0 {
-            js_wait_fd(stream.fd, 1, deadline) catch |error| { return Err(error) }
+            js_wait_fd(stream.fd, 1, deadline) catch |error| { return Err(js_wait_error(error)) }
         }
         let chunk = stream.recv_owned_bytes(32768) catch |error| {
             if error == NetErr.OutOfMemory { return Err(PubAckError.OutOfMemory) }
@@ -898,13 +918,19 @@ fn js_read_info_line(stream: TcpStream, deadline_ns: u64) -> Result[String, PubA
 }
 
 // The reactor's event bits are 1 for read and 2 for write.
-fn js_wait_fd(fd: i64, events: i64, deadline_ns: i64) -> Result[void, PubAckError] {
+fn js_wait_fd(fd: i64, events: i64, deadline_ns: i64) -> Result[void, IoErr] {
     let reactor = unsafe { keel_default_reactor() }
-    if reactor == 0 { return Err(PubAckError.Network(NetErr.IoFailed)) }
+    if reactor == 0 { return Err(IoErr.Other) }
     let ready = unsafe {
         keel_reactor_wait_fd(reactor, fd, events, keel_cancel_current(), deadline_ns as u64)
     }
     if ready == 0 { return Ok(void) }
-    if ready == 9 { return Err(PubAckError.TimedOut) }
-    return Err(PubAckError.Network(NetErr.IoFailed))
+    if ready == 4 { return Err(IoErr.Canceled) }
+    if ready == 9 { return Err(IoErr.TimedOut) }
+    return Err(IoErr.Other)
+}
+
+fn js_wait_error(error: IoErr) -> PubAckError {
+    if error == IoErr.TimedOut { return PubAckError.TimedOut }
+    return PubAckError.Network(NetErr.IoFailed)
 }

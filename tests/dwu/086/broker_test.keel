@@ -7,13 +7,14 @@ import x.nats.publish_ack.{
     PublishOptions,
 }
 import x.nats.{NatsConfig}
+import x.write_fault.{arm_socket_error_with_late_cancel, arm_write_fault, write_faults_available}
 
 import std.bytes.{Bytes, ByteBuffer}
 import std.fmt.{fmt_i64}
 import std.io.{Reactor}
 import std.net.{NetErr, TcpStream, tcp_listen_loopback}
 import std.sync.{Channel, Completion}
-import std.task.{TaskMgr, TaskScope, cancel_current, monotonic_now_ns, with_cancel_shield}
+import std.task.{TaskMgr, TaskScope, cancel_current, is_canceled, monotonic_now_ns, with_cancel_shield}
 import std.text.scan.{byte_len, byte_slice, contains, ends_with, starts_with}
 import std.text.{parse_i64, split_vec}
 
@@ -407,11 +408,28 @@ fn mode_enclosing_deadline(stream: TcpStream, prefix: String) -> Result[void, Ne
     return mock_eof(stream, "expired enclosing deadline sent no PUB bytes")
 }
 
+fn mode_write_fault(stream: TcpStream, prefix: String, socket_error: bool) -> Result[void, NetErr] {
+    let pending = try mock_publish(stream)
+    defer pending.destroy()
+    expect_inbox(pending, prefix, 1, "write fault pending inbox")
+    require(pending.subject == "events.pending", "write fault pending subject")
+    if socket_error { return mock_eof(stream, "failed socket write sent no PUB bytes") }
+
+    let retry = try mock_publish(stream)
+    defer retry.destroy()
+    expect_inbox(retry, prefix, 3, "retry uses a fresh inbox after interruption")
+    require(retry.subject == "events.retry", "interrupted write sent no PUB bytes")
+    try mock_send_ack(stream, pending.inbox, "{\"stream\":\"EVENTS\",\"seq\":911}")
+    try mock_send_ack(stream, retry.inbox, "{\"stream\":\"EVENTS\",\"seq\":912}")
+    return mock_eof(stream, "retry client closed")
+}
+
 fn nats_mock(events: Channel) -> Result[void, NetErr] {
     let mut listener = try tcp_listen_loopback()
     defer listener.close()
     events.send(listener.port) catch |_| { return Err(NetErr.IoFailed) }
-    for mode in 0..16 {
+    let mode_count = if write_faults_available() { 19 } else { 16 }
+    for mode in 0..mode_count {
         let mut stream = try listener.accept()
         defer stream.close()
         let prefix = try mock_handshake(stream, mode)
@@ -428,6 +446,7 @@ fn nats_mock(events: Channel) -> Result[void, NetErr] {
         else if mode == 10 { try mode_partial_frame(stream, prefix) }
         else if mode == 11 { try mock_eof(stream, "cancelled caller sent no PUB bytes") }
         else if mode == 15 { try mode_enclosing_deadline(stream, prefix) }
+        else if mode >= 16 { try mode_write_fault(stream, prefix, mode == 16) }
         else { try mode_blocked_write(stream, prefix, mode, events) }
     }
     return Ok(void)
@@ -911,6 +930,75 @@ fn enclosing_deadline(port: i64, tasks: TaskMgr) -> Result[void, PubAckError] {
     return Ok(void)
 }
 
+enum TcpWriteFault {
+    SocketError,
+    TimedOut,
+    Canceled,
+}
+
+fn tcp_write_fault(port: i64, tasks: TaskMgr, fault: TcpWriteFault) -> Result[void, PubAckError] {
+    let mut client = try JetStreamPublisher.connect("127.0.0.1", port, NatsConfig.create())
+    let data = payload("e")
+    defer data.destroy()
+    let options = PublishOptions.create()
+    let pending = try client.publish("events.pending", data, options)
+    let scope = TaskScope.create(tasks, 0)
+    defer scope.destroy()
+    scope.spawn(move || {
+        let mut current = client
+        let timed_out = fault == TcpWriteFault.TimedOut
+        let socket_error = fault == TcpWriteFault.SocketError
+        let expected = if timed_out { PubAckError.TimedOut } else { PubAckError.Network(NetErr.IoFailed) }
+        let deadline = if timed_out { deadline_ms(500) } else { 0 }
+        if socket_error {
+            arm_socket_error_with_late_cancel()
+        } else {
+            arm_write_fault(deadline)
+        }
+        match current.publish_sync("events.interrupted", data, options, deadline) {
+            Ok(_) => { require(false, "faulted TCP write returned an ack") },
+            Err(error) => { require(error == expected, "faulted TCP write error " ++ error_label(error)) },
+        }
+        if socket_error {
+            defer current.destroy()
+            require(is_canceled(), "cancellation arrived after the socket error")
+            require(!current.is_open() && current.inflight() == 0,
+                "socket error closes the publisher even with late cancellation",
+            )
+            match current.wait_for(pending, 0) {
+                Ok(_) => { require(false, "pending TCP publish returned an ack after socket failure") },
+                Err(error) => { require(error == expected, "pending TCP publish gets the socket error") },
+            }
+            return
+        }
+        require(current.is_open() && current.inflight() == 1 && current.next_publish_seqno() == 2,
+            "zero-byte TCP interruption releases only the interrupted reservation",
+        )
+        with_cancel_shield(5000, move || {
+            let mut shielded = current
+            defer shielded.destroy()
+            let retry = shielded.publish("events.retry", data, options) catch |_| {
+                require(false, "retry publish after TCP interruption")
+                return
+            }
+            require(retry.seq == 2, "retry reuses the released sequence")
+            let ack = shielded.wait_for(pending, deadline_ms(5000)) catch |_| {
+                require(false, "read pending ack after TCP interruption")
+                return
+            }
+            require(ack.seq == 911, "pending TCP publish gets its ack after interruption")
+            let retry_ack = shielded.wait_for(retry, deadline_ms(5000)) catch |_| {
+                require(false, "read retry ack after TCP interruption")
+                return
+            }
+            require(retry_ack.seq == 912, "retry succeeds after interruption")
+            shielded.close()
+        })
+    }) catch |_| { return Err(PubAckError.Closed) }
+    scope.join()
+    return Ok(void)
+}
+
 fn keel_vthread_entry(entry: i64, arg: i64) -> void {
     if entry != 1 { return }
     let events = Channel.from_task_arg(arg) orelse {
@@ -999,6 +1087,17 @@ fn main() -> i64 {
     enclosing_deadline(port, writers) catch |error| {
         eprintln(error_label(error))
         require(false, "expired enclosing deadline flow")
+    }
+    if write_faults_available() {
+        tcp_write_fault(port, writers, TcpWriteFault.SocketError) catch |_| {
+            require(false, "TCP socket error with late cancellation flow")
+        }
+        tcp_write_fault(port, writers, TcpWriteFault.TimedOut) catch |_| {
+            require(false, "zero-byte TCP write timeout flow")
+        }
+        tcp_write_fault(port, writers, TcpWriteFault.Canceled) catch |_| {
+            require(false, "zero-byte TCP write cancellation flow")
+        }
     }
     require(manager.join(monotonic_now_ns() + 10000000000) && manager.completed() == 1,
         "join mock NATS broker",
