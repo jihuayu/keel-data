@@ -218,6 +218,13 @@ struct PgMessage {
     body: ByteBuffer,
 }
 
+struct PgFrame {
+    tag: u8,
+    size: i64,
+}
+
+extern "c" fn keel_pg_copy_range(out: *mut u8, dest: i64, input: *mut u8, start: i64, len: i64) -> void
+
 impl PgReader {
     fn create() -> PgReader {
         let initial = PgReadState { chunk: None, offset: 0 }
@@ -241,36 +248,45 @@ impl PgReader {
     }
 
     fn copy_into(self, wire: PgWire, output: ByteBuffer, size: i64) -> Result[void, PgError] {
+        output.reserve(size) catch |_| { return Err(pg_memory()) }
         let mut left = size
+        let start_len = output.len()
         while left > 0 {
             let data = try self.fill(wire)
             let start = self.state.get().offset
             let available = data.len() - start
             let count = if available < left { available } else { left }
-            let part = data.slice_owned(start, start + count) catch |_| { return Err(pg_memory()) }
-            let appended = output.append_bytes(part)
-            part.destroy()
-            appended catch |_| { return Err(pg_memory()) }
+            unsafe { keel_pg_copy_range(output.as_mut_ptr(), start_len + size - left, data.as_mut_ptr(), start, count) }
             self.state.set(PgReadState { chunk: Some(data), offset: start + count })
             left -= count
         }
+        output.set_len(start_len + size)
         return Ok(void)
     }
 
-    fn message(self, wire: PgWire) -> Result[PgMessage, PgError] {
-        let header = try pg_bytes(5)
-        defer header.destroy()
+    fn frame(self, wire: PgWire, header: ByteBuffer) -> Result[PgFrame, PgError] {
+        header.clear()
         try self.copy_into(wire, header, 5)
         let tag = header.at(0) orelse { return Err(pg_protocol("missing backend message tag")) }
         let length = (try pg_uint_at(header, 1, 4)) as i64
         if length < 4 { return Err(pg_protocol("invalid backend message length")) }
         if length > max_frame() { return Err(pg_limit()) }
-        let body = try pg_bytes(length - 4)
-        self.copy_into(wire, body, length - 4) catch |error| {
+        return Ok(PgFrame { tag: tag, size: length - 4 })
+    }
+
+    fn body(self, wire: PgWire, frame: PgFrame) -> Result[PgMessage, PgError] {
+        let body = try pg_bytes(frame.size)
+        self.copy_into(wire, body, frame.size) catch |error| {
             body.destroy()
             return Err(error)
         }
-        return Ok(PgMessage { tag: tag, body: body })
+        return Ok(PgMessage { tag: frame.tag, body: body })
+    }
+
+    fn message(self, wire: PgWire) -> Result[PgMessage, PgError] {
+        let header = try pg_bytes(5)
+        defer header.destroy()
+        return self.body(wire, try self.frame(wire, header))
     }
 }
 
