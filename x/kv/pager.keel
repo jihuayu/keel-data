@@ -11,7 +11,7 @@ import std.fs.{OsFs, path_dirname}
 @no_suspend extern "c" fn close(fd: i32) -> i32
 @no_suspend extern "c" fn flock(fd: i32, operation: i32) -> i32
 @no_suspend extern "c" fn lseek(fd: i32, offset: i64, whence: i32) -> i64
-@no_suspend extern "c" fn pread(fd: i32, data: i64, length: usize, offset: i64) -> i64
+@no_suspend @no_alloc extern "c" fn pread(fd: i32, data: i64, length: usize, offset: i64) -> i64
 @no_suspend extern "c" fn pwrite(fd: i32, data: i64, length: usize, offset: i64) -> i64
 @no_suspend extern "c" fn fsync(fd: i32) -> i32
 extern "c" fn mkstemp(path: *mut u8) -> i32
@@ -19,14 +19,14 @@ extern "c" fn link(source: *const u8, dest: String) -> i32
 extern "c" fn unlink(path: *const u8) -> i32
 
 @cfg(target_os: "macos")
-@no_suspend extern "c" fn __error() -> *mut i32
+@no_suspend @no_alloc extern "c" fn __error() -> *mut i32
 @cfg(target_os: "linux")
-@no_suspend extern "c" fn __errno_location() -> *mut i32
+@no_suspend @no_alloc extern "c" fn __errno_location() -> *mut i32
 
 @cfg(target_os: "macos")
-@no_suspend fn file_errno() -> i32 { return unsafe { *__error() } }
+@no_suspend @no_alloc fn file_errno() -> i32 { return unsafe { *__error() } }
 @cfg(target_os: "linux")
-@no_suspend fn file_errno() -> i32 { return unsafe { *__errno_location() } }
+@no_suspend @no_alloc fn file_errno() -> i32 { return unsafe { *__errno_location() } }
 
 // O_RDWR | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC
 @cfg(target_os: "macos")
@@ -137,7 +137,7 @@ impl Pager {
         return Ok(size / PAGE_SIZE)
     }
 
-    @no_suspend
+    @no_suspend @no_alloc
     fn read_page(self, id: i64, data: i64) -> Result[void, KvErr] {
         let mut done = 0
         while done < PAGE_SIZE {

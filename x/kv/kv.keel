@@ -6,6 +6,7 @@ import page
 import tree
 import edit
 import database
+import table
 
 import std.bytes.{ByteBuffer}
 
@@ -47,6 +48,7 @@ impl Database {
 impl ReadTxn {
     pub fn root_tx_id(self) -> i64 { return self.root.tx_id }
 
+    @no_suspend @no_alloc
     fn reader(self) -> TreeRead {
         return TreeRead { file: self.db.file, page_count: self.root.page_count, scratch: self.scratch.address }
     }
@@ -54,6 +56,13 @@ impl ReadTxn {
     // The caller owns the returned bytes and can keep them after the read ends.
     pub fn get(self, key: ByteBuffer) -> Result[Option[ByteBuffer], KvErr] {
         return self.reader().get(self.root.page_id, key)
+    }
+
+    // Visits the value once in caller-provided storage. Large values can use
+    // a correspondingly large slice. The visitor cannot allocate or suspend.
+    @no_suspend @no_alloc
+    pub fn with_bytes(self, key: []u8, out: []mut u8, visit: @no_suspend @no_alloc fn([]mut u8) -> void) -> Result[bool, KvErr] {
+        return self.reader().visit_bytes(self.root.page_id, key, out, visit)
     }
 
     // Lexicographic byte order. The start is inclusive and the end is exclusive.

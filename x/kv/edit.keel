@@ -172,7 +172,7 @@ impl TreeEdit {
         let data = self.scratch.address
         let reader = self.reader()
         let node = if id == 0 { Node { level: 0, count: 0 } } else { try reader.load_node(id, data) }
-        let index = try reader.lower_bound(node, data, key)
+        let index = try reader.bound_buffer(node, data, key)
         if node.level == 0 { return self.rewrite_leaf(id, node, index, key, value) }
 
         if index == node.count && value == None { return Ok(no_edit(false)) }
@@ -206,7 +206,9 @@ impl TreeEdit {
         let mut exists = false
         if index < node.count {
             let record = try record_at(data, index)
-            exists = try self.reader().compare(record, key) == 0
+            let reader = self.reader()
+            let search = SearchKey { slice: [], address: reader.buffer_key_address(key), length: key.len() }
+            exists = try reader.compare(record, search) == 0
             if exists { try self.discard_overflow(record) }
         }
 
