@@ -2,7 +2,7 @@
 
 package x.nats
 
-import x.nats.{NatsConfig, NatsError}
+import x.nats.{NatsClient, NatsConfig, NatsError}
 import x.nats.jetstream_admin.core_request
 import x.nats.jetstream_admin.{
     ConsumerConfig, JetStreamAdmin, JsApiErrorKind, JsError, PurgeRequest,
@@ -280,7 +280,10 @@ fn greeting(wire: BrokerWire) -> Result[void, NetErr] {
     return wire.send("PONG\r\n")
 }
 
-enum BrokerMode { Full, TlsRoundTrip, Timeout, PartialTimeout, ControlFlood, OversizedFrame, Disconnect, Cancel }
+enum BrokerMode {
+    Full, TlsRoundTrip, Timeout, PartialTimeout, ControlFlood, OversizedFrame, Disconnect, Cancel,
+    AdminPartialPublish,
+}
 
 fn control_flood(wire: BrokerWire) -> Result[void, NetErr] {
     let start = monotonic_now_ns()
@@ -303,6 +306,18 @@ fn broker_session(wire: BrokerWire, mode: BrokerMode, waiting: Completion) -> Re
         let eof = try wire.recv(1)
         defer eof.destroy()
         require(eof.is_empty(), "TLS close_notify")
+        return Ok(void)
+    }
+    if mode == BrokerMode.AdminPartialPublish {
+        let sub = try wire.line()
+        require(starts_with(sub, "SUB _INBOX.") && ends_with(sub, " 1"), "direct admin request SUB")
+        require(try wire.line() == "UNSUB 1 1", "direct admin request UNSUB")
+        let publish = try wire.line()
+        require(starts_with(publish, "PUB $JS.API.INFO _INBOX."), "direct admin request PUB")
+        waiting.complete()
+        let partial = try wire.recv(1)
+        defer partial.destroy()
+        require(!partial.is_empty(), "direct admin request payload prefix")
         return Ok(void)
     }
     let request = try read_request(wire, "$JS.API.INFO", 1)
@@ -526,8 +541,33 @@ fn cancel_flow(port: i64, secure: bool, waiting: Completion) -> Result[void, JsE
     return Ok(void)
 }
 
+fn direct_admin_request(port: i64) -> Result[void, NatsError] {
+    let mut client = try NatsClient.connect("127.0.0.1", port, NatsConfig.create())
+    defer client.destroy()
+    let payload = Bytes.owned_with_capacity(262144) catch |_| { return Err(NatsError.OutOfMemory) }
+    defer payload.destroy()
+    for _ in 0..262144 {
+        payload.push_byte(120 as u8) catch |_| { return Err(NatsError.OutOfMemory) }
+    }
+    let inbox = "_INBOX.0123456789abcdef0123456789abcdef"
+    let result = client.admin_request("$JS.API.INFO", inbox, payload, monotonic_now_ns() + 3000000000)
+    match result {
+        Ok(message) => {
+            message.destroy()
+            require(false, "direct admin request returned a reply after a partial PUB")
+        },
+        Err(_) => {},
+    }
+    require(!client.is_open(), "direct admin request failure after SUB/partial PUB closes client")
+    return Ok(void)
+}
+
 fn run_client(port: i64, secure: bool, mode: BrokerMode, waiting: Completion) -> Result[void, JsError] {
     if mode == BrokerMode.Cancel { return cancel_flow(port, secure, waiting) }
+    if mode == BrokerMode.AdminPartialPublish {
+        direct_admin_request(port) catch |error| { return Err(JsError.Core(error)) }
+        return Ok(void)
+    }
     let timeout = if mode == BrokerMode.Timeout || mode == BrokerMode.PartialTimeout ||
         mode == BrokerMode.ControlFlood || mode == BrokerMode.OversizedFrame { 250 } else { 5000 }
     let mut flow = ManagementFixture { admin: try connect(port, secure, timeout) }
@@ -648,6 +688,9 @@ fn main() -> i32 {
     run_fixture(false, BrokerMode.OversizedFrame) catch |error| { require(false, "core oversized frame: " ++ error_label(error)) }
     run_fixture(false, BrokerMode.Disconnect) catch |error| { require(false, "disconnect: " ++ error_label(error)) }
     run_fixture(false, BrokerMode.Cancel) catch |error| { require(false, "core cancel: " ++ error_label(error)) }
+    run_fixture(false, BrokerMode.AdminPartialPublish) catch |error| {
+        require(false, "direct admin request: " ++ error_label(error))
+    }
     run_fixture(true, BrokerMode.TlsRoundTrip) catch |error| { require(false, "TLS management: " ++ error_label(error)) }
     run_fixture(true, BrokerMode.Timeout) catch |error| { require(false, "TLS timeout: " ++ error_label(error)) }
     run_fixture(true, BrokerMode.ControlFlood) catch |error| { require(false, "TLS control flood: " ++ error_label(error)) }
