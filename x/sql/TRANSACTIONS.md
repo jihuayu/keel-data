@@ -15,8 +15,8 @@ session. Cleanup in an already-canceled task gets up to two seconds for
 rollback. A connection with unread wire frames is discarded before a
 rollback or reset can run.
 
-Driver adapters with explicit wire boundaries can use
-`SqlConnPool.with_wire(lease, exchange)`. Return
+Code with explicit wire boundaries can use `with_wire(lease, exchange)` on
+`SqlConnPool`, `PgPool` or `MysqlPool`. Return
 `SqlWireResult.Synchronized(value)` after consuming the terminal protocol
 frame, even if the value is a server error. Use
 `SqlWireResult.Incomplete(value)` when the exchange ends with unread
