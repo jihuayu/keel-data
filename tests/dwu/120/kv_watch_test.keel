@@ -602,6 +602,11 @@ fn tls_fixture() -> void {
     require(scope.join() == 0, "TLS watch broker joined")
 }
 
+test "KV snapshots and plain and TLS watches" {
+    plain_fixture()
+    tls_fixture()
+}
+
 fn main() -> i32 {
     plain_fixture()
     tls_fixture()

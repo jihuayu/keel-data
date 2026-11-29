@@ -627,6 +627,10 @@ fn fixture() -> void {
     require(scope.join() == 0, "entry broker joined")
 }
 
+test "KV entries and optimistic concurrency" {
+    fixture()
+}
+
 fn main() -> i32 {
     fixture()
     println("DWU 120 KV entries OK")

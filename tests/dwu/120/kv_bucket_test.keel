@@ -337,6 +337,11 @@ fn fixture() -> void {
     require(scope.join() == 0, "bucket broker joined")
 }
 
+test "KV bucket management" {
+    validation()
+    fixture()
+}
+
 fn main() -> i32 {
     validation()
     fixture()
