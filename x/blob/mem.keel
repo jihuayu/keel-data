@@ -6,18 +6,34 @@ import operator
 
 import std.bytes.{Bytes}
 import std.collections.{HashMap, Vec}
-import std.mem.{__alloc_state, __free_state}
-import std.sync.{CoMutex}
+import std.mem.{ArenaMgr, __alloc_state, __free_state}
+import std.sync.{CoMutex, Mutex}
 import std.text.{starts_with}
+import std.task.{is_canceled}
 
 struct MemObject {
     data: Bytes,
     etag: String,
     content_type: String,
+    text: ArenaMgr,
+    refs: Mutex[i64],
+}
+
+fn mem_release(object: MemObject) -> void {
+    let refs = object.refs.update(|count| count - 1)
+    if refs == 0 {
+        let data = object.data
+        let text = object.text
+        let count = object.refs
+        data.destroy()
+        text.destroy()
+        count.destroy()
+    }
 }
 
 struct MemState {
     gate: CoMutex,
+    storage: ArenaMgr,
     objects: HashMap[String, MemObject],
 }
 
@@ -35,34 +51,34 @@ fn mem_capability() -> BlobCapability {
 
 fn mem_put(self: MemBlob, key: String, data: Bytes, opts: PutOpts) -> Result[String, BlobErr] {
     if !blob_valid_key(key) { return Err(BlobErr.PermissionDenied) }
-    let copy = try blob_copy_bytes(data)
+    if is_canceled() { return Err(BlobErr.Canceled) }
     let etag = blob_etag(data)
-    let content_type = blob_copy_text(opts.content_type)
-    let object = MemObject { data: copy, etag: etag, content_type: content_type }
     let state = mem_state(self.state)
     state.gate.lock()
     defer state.gate.unlock()
+    if is_canceled() { return Err(BlobErr.Canceled) }
     let current = state.objects.get(key)
-    if opts.if_none_match_star && current != None {
-        object.data.destroy()
-        return Err(BlobErr.PreconditionFailed)
-    }
+    if opts.if_none_match_star && current != None { return Err(BlobErr.PreconditionFailed) }
     if let Some(expected) = opts.if_match_etag {
-        match current {
-            Some(existing) => {
-                if existing.etag != expected {
-                    object.data.destroy()
-                    return Err(BlobErr.PreconditionFailed)
-                }
-            },
-            None => {
-                object.data.destroy()
-                return Err(BlobErr.PreconditionFailed)
-            },
-        }
+        let existing = current orelse { return Err(BlobErr.PreconditionFailed) }
+        if existing.etag != expected { return Err(BlobErr.PreconditionFailed) }
     }
-    let previous = state.objects.insert(blob_copy_text(key), object)
-    if let Some(old) = previous { old.data.destroy() }
+    let copy = try blob_copy_bytes(data)
+    let budget = (key.len + opts.content_type.len).saturating_mul(2).saturating_add(4096)
+    let text = ArenaMgr.try_create(budget) orelse {
+        copy.destroy()
+        return Err(BlobErr.Corrupt)
+    }
+    let refs = Mutex[i64].create(1)
+    with (mem: text) {
+        let object = MemObject {
+            data: copy, etag: blob_copy_text(etag), content_type: blob_copy_text(opts.content_type),
+            text: text, refs: refs,
+        }
+        // HashMap.insert retains the old key on overwrite.
+        if let Some(old) = state.objects.remove(key) { mem_release(old) }
+        let _ = state.objects.insert(blob_copy_text(key), object)
+    }
     return Ok(etag)
 }
 
@@ -74,15 +90,7 @@ fn mem_read_range_into(self: MemBlob, key: String, offset: i64,
     state.gate.lock()
     defer state.gate.unlock()
     let object = state.objects.get(key) orelse { return Err(BlobErr.NotFound) }
-    if dst.len == 0 || offset >= object.data.len() { return Ok(0) }
-    let available = object.data.len() - offset
-    let count = if dst.len < available { dst.len } else { available }
-    let mut i = 0
-    while i < count {
-        dst[i] = object.data.at(offset + i) orelse { return Err(BlobErr.Corrupt) }
-        i += 1
-    }
-    return Ok(count as usize)
+    return blob_bytes_read_into(object.data, offset, dst)
 }
 
 fn mem_read_range(self: MemBlob, key: String, offset: i64,
@@ -108,22 +116,64 @@ fn mem_stat(self: MemBlob, key: String) -> Result[BlobStat, BlobErr] {
     })
 }
 
+struct MemReadSource { object: MemObject }
+
+impl BlobReadSource for MemReadSource {
+    fn read_into(self, offset: i64, dst: []mut u8) -> Result[usize, BlobErr] {
+        return blob_bytes_read_into(self.object.data, offset, dst)
+    }
+
+    fn read_bytes(self, offset: i64, count: i64) -> Result[Bytes, BlobErr] {
+        return blob_bytes_read_range(self.object.data, offset, count)
+    }
+
+    fn close(self) -> void { mem_release(self.object) }
+}
+
 fn mem_read(self: MemBlob, key: String, max_bytes: i64) -> Result[Bytes, BlobErr] {
-    if max_bytes < 0 { return Err(BlobErr.Corrupt) }
-    let info = try mem_stat(self, key)
-    if info.size > max_bytes { return Err(BlobErr.Corrupt) }
-    return mem_read_range(self, key, 0, info.size)
+    using let mut reader = try mem_get_reader(self, key, max_bytes)
+    return reader.read_all(max_bytes)
 }
 
 fn mem_get_reader(self: MemBlob, key: String, max_bytes: i64) -> Result[BlobReader, BlobErr] {
-    let info = try mem_stat(self, key)
-    let data = try mem_read(self, key, max_bytes)
-    return Ok(blob_reader(data, info.key, info.etag))
+    if !blob_valid_key(key) { return Err(BlobErr.PermissionDenied) }
+    if max_bytes < 0 { return Err(BlobErr.Corrupt) }
+    let state = mem_state(self.state)
+    state.gate.lock()
+    defer state.gate.unlock()
+    let object = state.objects.get(key) orelse { return Err(BlobErr.NotFound) }
+    if object.data.len() > max_bytes { return Err(BlobErr.Corrupt) }
+    let _ = object.refs.update(|count| count + 1)
+    let source = MemReadSource { object: object }
+    return Ok(blob_reader(source, blob_copy_text(key), blob_copy_text(object.etag), object.data.len()))
+}
+
+struct MemUpload {
+    sink: MemBlob,
+    key: String,
+    opts: PutOpts,
+    data: Bytes,
+}
+
+impl BlobUploadStage for MemUpload {
+    fn append(self, part: Bytes) -> Result[void, BlobErr] {
+        self.data.append_bytes(part) catch |_| { return Err(BlobErr.Corrupt) }
+        return Ok(void)
+    }
+
+    fn commit(self) -> Result[String, BlobErr] { return mem_put(self.sink, self.key, self.data, self.opts) }
+
+    fn abort(self) -> void { self.data.destroy() }
 }
 
 fn mem_open_writer(self: MemBlob, key: String, content_type: String,
                    opts: PutOpts) -> Result[MultipartWriter, BlobErr] {
-    return blob_multipart_writer(self, key, content_type, opts, mem_capability().min_part_bytes)
+    if !blob_valid_key(key) { return Err(BlobErr.PermissionDenied) }
+    if is_canceled() { return Err(BlobErr.Canceled) }
+    let data = Bytes.owned_with_capacity(0) catch |_| { return Err(BlobErr.Corrupt) }
+    let options = PutOpts.create(content_type, opts.if_none_match_star, opts.if_match_etag)
+    return Ok(blob_multipart_writer(MemUpload { sink: self, key: key, opts: options, data: data },
+                                    mem_capability().min_part_bytes))
 }
 
 fn mem_delete(self: MemBlob, key: String) -> Result[void, BlobErr] {
@@ -131,11 +181,12 @@ fn mem_delete(self: MemBlob, key: String) -> Result[void, BlobErr] {
     let state = mem_state(self.state)
     state.gate.lock()
     defer state.gate.unlock()
-    if let Some(removed) = state.objects.remove(key) { removed.data.destroy() }
+    if let Some(removed) = state.objects.remove(key) { mem_release(removed) }
     return Ok(void)
 }
 
 fn mem_list_prefix(self: MemBlob, prefix: String) -> Result[Vec[BlobEntry], BlobErr] {
+    if !blob_valid_prefix(prefix) { return Err(BlobErr.PermissionDenied) }
     let state = mem_state(self.state)
     state.gate.lock()
     defer state.gate.unlock()
@@ -164,7 +215,9 @@ impl MemBlob {
     pub fn create() -> MemBlob {
         let address = __alloc_state(sizeof[MemState]())
         assert_msg(address != 0, "cannot allocate MemBlob state")
-        let state = MemState { gate: CoMutex.create(), objects: HashMap[String, MemObject].create() }
+        let storage = ArenaMgr.create(0)
+        let objects = with (mem: storage) { HashMap[String, MemObject].create() }
+        let state = MemState { gate: CoMutex.create(), storage: storage, objects: objects }
         mem_store(address, state)
         return MemBlob { state: address }
     }
@@ -188,10 +241,11 @@ impl MemBlob {
         let mut i = 0
         while i < objects.len() {
             let item = objects.iter_get(i)
-            item.value.data.destroy()
+            mem_release(item.value)
             i += 1
         }
         objects.destroy()
+        state.storage.destroy()
         gate.unlock()
         gate.destroy()
         __free_state(self.state)
