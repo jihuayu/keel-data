@@ -173,6 +173,53 @@ fn test_drain_during_sibling_open(mgr: TaskMgr) -> void {
     draining.destroy()
 }
 
+fn test_scope_cancel_during_sibling_open(mgr: TaskMgr) -> void {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| {
+        return fail[void]("bind canceled scope broker")
+    }
+    defer listener.close()
+    let brokers = launch(listener, SCENARIO_DRAIN, 1, mgr)
+    defer brokers.destroy()
+    let pool = plain_pool(listener, 1, 2)
+    defer { pool.destroy() catch |_| { fail[void]("destroy canceled scope pool") } }
+    let token = pool.task_arg()
+    let ready = Completion.create()
+    defer ready.destroy()
+    let parked = Completion.create()
+    defer parked.destroy()
+    let scoped = TaskScope.create(mgr, deadline())
+    scoped.spawn(move || {
+        let task_pool = AmqpPool.from_task_arg(token) orelse { return fail[void]("share canceled scope pool") }
+        task_pool.with_channel(deadline(), move |lease: ChannelLease| {
+            assert_eq(lease.channel_id(), 1)
+            ready.complete()
+            parked.wait_until(deadline()) catch |error| {
+                assert_msg(error == SyncErr.Canceled, "scope callback was canceled")
+            }
+        }) catch |_| { fail[void]("run scoped lease callback") }
+    }) catch |_| { return fail[void]("spawn scoped channel checkout") }
+    ready.wait_until(deadline()) catch |_| { return fail[void]("wait for scoped channel callback") }
+
+    let opening = TaskScope.create(mgr, deadline())
+    opening.spawn(move || {
+        let task_pool = AmqpPool.from_task_arg(token) orelse { return fail[void]("share sibling opener pool") }
+        let sibling = task_pool.acquire_channel(deadline()) catch |_| {
+            return fail[void]("sibling opens after cancellation")
+        }
+        assert_eq(sibling.channel_id(), 2)
+        sibling.release() catch |_| { fail[void]("release sibling after cancellation") }
+    }) catch |_| { return fail[void]("spawn sibling opener") }
+    let reserved_by = monotonic_now_ns() + 1000000000
+    while pool.stats().channels < 2 && monotonic_now_ns() < reserved_by { pause(1) }
+    assert_eq(pool.stats().channels, 2)
+    scoped.cancel()
+    assert_eq(scoped.join(), -1)
+    scoped.destroy()
+    assert_eq(opening.join(), 0)
+    opening.destroy()
+    assert_eq(pool.stats().active_channels, 0)
+}
+
 fn test_drain_deadline_invalidates(mgr: TaskMgr) -> void {
     let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| {
         return fail[void]("bind deadline drain broker")
@@ -491,6 +538,7 @@ fn main() -> void {
     defer mgr.destroy()
     test_drain_active_and_waiting(mgr)
     test_drain_during_sibling_open(mgr)
+    test_scope_cancel_during_sibling_open(mgr)
     test_drain_deadline_invalidates(mgr)
     test_close_immediate(mgr)
     for shutdown in 0..3 {

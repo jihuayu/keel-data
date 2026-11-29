@@ -2125,7 +2125,7 @@ impl AmqpPool {
         if !self.enter() { return Err(AmqpPoolError.Closed) }
         defer self.leave()
         let lease = try self.acquire_channel(deadline_ns)
-        defer { lease.release() catch |_| {} }
+        defer lease.release_scoped()
         return Ok(use_channel(lease))
     }
 
@@ -2135,7 +2135,7 @@ impl AmqpPool {
         if !self.enter() { return Err(AmqpPoolError.Closed) }
         defer self.leave()
         let lease = try self.acquire_channel_with_confirms(deadline_ns)
-        defer { lease.release() catch |_| {} }
+        defer lease.release_scoped()
         return Ok(use_channel(lease))
     }
 
@@ -2572,11 +2572,16 @@ fn pool_lock_wire(pool: AmqpPool, slot: i64, generation: u64,
 }
 
 fn pool_release_channel_lease(pool: AmqpPool, connection_slot: i64,
-    connection_generation: u64, channel_slot: i64, generation: u64, broken: bool,
+    connection_generation: u64, channel_slot: i64, generation: u64, broken: bool, scoped: bool,
 ) -> Result[void, AmqpPoolError] {
     if !pool.enter() { return Err(AmqpPoolError.Closed) }
     defer pool.leave()
-    let mut state = try pool_lock_wire(pool, connection_slot, connection_generation, 0)
+    let mut state = pool_lock_wire(pool, connection_slot, connection_generation, 0) catch |error| {
+        if !scoped || error != AmqpPoolError.Canceled { return Err(error) }
+        // A canceled scope still owns the lease. Take the gate for local
+        // cleanup even when a sibling currently owns the socket.
+        pool.lock()
+    }
     let connection = state.conns.index_get(connection_slot)
     if connection.phase != ConnPhase.Active ||
         connection.generation != connection_generation {
@@ -2612,8 +2617,13 @@ fn pool_release_channel_lease(pool: AmqpPool, connection_slot: i64,
             }
         }
         if retire {
-            let deadline = pool_deadline_after(state.config.operation_timeout_ms)
-            state = pool_retire_channel_now(pool, state, connection_slot, channel_slot, deadline)
+            if connection.has_io() {
+                // A dirty channel ID requires a close handshake before reuse.
+                state = pool_evict_connection(state, connection_slot)
+            } else {
+                let deadline = pool_deadline_after(state.config.operation_timeout_ms)
+                state = pool_retire_channel_now(pool, state, connection_slot, channel_slot, deadline)
+            }
         } else {
             let mut current = entry
             current.phase = ChannelPhase.Open
@@ -2672,12 +2682,17 @@ fn pool_poll_for_lease(lease: ChannelLease, state: AmqpPoolState, deadline: i64)
 impl ChannelLease {
     pub fn release(self) -> Result[void, AmqpPoolError] {
         return pool_release_channel_lease(self.pool, self.connection_slot,
-            self.connection_generation, self.channel_slot, self.generation, false)
+            self.connection_generation, self.channel_slot, self.generation, false, false)
+    }
+
+    fn release_scoped(self) -> void {
+        pool_release_channel_lease(self.pool, self.connection_slot,
+            self.connection_generation, self.channel_slot, self.generation, false, true) catch |_| {}
     }
 
     pub fn mark_broken(self) -> Result[void, AmqpPoolError] {
         return pool_release_channel_lease(self.pool, self.connection_slot,
-            self.connection_generation, self.channel_slot, self.generation, true)
+            self.connection_generation, self.channel_slot, self.generation, true, false)
     }
 
     pub fn channel_id(self) -> u16 { return self.channel_id }
