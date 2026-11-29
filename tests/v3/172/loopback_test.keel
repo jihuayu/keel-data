@@ -7,7 +7,7 @@ import std.io.{Reactor}
 import std.mem.{ArenaMgr}
 import std.net.{TcpListener, TcpStream}
 import std.sync.{Channel}
-import std.task.{TaskMgr, monotonic_now_ns}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
 
 import interop.{EchoRequest, EchoResponse}
 import protobuf.{ProtoError, ProtoString}
@@ -942,38 +942,102 @@ fn test_connect_deadline() -> void {
     require(tasks.join(monotonic_now_ns() + 2000000000), "connect-deadline server joined")
 }
 
+fn require_peer_eof(stream: TcpStream, message: String) -> void {
+    while true {
+        let chunk = stream.recv_owned_bytes(128) catch |_| {
+            require(false, message)
+            return
+        }
+        let eof = chunk.is_empty()
+        chunk.destroy()
+        if eof { return }
+    }
+}
+
+fn send_bad_preface(port: i64) -> void {
+    let mut stream = TcpStream.connect("127.0.0.1", port) catch |_| {
+        require(false, "handshake cleanup client")
+        return
+    }
+    defer stream.close()
+    let malformed = Bytes.owned_with_capacity(24) catch |_| {
+        require(false, "invalid preface allocation")
+        return
+    }
+    defer malformed.destroy()
+    malformed.set_len(24)
+    send_test_fragment(stream, malformed, 0, malformed.len())
+    require_peer_eof(stream, "server must close TCP after rejecting the preface")
+}
+
 fn test_accept_handshake_cleanup() -> void {
     let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| {
         require(false, "handshake-cleanup listener")
         return
     }
     let port = listener.port
-    let tasks = TaskMgr.isolated(1, 1)
+    let tasks = TaskMgr.isolated(1, 2)
     defer tasks.destroy()
-    tasks.spawn(move || {
+    let scope = TaskScope.create(tasks, monotonic_now_ns() + 2000000000)
+    defer scope.destroy()
+    scope.spawn(move || {
+        defer listener.close()
         match Http2Transport.accept(listener, Http2Config.create()) {
             Err(Http2Error.Protocol) => {},
-            _ => require(false, "invalid server preface was accepted"),
+            _ => require(false, "invalid client preface was accepted"),
         }
-        listener.close()
     }) catch |_| {
         require(false, "handshake-cleanup server spawn")
         return
     }
-    let mut client = TcpStream.connect("127.0.0.1", port) catch |_| {
-        require(false, "handshake-cleanup client")
+    scope.spawn(move || { send_bad_preface(port) }) catch |_| {
+        require(false, "handshake-cleanup client spawn")
         return
     }
-    let malformed = Bytes.owned_from_str("this is not an HTTP/2 preface") catch |_| {
-        require(false, "handshake-cleanup payload")
-        client.close()
+    require(scope.join() == 0, "accept handshake cleanup completed")
+}
+
+fn serve_bad_settings(mut listener: TcpListener) -> void {
+    defer listener.close()
+    let mut stream = listener.accept() catch |_| {
+        require(false, "invalid SETTINGS peer accept")
         return
     }
-    let sent = client.send_bytes(malformed) catch |_| { -1 }
-    require(sent > 0, "handshake-cleanup send")
-    malformed.destroy()
-    client.close()
-    require(tasks.join(monotonic_now_ns() + 2000000000), "handshake-cleanup server joined")
+    defer stream.close()
+    let malformed = Bytes.owned_from_str("x") catch |_| {
+        require(false, "invalid SETTINGS allocation")
+        return
+    }
+    defer malformed.destroy()
+    let settings = test_wire_frame(http2_settings_frame, 0, 0, malformed) catch |_| {
+        require(false, "invalid SETTINGS frame")
+        return
+    }
+    defer settings.destroy()
+    send_test_fragment(stream, settings, 0, settings.len())
+    require_peer_eof(stream, "client must close TCP after rejecting SETTINGS")
+}
+
+fn test_connect_handshake_cleanup() -> void {
+    let listener = TcpListener.bind("127.0.0.1", 0) catch |_| {
+        require(false, "invalid SETTINGS listen")
+        return
+    }
+    let port = listener.port
+    let tasks = TaskMgr.isolated(1, 1)
+    defer tasks.destroy()
+    let deadline = monotonic_now_ns() + 2000000000
+    let scope = TaskScope.create(tasks, deadline)
+    defer scope.destroy()
+    scope.spawn(move || { serve_bad_settings(listener) }) catch |_| {
+        require(false, "invalid SETTINGS spawn")
+        return
+    }
+    match Http2Transport.connect_deadline("127.0.0.1", port, Http2Config.create(), deadline) {
+        Err(Http2Error.Protocol) => {},
+        _ => require(false, "invalid SETTINGS must fail the client handshake"),
+    }
+    require(scope.join() == 0, "connect handshake cleanup completed")
 }
 
 fn main() -> i64 {
@@ -1002,6 +1066,7 @@ fn main() -> i64 {
     test_send_queue_overflow_resets_call()
     test_connect_deadline()
     test_accept_handshake_cleanup()
+    test_connect_handshake_cleanup()
     println("DWU 172 gRPC loopback PASS (unary, 3 streaming shapes, deadline, cancel, backpressure, terminal)")
     return 0
 }
