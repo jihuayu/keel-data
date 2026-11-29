@@ -1,0 +1,322 @@
+package main
+
+import std.bytes.{Bytes}
+import std.fs.{OsFs}
+import std.sync.{Completion, Mutex, WaitGroup}
+import std.task.{TaskMgr, TaskScope, is_canceled, monotonic_now_ns}
+import x.blob.{BlobErr, BlobOperator, FsBlob, MemBlob, PutOpts}
+
+extern "c" fn symlink(target: String, path: String) -> i32
+extern "c" fn unlink(path: String) -> i32
+
+fn expect_error[T](result: Result[T, BlobErr], expected: BlobErr, operation: String) -> void {
+    match result {
+        Err(error) => assert_msg(error == expected, operation),
+        Ok(_) => assert_msg(false, operation),
+    }
+}
+
+fn verify_object_matrix(op: dyn BlobOperator) -> Result[void, BlobErr] {
+    let caps = op.capability()
+    assert_msg(caps.read_range && caps.stat && caps.list_prefix && caps.delete, "read and delete matrix")
+    assert_msg(caps.write_multipart && caps.write_if_match && caps.write_if_none_match, "write matrix")
+    assert_msg(!caps.presign, "presign matrix")
+    assert_eq(caps.min_part_bytes, 1)
+    expect_error(op.presign("object", 60), BlobErr.UnsupportedCapability, "presign should be unsupported")
+
+    let data = Bytes.owned_from_str("abcdef") catch |_| { return Err(BlobErr.Corrupt) }
+    defer data.destroy()
+    let insert = PutOpts.create_only("text/plain")
+    let etag = try op.put_with("object", data, insert)
+    assert_msg(etag != "", "nonempty ETag")
+    expect_error(op.put_with("object", data, insert), BlobErr.PreconditionFailed, "create-only must compare")
+    expect_error(op.put_with("missing", data, PutOpts.create("", false, Some(etag))),
+                 BlobErr.PreconditionFailed, "match requires an existing object")
+    expect_error(op.put_with("object", data, PutOpts.create("", false, Some("stale"))),
+                 BlobErr.PreconditionFailed, "stale If-Match")
+
+    let info = try op.stat("object")
+    assert_eq(info.key, "object")
+    assert_eq(info.size, 6)
+    assert_eq(info.etag, etag)
+    assert_eq(info.content_type, "text/plain")
+
+    let dst: []mut u8 = [0, 0, 0, 255]
+    assert_eq((try op.read_range_into("object", 3, dst)) as i64, 3)
+    assert_eq(dst[0] as i64, 100)
+    assert_eq(dst[2] as i64, 102)
+    assert_eq(dst[3] as i64, 255)
+    assert_eq((try op.read_range_into("object", 900, dst)) as i64, 0)
+    let range = try op.read_range("object", 2, 2)
+    defer range.destroy()
+    assert_eq(range.to_str() catch |_| { "" }, "cd")
+    expect_error(op.read("object", 5), BlobErr.Corrupt, "read bound should be enforced")
+    let output = try op.read("object", 6)
+    defer output.destroy()
+    assert_msg(output.eq(data), "bounded whole read")
+
+    let _ = try op.put("object/z", data)
+    let _ = try op.put("object/a", data)
+    let entries = try op.list_prefix("object")
+    defer entries.destroy()
+    assert_eq(entries.len(), 3)
+    assert_eq(entries.index_get(0).key, "object")
+    assert_eq(entries.index_get(0).etag, etag)
+    assert_eq(entries.index_get(1).key, "object/a")
+    assert_eq(entries.index_get(2).key, "object/z")
+    let nested = try op.list_prefix("object/")
+    defer nested.destroy()
+    assert_eq(nested.len(), 2)
+    let exact = try op.list_prefix("object/a")
+    defer exact.destroy()
+    assert_eq(exact.len(), 1)
+    assert_eq(exact.index_get(0).key, "object/a")
+
+    using let mut writer = try op.open_multipart_writer_with("object", "x/multipart", insert)
+    try writer.write_part(data)
+    expect_error(writer.complete(), BlobErr.PreconditionFailed, "multipart must enforce create-only at commit")
+    let existing = try op.stat("object")
+    assert_eq(existing.etag, etag)
+
+    using let mut replacing = try op.open_multipart_writer_with(
+        "object", "x/multipart", PutOpts.create("", false, Some(etag)))
+    try replacing.write_part(data)
+    try replacing.write_part(data)
+    let new_tag = try replacing.complete()
+    assert_msg(new_tag != etag, "multipart changed ETag")
+    let replaced = try op.stat("object")
+    assert_eq(replaced.etag, new_tag)
+    assert_eq(replaced.size, 12)
+    assert_eq(replaced.content_type, "x/multipart")
+    expect_error(op.put_with("object", data, PutOpts.create("", false, Some(etag))),
+                 BlobErr.PreconditionFailed, "multipart must invalidate previous ETag")
+
+    try op.delete("object")
+    try op.delete("object")
+    expect_error(op.stat("object"), BlobErr.NotFound, "deleted object should be absent")
+    let children = try op.list_prefix("object/")
+    defer children.destroy()
+    assert_eq(children.len(), 2)
+    try op.delete("object/a")
+    try op.delete("object/z")
+    return Ok(void)
+}
+
+fn verify_invalid_key(op: dyn BlobOperator, key: String, data: Bytes) -> void {
+    expect_error(op.put(key, data), BlobErr.PermissionDenied, "put must reject invalid key")
+    expect_error(op.stat(key), BlobErr.PermissionDenied, "stat must reject invalid key")
+    let dst: []mut u8 = [0]
+    expect_error(op.read_range_into(key, 0, dst), BlobErr.PermissionDenied, "range must reject invalid key")
+    expect_error(op.delete(key), BlobErr.PermissionDenied, "delete must reject invalid key")
+}
+
+fn verify_key_rules(op: dyn BlobOperator) -> void {
+    let data = Bytes.owned_from_str("bad") catch |_| { assert_msg(false, "allocate input"); return }
+    defer data.destroy()
+    verify_invalid_key(op, "../outside", data)
+    verify_invalid_key(op, "nested/../../outside", data)
+    verify_invalid_key(op, "/outside", data)
+    verify_invalid_key(op, "object\0suffix", data)
+    verify_invalid_key(op, "object//child", data)
+    verify_invalid_key(op, "object/", data)
+    expect_error(op.list_prefix("../"), BlobErr.PermissionDenied, "list must reject parent prefix")
+    expect_error(op.list_prefix("/"), BlobErr.PermissionDenied, "list must reject absolute prefix")
+    expect_error(op.list_prefix("object\0"), BlobErr.PermissionDenied, "list must reject NUL prefix")
+}
+
+struct CasCounts {
+    accepted: i64,
+    rejected: i64,
+    other: i64,
+}
+
+fn cas_attempt(op: dyn BlobOperator, key: String, data: Bytes, opts: PutOpts, ready: WaitGroup,
+               start: Completion, counts: Mutex[CasCounts]) -> void {
+    ready.done()
+    start.wait() catch |_| { return }
+    let outcome = match op.put_with(key, data, opts) {
+        Ok(_) => 0,
+        Err(BlobErr.PreconditionFailed) => 1,
+        Err(_) => 2,
+    }
+    let _ = counts.update(|current| {
+        let mut next = current
+        if outcome == 0 { next.accepted += 1 }
+        else if outcome == 1 { next.rejected += 1 }
+        else { next.other += 1 }
+        return next
+    })
+}
+
+fn verify_cas_race(a: dyn BlobOperator, b: dyn BlobOperator, key: String, opts: PutOpts) -> Result[void, BlobErr] {
+    let first = Bytes.owned_from_str("alpha") catch |_| { return Err(BlobErr.Corrupt) }
+    defer first.destroy()
+    let second = Bytes.owned_from_str("beta") catch |_| { return Err(BlobErr.Corrupt) }
+    defer second.destroy()
+    let counts = Mutex[CasCounts].create(CasCounts { accepted: 0, rejected: 0, other: 0 })
+    defer counts.destroy()
+    let start = Completion.create()
+    defer start.destroy()
+    let ready = WaitGroup.create()
+    defer ready.destroy()
+    ready.add(2)
+    let workers = TaskMgr.isolated(2, 2)
+    defer workers.destroy()
+    let deadline = monotonic_now_ns() + 5000000000
+    let scope = TaskScope.create(workers, deadline)
+    defer scope.destroy()
+    scope.spawn(move || { cas_attempt(a, key, first, opts, ready, start, counts) }) catch |_| {
+        return Err(BlobErr.Corrupt)
+    }
+    scope.spawn(move || { cas_attempt(b, key, second, opts, ready, start, counts) }) catch |_| {
+        return Err(BlobErr.Corrupt)
+    }
+    ready.wait() catch |_| { return Err(BlobErr.TimedOut) }
+    start.complete()
+    assert_eq(scope.join(), 0)
+    let outcome = counts.get()
+    assert_eq(outcome.accepted, 1)
+    assert_eq(outcome.rejected, 1)
+    assert_eq(outcome.other, 0)
+    let current = try a.read(key, 5)
+    defer current.destroy()
+    assert_msg(current.eq(first) || current.eq(second), "published a complete CAS winner")
+    try a.delete(key)
+    return Ok(void)
+}
+
+fn verify_cas(a: dyn BlobOperator, b: dyn BlobOperator) -> Result[void, BlobErr] {
+    try verify_cas_race(a, b, "race-create", PutOpts.create_only("text/plain"))
+    let seed = Bytes.owned_from_str("old") catch |_| { return Err(BlobErr.Corrupt) }
+    defer seed.destroy()
+    let tag = try a.put("race-match", seed)
+    try verify_cas_race(a, b, "race-match", PutOpts.create("", false, Some(tag)))
+    return Ok(void)
+}
+
+fn cancel_upload(op: dyn BlobOperator, staged: Completion, stop: Completion) -> void {
+    let data = Bytes.owned_from_str("staged") catch |_| { assert_msg(false, "allocate staged input"); return }
+    defer data.destroy()
+    using let mut writer = op.open_multipart_writer("canceled", "") catch |_| {
+        assert_msg(false, "open cancelable upload")
+        return
+    }
+    writer.write_part(data) catch |_| { assert_msg(false, "stage cancelable upload"); return }
+    staged.complete()
+    stop.wait() catch |_| {}
+    assert_msg(is_canceled(), "task was canceled after staging")
+}
+
+fn verify_canceled_upload(op: dyn BlobOperator) -> void {
+    let workers = TaskMgr.isolated(1, 1)
+    defer workers.destroy()
+    let staged = Completion.create()
+    defer staged.destroy()
+    let stop = Completion.create()
+    defer stop.destroy()
+    let deadline = monotonic_now_ns() + 5000000000
+    let scope = TaskScope.create(workers, deadline)
+    defer scope.destroy()
+    scope.spawn(move || { cancel_upload(op, staged, stop) }) catch |_| {
+        assert_msg(false, "spawn cancelable upload")
+        return
+    }
+    staged.wait_until(deadline) catch |_| { assert_msg(false, "upload did not stage"); return }
+    expect_error(op.stat("canceled"), BlobErr.NotFound, "uncommitted object should stay private")
+    scope.cancel()
+    assert_eq(scope.join(), -1)
+    expect_error(op.stat("canceled"), BlobErr.NotFound, "canceled upload should stay private")
+}
+
+fn mem_conformance() -> void {
+    let mem = MemBlob.create()
+    defer mem.destroy()
+    verify_object_matrix(mem) catch |_| { assert_msg(false, "memory operation matrix") }
+    verify_key_rules(mem)
+    verify_cas(mem, mem) catch |_| { assert_msg(false, "memory CAS races") }
+    verify_canceled_upload(mem)
+    assert_eq(mem.object_count(), 0)
+}
+
+fn verify_symlink(root: String, outside: String, fs: FsBlob, dst: FsBlob) -> Result[void, BlobErr] {
+    let data = Bytes.owned_from_str("outside") catch |_| { return Err(BlobErr.Corrupt) }
+    defer data.destroy()
+    let tag = try dst.put("existing", data)
+    let link = root ++ "/escape"
+    // The symlink target is relative to the link's parent directory.
+    assert_eq(unsafe { symlink("../" ++ outside, link) } as i64, 0)
+    defer { assert_eq(unsafe { unlink(link) } as i64, 0) }
+    verify_invalid_key(fs, "escape/existing", data)
+    verify_invalid_key(fs, "escape/new", data)
+    let listed = try fs.list_prefix("escape")
+    defer listed.destroy()
+    assert_eq(listed.len(), 0)
+    let original = try dst.stat("existing")
+    assert_eq(original.etag, tag)
+    expect_error(dst.stat("new"), BlobErr.NotFound, "outside key was created")
+    try dst.delete("existing")
+    return Ok(void)
+}
+
+fn verify_reopen(a: FsBlob, root: String) -> Result[void, BlobErr] {
+    let input = Bytes.owned_with_capacity(8321) catch |_| { return Err(BlobErr.Corrupt) }
+    defer input.destroy()
+    input.set_len(8321)
+    input.set(4096, 71) catch |_| { return Err(BlobErr.Corrupt) }
+    input.set(8192, 73) catch |_| { return Err(BlobErr.Corrupt) }
+    let tag = try a.put_with("persistent", input, PutOpts.create_only("application/octet-stream"))
+    let b = try FsBlob.open(root)
+    defer b.destroy()
+    let info = try b.stat("persistent")
+    assert_eq(info.etag, tag)
+    assert_eq(info.content_type, "application/octet-stream")
+    let data = try b.read_range("persistent", 4096, 4097)
+    defer data.destroy()
+    assert_eq(data.at(0) orelse 0, 71)
+    assert_eq(data.at(4096) orelse 0, 73)
+    let dst: []mut u8 = [0, 0, 0]
+    assert_eq((try b.read_range_into("persistent", 8190, dst)) as i64, 3)
+    assert_eq(dst[2] as i64, 73)
+    try b.delete("persistent")
+    return Ok(void)
+}
+
+fn fs_conformance() -> void {
+    let cwd = OsFs.open(".") catch |_| { assert_msg(false, "open cwd"); return }
+    defer cwd.destroy()
+    let root = cwd.temp_dir() catch |_| { assert_msg(false, "create filesystem root"); return }
+    defer { cwd.remove(root) catch |_| { assert_msg(false, "remove filesystem root") } }
+    let outside = cwd.temp_dir() catch |_| { assert_msg(false, "create sibling root"); return }
+    defer { cwd.remove(outside) catch |_| { assert_msg(false, "remove sibling root") } }
+    let fs = FsBlob.open(root) catch |_| { assert_msg(false, "open filesystem backend"); return }
+    defer fs.destroy()
+    let second = FsBlob.open(root) catch |_| { assert_msg(false, "open second descriptor"); return }
+    defer second.destroy()
+    let dst = FsBlob.open(outside) catch |_| { assert_msg(false, "open sibling backend"); return }
+    defer dst.destroy()
+
+    verify_object_matrix(fs) catch |_| { assert_msg(false, "filesystem operation matrix") }
+    cwd.remove(root ++ "/object/a") catch |_| { assert_msg(false, "remove first child directory") }
+    cwd.remove(root ++ "/object/z") catch |_| { assert_msg(false, "remove second child directory") }
+    cwd.remove(root ++ "/object") catch |_| { assert_msg(false, "remove object directory") }
+    verify_key_rules(fs)
+    // An If-Match attempt on a missing key leaves an empty directory.
+    cwd.remove(root ++ "/missing") catch |_| { assert_msg(false, "remove missing-key directory") }
+    verify_cas(fs, second) catch |_| { assert_msg(false, "filesystem CAS races") }
+    cwd.remove(root ++ "/race-create") catch |_| { assert_msg(false, "remove create race directory") }
+    cwd.remove(root ++ "/race-match") catch |_| { assert_msg(false, "remove match race directory") }
+    verify_canceled_upload(fs)
+    cwd.remove(root ++ "/canceled") catch |_| { assert_msg(false, "canceled upload left staged data") }
+    verify_reopen(fs, root) catch |_| { assert_msg(false, "filesystem metadata and payload persistence") }
+    cwd.remove(root ++ "/persistent") catch |_| { assert_msg(false, "remove persistent object directory") }
+    verify_symlink(root, outside, fs, dst) catch |_| { assert_msg(false, "symlink confinement") }
+    cwd.remove(outside ++ "/existing") catch |_| { assert_msg(false, "remove sibling object directory") }
+}
+
+fn main() -> void {
+    mem_conformance()
+    fs_conformance()
+}
+
+test "MemBlob capability matrix, CAS races and canceled upload" { mem_conformance() }
+test "FsBlob capability matrix, CAS races, canceled upload and confinement" { fs_conformance() }

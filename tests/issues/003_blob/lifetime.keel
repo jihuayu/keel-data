@@ -44,7 +44,7 @@ fn exercise(op: dyn BlobOperator) -> void {
     assert_eq(remaining.at(2) orelse 0, 104)
 }
 
-fn main() -> void {
+fn snapshots_and_stages() -> void {
     let mem = MemBlob.create()
     defer mem.destroy()
     exercise(mem)
@@ -62,3 +62,7 @@ fn main() -> void {
     exercise(fs)
     fs.delete("key") catch |_| { assert_msg(false, "delete key") }
 }
+
+fn main() -> void { snapshots_and_stages() }
+
+test "snapshot reader and multipart scope lifetime" { snapshots_and_stages() }
