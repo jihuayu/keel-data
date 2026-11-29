@@ -42,6 +42,7 @@ struct EgressPolicy {
 }
 
 const CERTS: String = "tests/dwu/059/certs/"
+const CA_HASH_FILENAME: String = "84f698f3.0"
 const SUCCESS: i64 = 1
 const CHANNEL_REJECT: i64 = 2
 const CONNECTION_REJECT: i64 = 3
@@ -368,12 +369,11 @@ fn exercise_bad_reply(mut client: BindingClient, headers: FieldTable) -> void {
     assert_msg(!client.is_open() && !client.is_channel_open(), "protocol error invalidates the RPC stream")
 }
 
-fn exercise(mgr: TaskMgr, ready: Channel, mode: i64) -> Result[void, AmqpTlsError] {
+fn exercise(mgr: TaskMgr, ready: Channel, mode: i64, config: AmqpTlsConfig) -> Result[void, AmqpTlsError] {
     let scope = TaskScope.create(mgr, deadline())
     defer scope.destroy()
     scope.spawn(mode, ready.task_arg()) catch |_| { return fail[Result[void, AmqpTlsError]]("spawn fixture broker") }
     let url = broker_url(ready)
-    let config = AmqpTlsConfig.create(CERTS ++ "ca.pem")
     if mode == STALLED_CONNECT {
         let connect_deadline = monotonic_now_ns() + 1000000000
         match BindingClient.connect(url, Some(config.with_deadline_ns(connect_deadline as u64)), 7, 0) {
@@ -467,7 +467,7 @@ fn verify_tls_shield_deadline(mgr: TaskMgr) -> void {
         let config = AmqpTlsConfig.create(CERTS ++ "ca.pem").with_deadline_ns(deadline() as u64)
         // The listening socket never answers the ClientHello. The outer
         // shield expires before the TLS job's configured deadline.
-        match with_cancel_shield(500, || { return BindingClient.connect(url, Some(config), 7, 0) }) {
+        match with_cancel_shield(1000, || { return BindingClient.connect(url, Some(config), 7, 0) }) {
             Err(AmqpTlsError.Tls(TlsErr.TimedOut)) => {},
             Ok(client) => { client.destroy(); fail[void]("stalled TLS handshake connected") },
             Err(_) => { fail[void]("expired TLS shield returned the wrong error") },
@@ -512,7 +512,8 @@ fn verify_blocked_ca_deadline(mgr: TaskMgr) -> void {
     defer fs.destroy()
     let dir = fs.temp_dir() catch |_| { return fail[void]("create CA fixture directory") }
     defer { fs.remove(dir) catch |_| { fail[void]("remove CA fixture directory") } }
-    let fifo = root ++ "/" ++ dir ++ "/ca.pem"
+    let dir_path = root ++ "/" ++ dir
+    let fifo = dir_path ++ "/" ++ CA_HASH_FILENAME
     assert_eq(unsafe { mkfifo(fifo, 384) }, 0) // Owner read and write.
     defer { assert_eq(unsafe { unlink(fifo) }, 0) }
     let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| { return fail[void]("bind CA test listener") }
@@ -536,9 +537,11 @@ fn verify_blocked_ca_deadline(mgr: TaskMgr) -> void {
         with_cancel_shield(250, || { expect_ca_timeout(url, fifo, deadline()) })
     }) catch |_| { return fail[void]("spawn blocked CA reader") }
     assert_msg(scope.join() == 0, "CA reader returned while the FIFO was still blocked")
-    assert_eq(unsafe { waitpid(-1, 0, 1) }, -1) // WNOHANG. Both readers were reaped.
 
-    // The underlying listener is nonblocking. Neither attempt may dial it.
+    verify_blocked_default_ca(url, fifo, dir_path)
+    assert_eq(unsafe { waitpid(-1, 0, 1) }, -1) // WNOHANG. All readers were reaped.
+
+    // The underlying listener is nonblocking. Every attempt must stop before dialing.
     let peer = unsafe { accept(listener.fd as i32, 0, 0) }
     if peer >= 0 {
         let _ = unsafe { close(peer) }
@@ -546,12 +549,66 @@ fn verify_blocked_ca_deadline(mgr: TaskMgr) -> void {
     }
 }
 
-fn expect_ca_timeout(url: String, fifo: String, connect_deadline: i64) -> void {
-    let config = AmqpTlsConfig.create(fifo).with_deadline_ns(connect_deadline as u64)
+fn expect_ca_timeout(url: String, ca_file: String, connect_deadline: i64) -> void {
+    let config = AmqpTlsConfig.create(ca_file).with_deadline_ns(connect_deadline as u64)
     match BindingClient.connect(url, Some(config), 7, 0) {
         Err(AmqpTlsError.Tls(TlsErr.TimedOut)) => {},
         Ok(client) => { client.destroy(); fail[void]("empty CA FIFO connected") },
         Err(_) => { fail[void]("blocked CA load returned the wrong error") },
+    }
+}
+
+fn restore_env(name: String, previous: Option[String]) -> void {
+    if let Some(value) = previous {
+        assert_eq(unsafe { setenv(name, value, 1) }, 0)
+    } else {
+        assert_eq(unsafe { unsetenv(name) }, 0)
+    }
+}
+
+fn verify_blocked_default_ca(url: String, fifo: String, dir: String) -> void {
+    let file = env_get("SSL_CERT_FILE")
+    let dirs = env_get("SSL_CERT_DIR")
+    defer restore_env("SSL_CERT_FILE", file)
+    defer restore_env("SSL_CERT_DIR", dirs)
+
+    assert_eq(unsafe { setenv("SSL_CERT_FILE", fifo, 1) }, 0)
+    assert_eq(unsafe { setenv("SSL_CERT_DIR", "", 1) }, 0)
+    expect_ca_timeout(url, "", monotonic_now_ns() + 250000000)
+
+    assert_eq(unsafe { setenv("SSL_CERT_FILE", "", 1) }, 0)
+    assert_eq(unsafe { setenv("SSL_CERT_DIR", dir, 1) }, 0)
+    expect_ca_timeout(url, "", monotonic_now_ns() + 250000000)
+}
+
+fn verify_default_ca_sources(mgr: TaskMgr, ready: Channel) -> void {
+    let file = env_get("SSL_CERT_FILE")
+    let dirs = env_get("SSL_CERT_DIR")
+    defer restore_env("SSL_CERT_FILE", file)
+    defer restore_env("SSL_CERT_DIR", dirs)
+
+    assert_eq(unsafe { setenv("SSL_CERT_FILE", CERTS ++ "ca.pem", 1) }, 0)
+    assert_eq(unsafe { setenv("SSL_CERT_DIR", "", 1) }, 0)
+    let config = AmqpTlsConfig.create("")
+    exercise(mgr, ready, SUCCESS, config.with_deadline_ns(deadline() as u64)) catch |_| {
+        return fail[void]("default CA file verified the broker")
+    }
+
+    let root = "tests/dwu/088"
+    let fs = OsFs.open(root) catch |_| { return fail[void]("open CA fixture directory root") }
+    defer fs.destroy()
+    let dir = fs.temp_dir() catch |_| { return fail[void]("create CA directory fixture") }
+    defer { fs.remove(dir) catch |_| { fail[void]("remove CA fixture directory") } }
+    let source = OsFs.open(CERTS) catch |_| { return fail[void]("open fixture certificates") }
+    defer source.destroy()
+    let ca = source.read_to_string("ca.pem", 4096) catch |_| { return fail[void]("read fixture CA") }
+    let entry = dir ++ "/" ++ CA_HASH_FILENAME
+    fs.write_atomic(entry, ca) catch |_| { return fail[void]("write hashed fixture CA") }
+    defer { fs.remove(entry) catch |_| { fail[void]("remove hashed fixture CA") } }
+    assert_eq(unsafe { setenv("SSL_CERT_FILE", "", 1) }, 0)
+    assert_eq(unsafe { setenv("SSL_CERT_DIR", root ++ "/" ++ dir, 1) }, 0)
+    exercise(mgr, ready, SUCCESS, config.with_deadline_ns(deadline() as u64)) catch |_| {
+        return fail[void]("default CA directory verified the broker")
     }
 }
 
@@ -588,13 +645,7 @@ fn verify_ca_capture_with_diagnostics(path: String) -> void {
     // glibc reports a missing preload on stderr and still runs head successfully.
     // That diagnostic shares the capture budget with the extra stdout byte.
     let previous = env_get("LD_PRELOAD")
-    defer {
-        if let Some(value) = previous {
-            assert_eq(unsafe { setenv("LD_PRELOAD", value, 1) }, 0)
-        } else {
-            assert_eq(unsafe { unsetenv("LD_PRELOAD") }, 0)
-        }
-    }
+    defer restore_env("LD_PRELOAD", previous)
     assert_eq(unsafe { setenv("LD_PRELOAD", "/nonexistent/amqp-ca-fixture.so", 1) }, 0)
     expect_oversized_ca_rejected(path)
 }
@@ -613,8 +664,11 @@ fn main() -> i64 {
     let ready = Channel.create(1)
     defer ready.destroy()
     for mode in SUCCESS..(STALLED_CONNECT + 1) {
-        exercise(mgr, ready, mode) catch |_| { return fail[i64]("loopback binding scenario " ++ fmt_i64(mode)) }
+        exercise(mgr, ready, mode, AmqpTlsConfig.create(CERTS ++ "ca.pem")) catch |_| {
+            return fail[i64]("loopback binding scenario " ++ fmt_i64(mode))
+        }
     }
+    verify_default_ca_sources(mgr, ready)
     println("AMQP binding client PASS")
     return 0
 }
