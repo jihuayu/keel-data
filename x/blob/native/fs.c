@@ -37,7 +37,7 @@ enum {
     BLOB_LOCK_BUSY = -6,
     BLOB_READ_BUSY = -7,
     BLOB_TIMED_OUT = -8,
-    MAX_READ_WORKERS = 64,
+    MAX_READ_WORKERS_PER_ROOT = 64,
     WAIT_OK = 1,
     WAIT_CANCELED = 2,
     WAIT_TIMED_OUT = 3,
@@ -54,6 +54,19 @@ static const uint8_t legacy_magic[] = {'K', 'B', 'L', '1'};
 static const uint8_t magic[] = {'K', 'B', 'L', '2'};
 static const uint8_t tombstone_magic[] = {'K', 'B', 'D', '2'};
 
+typedef struct blob_read_slots {
+    dev_t device;
+    ino_t inode;
+    int anchor;
+    unsigned refs;
+    unsigned workers;
+    struct blob_read_slots *next;
+} blob_read_slots;
+
+// Protects the root registry and its counters. Never held across filesystem I/O.
+static pthread_mutex_t read_slots_lock = PTHREAD_MUTEX_INITIALIZER;
+static blob_read_slots *read_slots_by_root;
+
 typedef struct {
     int64_t fd;
     int64_t start;
@@ -61,6 +74,7 @@ typedef struct {
     size_t key_length;
     uint8_t etag[ETAG_BYTES];
     bool deleted;
+    blob_read_slots *slots;
 } blob_file;
 
 // Calls consume this scratch on the same worker before the next suspend point.
@@ -86,9 +100,8 @@ typedef struct {
     int64_t offset;
     int64_t count;
     int64_t result;
+    blob_read_slots *slots;
 } blob_read_job;
-
-static atomic_uint read_workers;
 
 static int map_error(int error) {
     switch (error) {
@@ -256,7 +269,76 @@ void keel_blob_fs_close(int64_t fd) { close((int)fd); }
 
 int64_t keel_blob_fs_dup_root(int64_t root) { return open_directory((int)root, "."); }
 
-static int64_t snapshot_handle(blob_file file) {
+int64_t keel_blob_fs_acquire_read_slots(int64_t root) {
+    struct stat st;
+    if (fstat((int)root, &st) != 0) return map_error(errno);
+    pthread_mutex_lock(&read_slots_lock);
+    blob_read_slots *slots = read_slots_by_root;
+    while (slots && (slots->device != st.st_dev || slots->inode != st.st_ino))
+        slots = slots->next;
+    if (!slots) {
+        slots = calloc(1, sizeof(*slots));
+        if (!slots) {
+            pthread_mutex_unlock(&read_slots_lock);
+            return BLOB_CORRUPT;
+        }
+        // Retain the directory identity while snapshots or abandoned jobs
+        // survive their FsBlob handles, so the inode cannot be reused.
+        slots->anchor = fcntl((int)root, F_DUPFD_CLOEXEC, 0);
+        if (slots->anchor < 0) {
+            free(slots);
+            pthread_mutex_unlock(&read_slots_lock);
+            return BLOB_CORRUPT;
+        }
+        slots->device = st.st_dev;
+        slots->inode = st.st_ino;
+        slots->next = read_slots_by_root;
+        read_slots_by_root = slots;
+    }
+    slots->refs++;
+    pthread_mutex_unlock(&read_slots_lock);
+    return (int64_t)(intptr_t)slots;
+}
+
+static void retain_read_slots(blob_read_slots *slots) {
+    pthread_mutex_lock(&read_slots_lock);
+    slots->refs++;
+    pthread_mutex_unlock(&read_slots_lock);
+}
+
+static void release_read_slots(blob_read_slots *slots) {
+    pthread_mutex_lock(&read_slots_lock);
+    if (--slots->refs != 0) {
+        pthread_mutex_unlock(&read_slots_lock);
+        return;
+    }
+    blob_read_slots **entry = &read_slots_by_root;
+    while (*entry != slots) entry = &(*entry)->next;
+    *entry = slots->next;
+    pthread_mutex_unlock(&read_slots_lock);
+    close(slots->anchor);
+    free(slots);
+}
+
+void keel_blob_fs_release_read_slots(int64_t handle) {
+    release_read_slots((blob_read_slots *)(intptr_t)handle);
+}
+
+static bool reserve_read_worker(blob_read_slots *slots) {
+    pthread_mutex_lock(&read_slots_lock);
+    bool available = slots->workers < MAX_READ_WORKERS_PER_ROOT;
+    if (available) slots->workers++;
+    pthread_mutex_unlock(&read_slots_lock);
+    return available;
+}
+
+static void release_read_worker(blob_read_slots *slots) {
+    pthread_mutex_lock(&read_slots_lock);
+    slots->workers--;
+    pthread_mutex_unlock(&read_slots_lock);
+}
+
+static int64_t snapshot_handle(blob_file file, blob_read_slots *slots) {
     if (file.fd < 0) return file.fd;
     if (file.deleted) {
         close((int)file.fd);
@@ -268,12 +350,15 @@ static int64_t snapshot_handle(blob_file file) {
         return BLOB_CORRUPT;
     }
     *snapshot = file;
+    snapshot->slots = slots;
+    if (slots) retain_read_slots(slots);
     return (int64_t)(intptr_t)snapshot;
 }
 
 void keel_blob_fs_close_snapshot(int64_t handle) {
     blob_file *file = (blob_file *)(intptr_t)handle;
     close((int)file->fd);
+    if (file->slots) release_read_slots(file->slots);
     free(file);
 }
 
@@ -294,7 +379,7 @@ void keel_blob_fs_file_etag(int64_t handle, uint8_t *out) {
 }
 
 int64_t keel_blob_fs_dir_file(int64_t parent) {
-    return snapshot_handle(open_object((int)parent, object_name, true, NULL));
+    return snapshot_handle(open_object((int)parent, object_name, true, NULL), NULL);
 }
 
 static blob_file open_record(int root, const char *name, const char *key,
@@ -311,10 +396,10 @@ static blob_file open_record(int root, const char *name, const char *key,
     return file;
 }
 
-static int64_t open_snapshot(int root, const char *key, const char *name,
+static int64_t open_snapshot(int root, blob_read_slots *slots, const char *key, const char *name,
                              const atomic_bool *abandoned) {
     blob_file file = open_record(root, name, key, abandoned);
-    if (file.fd != BLOB_NOT_FOUND) return snapshot_handle(file);
+    if (file.fd != BLOB_NOT_FOUND) return snapshot_handle(file, slots);
     int parent = open_legacy_key(root, key, abandoned);
     if (parent >= 0) {
         file = open_object(parent, object_name, true, abandoned);
@@ -324,7 +409,7 @@ static int64_t open_snapshot(int root, const char *key, const char *name,
     }
     // A migration can publish the root record after the first lookup.
     if (file.fd == BLOB_NOT_FOUND) file = open_record(root, name, key, abandoned);
-    return snapshot_handle(file);
+    return snapshot_handle(file, slots);
 }
 
 static void dispose_read_job(blob_read_job *job) {
@@ -332,6 +417,7 @@ static void dispose_read_job(blob_read_job *job) {
     if (job->key && job->result >= 0) keel_blob_fs_close_snapshot(job->result);
     if (job->buffer) keel_bytes_destroy(job->buffer);
     if (job->done) keel_sync_completion_destroy(job->done);
+    release_read_slots(job->slots);
     free(job->key);
     free(job->name);
     free(job);
@@ -345,22 +431,24 @@ static void release_read_job(blob_read_job *job) {
 static void *run_read_job(void *arg) {
     blob_read_job *job = arg;
     if (job->key) {
-        job->result = open_snapshot(job->fd, job->key, job->name, &job->abandoned);
+        job->result = open_snapshot(job->fd, job->slots, job->key, job->name, &job->abandoned);
     } else {
         job->result = read_at(job->fd, job->offset, (uint8_t *)keel_bytes_data(job->buffer),
                               job->count, &job->abandoned);
     }
     close(job->fd);
     job->fd = -1;
+    release_read_worker(job->slots);
     keel_sync_completion_complete(job->done);
     release_read_job(job);
-    atomic_fetch_sub_explicit(&read_workers, 1, memory_order_relaxed);
     return NULL;
 }
 
-static blob_read_job *create_read_job(int fd) {
+static blob_read_job *create_read_job(int fd, blob_read_slots *slots) {
     blob_read_job *job = calloc(1, sizeof(*job));
     if (!job) return NULL;
+    retain_read_slots(slots);
+    job->slots = slots;
     job->result = BLOB_CANCELED;
     job->fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
     if (job->fd >= 0) job->done = keel_sync_completion_create();
@@ -382,9 +470,7 @@ static int64_t await_read_job(blob_read_job *job) {
         dispose_read_job(job);
         return result;
     }
-    if (atomic_fetch_add_explicit(&read_workers, 1, memory_order_relaxed) >= MAX_READ_WORKERS) {
-        result = BLOB_READ_BUSY;
-    } else {
+    if (reserve_read_worker(job->slots)) {
         pthread_attr_t attrs;
         int error = pthread_attr_init(&attrs);
         if (error == 0) {
@@ -410,14 +496,16 @@ static int64_t await_read_job(blob_read_job *job) {
             return result;
         }
         result = error == EAGAIN ? BLOB_READ_BUSY : BLOB_CORRUPT;
+        release_read_worker(job->slots);
+    } else {
+        result = BLOB_READ_BUSY;
     }
-    atomic_fetch_sub_explicit(&read_workers, 1, memory_order_relaxed);
     dispose_read_job(job);
     return result;
 }
 
-int64_t keel_blob_fs_file(int64_t root, const char *key, const char *name) {
-    blob_read_job *job = create_read_job((int)root);
+int64_t keel_blob_fs_file(int64_t root, int64_t slots, const char *key, const char *name) {
+    blob_read_job *job = create_read_job((int)root, (blob_read_slots *)(intptr_t)slots);
     if (!job) return BLOB_CORRUPT;
     job->key = strdup(key);
     job->name = strdup(name);
@@ -432,7 +520,7 @@ int64_t keel_blob_fs_file(int64_t root, const char *key, const char *name) {
 // it back to the caller. It is freed on error, including an abandoned read.
 int64_t keel_blob_fs_read(int64_t handle, int64_t offset, int64_t buffer, int64_t count) {
     const blob_file *file = (const blob_file *)(intptr_t)handle;
-    blob_read_job *job = create_read_job((int)file->fd);
+    blob_read_job *job = create_read_job((int)file->fd, file->slots);
     if (!job) {
         keel_bytes_destroy(buffer);
         return BLOB_CORRUPT;
@@ -615,8 +703,9 @@ bool keel_blob_fs_has_record(int64_t root, const char *name) {
     return fstatat((int)root, name, &st, AT_SYMLINK_NOFOLLOW) == 0;
 }
 
-int64_t keel_blob_fs_record_file(int64_t root, const char *name) {
-    return snapshot_handle(open_object((int)root, name, false, NULL));
+int64_t keel_blob_fs_record_file(int64_t root, int64_t slots, const char *name) {
+    return snapshot_handle(open_object((int)root, name, false, NULL),
+                           (blob_read_slots *)(intptr_t)slots);
 }
 
 int64_t keel_blob_fs_open_dir(int64_t parent, const char *name) {

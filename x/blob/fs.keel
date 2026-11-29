@@ -19,10 +19,12 @@ struct FsFile {
 
 extern "c" fn keel_blob_fs_open(root: String) -> i64
 extern "c" fn keel_blob_fs_close(fd: i64) -> void
+extern "c" fn keel_blob_fs_acquire_read_slots(root: i64) -> i64
+extern "c" fn keel_blob_fs_release_read_slots(slots: i64) -> void
 extern "c" fn keel_blob_fs_dup_root(root: i64) -> i64
 extern "c" fn keel_blob_fs_try_lock(root: i64) -> i64
 extern "c" fn keel_blob_fs_unlock(root: i64) -> void
-extern "c" fn keel_blob_fs_file(root: i64, key: String, name: String) -> i64
+extern "c" fn keel_blob_fs_file(root: i64, slots: i64, key: String, name: String) -> i64
 extern "c" fn keel_blob_fs_close_snapshot(handle: i64) -> void
 extern "c" fn keel_blob_fs_read(handle: i64, offset: i64, buffer: i64, count: i64) -> i64
 @no_suspend extern "c" fn keel_blob_fs_read_chunk(handle: i64, offset: i64, count: i64) -> i64
@@ -36,7 +38,7 @@ extern "c" fn keel_blob_fs_publish(stage: i64, create_only: bool, etag: *mut u8,
 extern "c" fn keel_blob_fs_abort(stage: i64) -> void
 extern "c" fn keel_blob_fs_delete(root: i64, key: String, name: String) -> i64
 extern "c" fn keel_blob_fs_has_record(root: i64, name: String) -> bool
-extern "c" fn keel_blob_fs_record_file(root: i64, name: String) -> i64
+extern "c" fn keel_blob_fs_record_file(root: i64, slots: i64, name: String) -> i64
 extern "c" fn keel_blob_fs_next_record(handle: i64, name: *mut u8) -> i64
 extern "c" fn keel_blob_fs_open_dir(parent: i64, name: String) -> i64
 extern "c" fn keel_blob_fs_dir_fd(handle: i64) -> i64
@@ -101,10 +103,10 @@ fn blob_fs_file_info(handle: i64) -> Result[FsFile, BlobErr] {
     })
 }
 
-fn blob_fs_open_file(root: i64, key: String) -> Result[FsFile, BlobErr] {
+fn blob_fs_open_file(fs: FsBlob, key: String) -> Result[FsFile, BlobErr] {
     if !blob_valid_key(key) { return Err(BlobErr.PermissionDenied) }
     if is_canceled() { return Err(BlobErr.Canceled) }
-    return blob_fs_file_info(unsafe { keel_blob_fs_file(root, key, blob_fs_record_name(key)) })
+    return blob_fs_file_info(unsafe { keel_blob_fs_file(fs.root, fs.read_slots, key, blob_fs_record_name(key)) })
 }
 
 fn blob_fs_close_file(file: FsFile) -> void { unsafe { keel_blob_fs_close_snapshot(file.handle) } }
@@ -191,9 +193,9 @@ impl BlobReadSource for FsReadSource {
     fn close(self) -> void { blob_fs_close_file(self.file) }
 }
 
-fn blob_fs_get_reader(root: i64, key: String, max_bytes: i64) -> Result[BlobReader, BlobErr] {
+fn blob_fs_get_reader(fs: FsBlob, key: String, max_bytes: i64) -> Result[BlobReader, BlobErr] {
     if max_bytes < 0 { return Err(BlobErr.Corrupt) }
-    let file = try blob_fs_open_file(root, key)
+    let file = try blob_fs_open_file(fs, key)
     errdefer blob_fs_close_file(file)
     if file.size > max_bytes { return Err(BlobErr.Corrupt) }
     let etag = try blob_fs_file_etag(file)
@@ -289,8 +291,8 @@ fn blob_fs_list_legacy(root: i64, parent: i64, name: String, key: String, prefix
     return Ok(void)
 }
 
-fn blob_fs_list_records(root: i64, prefix: String, entries: Vec[BlobEntry]) -> Result[void, BlobErr] {
-    let handle = unsafe { keel_blob_fs_open_dir(root, ".") }
+fn blob_fs_list_records(fs: FsBlob, prefix: String, entries: Vec[BlobEntry]) -> Result[void, BlobErr] {
+    let handle = unsafe { keel_blob_fs_open_dir(fs.root, ".") }
     if handle < 0 { return Err(blob_fs_error(handle)) }
     defer { unsafe { keel_blob_fs_close_dir(handle) } }
     let name_buf = try blob_fs_buffer(255)
@@ -302,7 +304,7 @@ fn blob_fs_list_records(root: i64, prefix: String, entries: Vec[BlobEntry]) -> R
         if size == 0 { return Ok(void) }
         name_buf.set_len(size)
         let name = try blob_fs_text(name_buf)
-        let fd = unsafe { keel_blob_fs_record_file(root, name) }
+        let fd = unsafe { keel_blob_fs_record_file(fs.root, fs.read_slots, name) }
         if fd == -1 || fd == -3 { continue }
         let file = try blob_fs_file_info(fd)
         defer blob_fs_close_file(file)
@@ -318,7 +320,10 @@ fn blob_fs_list_records(root: i64, prefix: String, entries: Vec[BlobEntry]) -> R
 
 // The root must already exist. Copies share the root descriptor; destroy once
 // after the last operator use. Open readers own independent descriptors.
-pub struct FsBlob { root: i64 }
+pub struct FsBlob {
+    root: i64,
+    read_slots: i64,
+}
 
 impl FsBlob {
     pub fn open(root: String) -> Result[FsBlob, BlobErr] {
@@ -330,31 +335,41 @@ impl FsBlob {
         }
         let fd = unsafe { keel_blob_fs_open(root) }
         if fd < 0 { return Err(blob_fs_error(fd)) }
-        return Ok(FsBlob { root: fd })
+        let slots = unsafe { keel_blob_fs_acquire_read_slots(fd) }
+        if slots < 0 {
+            unsafe { keel_blob_fs_close(fd) }
+            return Err(blob_fs_error(slots))
+        }
+        return Ok(FsBlob { root: fd, read_slots: slots })
     }
 
     pub fn create(root: String) -> Result[FsBlob, BlobErr] { return FsBlob.open(root) }
     pub fn capability(self) -> BlobCapability { return blob_fs_capability() }
-    pub fn destroy(self) -> void { unsafe { keel_blob_fs_close(self.root) } }
+    pub fn destroy(self) -> void {
+        unsafe {
+            keel_blob_fs_close(self.root)
+            keel_blob_fs_release_read_slots(self.read_slots)
+        }
+    }
 }
 
 impl BlobOperator for FsBlob {
     pub fn capability(self) -> BlobCapability { return blob_fs_capability() }
 
     pub fn read_range_into(self, key: String, offset: i64, dst: []mut u8) -> Result[usize, BlobErr] {
-        let file = try blob_fs_open_file(self.root, key)
+        let file = try blob_fs_open_file(self, key)
         defer blob_fs_close_file(file)
         return blob_fs_read_into(file, offset, dst)
     }
 
     pub fn read_range(self, key: String, offset: i64, max_bytes: i64) -> Result[Bytes, BlobErr] {
-        let file = try blob_fs_open_file(self.root, key)
+        let file = try blob_fs_open_file(self, key)
         defer blob_fs_close_file(file)
         return blob_fs_range_bytes(file, offset, max_bytes)
     }
 
     pub fn stat(self, key: String) -> Result[BlobStat, BlobErr] {
-        let file = try blob_fs_open_file(self.root, key)
+        let file = try blob_fs_open_file(self, key)
         defer blob_fs_close_file(file)
         let etag = try blob_fs_file_etag(file)
         let type_start = 40 + blob_fs_key_size(file)
@@ -363,15 +378,15 @@ impl BlobOperator for FsBlob {
     }
 
     pub fn get_reader(self, key: String) -> Result[BlobReader, BlobErr] {
-        return blob_fs_get_reader(self.root, key, 9223372036854775807)
+        return blob_fs_get_reader(self, key, 9223372036854775807)
     }
 
     pub fn get_reader_bounded(self, key: String, max_bytes: i64) -> Result[BlobReader, BlobErr] {
-        return blob_fs_get_reader(self.root, key, max_bytes)
+        return blob_fs_get_reader(self, key, max_bytes)
     }
 
     pub fn read(self, key: String, max_bytes: i64) -> Result[Bytes, BlobErr] {
-        using let mut reader = try blob_fs_get_reader(self.root, key, max_bytes)
+        using let mut reader = try blob_fs_get_reader(self, key, max_bytes)
         return reader.read_all(max_bytes)
     }
 
@@ -410,7 +425,7 @@ impl BlobOperator for FsBlob {
         if !blob_valid_prefix(prefix) { return Err(BlobErr.PermissionDenied) }
         let entries = Vec[BlobEntry].create()
         errdefer entries.destroy()
-        try blob_fs_list_records(self.root, prefix, entries)
+        try blob_fs_list_records(self, prefix, entries)
         try blob_fs_list_legacy(self.root, self.root, ".", "", prefix, entries)
         blob_sort_entries(entries)
         return Ok(entries)

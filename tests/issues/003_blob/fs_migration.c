@@ -63,13 +63,13 @@ static void verify_replacement(bool move_directory) {
     write_fixture(root, "legacy/.keel-blob-data", old, sizeof(old) - 1);
     write_fixture(root, "stage", replacement, sizeof(replacement) - 1);
 
-    int64_t snapshot = open_snapshot(root, key, record, NULL);
+    int64_t snapshot = open_snapshot(root, NULL, key, record, NULL);
     assert(snapshot >= 0);
     keel_blob_fs_close_snapshot(snapshot);
     migrating_root = root;
     legacy_path = move_directory ? key : "legacy/.keel-blob-data";
     migrated = false;
-    snapshot = open_snapshot(root, key, record, NULL);
+    snapshot = open_snapshot(root, NULL, key, record, NULL);
     assert(migrated);
     assert(snapshot >= 0);
     blob_file *file = (blob_file *)(intptr_t)snapshot;
@@ -106,18 +106,18 @@ static void verify_relocation(bool publish) {
         assert(keel_blob_fs_append(stage, (const uint8_t *)"new", 3) == 0);
         assert(keel_blob_fs_publish(stage, false, (const uint8_t *)old + 8, ETAG_BYTES) == 0);
         keel_blob_fs_abort(stage);
-        int64_t published = open_snapshot(root, key, record, NULL);
+        int64_t published = open_snapshot(root, NULL, key, record, NULL);
         assert(published >= 0);
         keel_blob_fs_close_snapshot(published);
     }
     assert(keel_blob_fs_delete(root, key, record) == 0);
     assert(relocating_root == -1);
-    int64_t untouched = open_snapshot(outside_root, key, record, NULL);
+    int64_t untouched = open_snapshot(outside_root, NULL, key, record, NULL);
     assert(untouched >= 0);
     keel_blob_fs_close_snapshot(untouched);
 
     assert(renameat(outside_root, key, root, key) == 0);
-    assert(open_snapshot(root, key, record, NULL) == BLOB_NOT_FOUND);
+    assert(open_snapshot(root, NULL, key, record, NULL) == BLOB_NOT_FOUND);
     assert(unlinkat(root, record, 0) == 0);
     assert(unlinkat(root, "legacy/.keel-blob-data", 0) == 0);
     assert(unlinkat(root, key, AT_REMOVEDIR) == 0);
