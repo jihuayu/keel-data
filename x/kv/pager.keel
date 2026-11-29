@@ -36,13 +36,18 @@ const CLOSE_ON_EXEC: i32 = 0x00080000
 // O_RDWR | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC
 @cfg(target_os: "macos")
 const DB_FLAGS: i32 = 0x01000106
-@cfg(target_os: "linux")
+@cfg(target_os: "linux", target_arch: "x86_64")
 const DB_FLAGS: i32 = 0x000a0802
+@cfg(target_os: "linux", target_arch: "aarch64")
+const DB_FLAGS: i32 = 0x00088802
+
 // O_DIRECTORY | O_CLOEXEC
 @cfg(target_os: "macos")
 const DIR_FLAGS: i32 = 0x01100000
-@cfg(target_os: "linux")
+@cfg(target_os: "linux", target_arch: "x86_64")
 const DIR_FLAGS: i32 = 0x00090000
+@cfg(target_os: "linux", target_arch: "aarch64")
+const DIR_FLAGS: i32 = 0x00084000
 
 const EINTR: i32 = 4
 const ENOENT: i32 = 2
@@ -53,41 +58,55 @@ const EWOULDBLOCK: i32 = 35
 @cfg(target_os: "linux")
 const EWOULDBLOCK: i32 = 11
 
+fn retry_open(path: String, flags: i32) -> i32 {
+    let mut fd = unsafe { open(path, flags) }
+    while fd < 0 && file_errno() == EINTR {
+        fd = unsafe { open(path, flags) }
+    }
+    return fd
+}
+
 struct Pager { fd: i32 }
 
 impl Pager {
     fn open_file(path: String) -> Result[Pager, KvErr] {
-        let mut fd = unsafe { open(path, DB_FLAGS) }
-        while fd < 0 && file_errno() == EINTR {
-            fd = unsafe { open(path, DB_FLAGS) }
+        let parent = path_dirname(path)
+        let dir_fd = retry_open(parent, DIR_FLAGS)
+        if dir_fd < 0 { return Err(KvErr.Io) }
+        defer { unsafe { close(dir_fd) } }
+
+        let file = match try Pager.open_existing(path) {
+            Some(opened) => opened,
+            None => match try Pager.create_file(path, parent) {
+                Some(created) => created,
+                // Another opener installed a complete file while we made ours.
+                None => (try Pager.open_existing(path)) orelse { return Err(KvErr.Io) },
+            },
         }
-        if fd >= 0 {
-            let file = Pager { fd: fd }
-            file.lock() catch |err| {
-                file.destroy()
-                return Err(err)
-            }
-            return Ok(file)
-        }
-        if file_errno() != ENOENT { return Err(KvErr.Io) }
-        if let Some(file) = try Pager.create_file(path) { return Ok(file) }
-        // Another opener installed a complete file while we made ours.
-        let existing = unsafe { open(path, DB_FLAGS) }
-        if existing < 0 { return Err(KvErr.Io) }
-        let file = Pager { fd: existing }
-        file.lock() catch |err| {
+        // A prior opener can have died after installing an initialized file
+        // but before syncing its directory. Cover that window on every open.
+        (Pager { fd: dir_fd }).sync() catch |err| {
             file.destroy()
             return Err(err)
         }
         return Ok(file)
     }
 
-    fn create_file(path: String) -> Result[Option[Pager], KvErr] {
-        let parent = path_dirname(path)
-        let dir = if parent == "" { "." } else { parent }
-        let dir_fd = unsafe { open(dir, DIR_FLAGS) }
-        if dir_fd < 0 { return Err(KvErr.Io) }
-        defer { unsafe { close(dir_fd) } }
+    fn open_existing(path: String) -> Result[Option[Pager], KvErr] {
+        let fd = retry_open(path, DB_FLAGS)
+        if fd < 0 {
+            if file_errno() == ENOENT { return Ok(None) }
+            return Err(KvErr.Io)
+        }
+        let file = Pager { fd: fd }
+        file.lock() catch |err| {
+            file.destroy()
+            return Err(err)
+        }
+        return Ok(Some(file))
+    }
+
+    fn create_file(path: String, dir: String) -> Result[Option[Pager], KvErr] {
         let template = Bytes.owned_from_str(dir ++ "/.keel-kv-XXXXXX") catch |_| {
             return Err(KvErr.OutOfMemory)
         }
@@ -110,11 +129,6 @@ impl Pager {
         if !linked {
             file.destroy()
             return Ok(None)
-        }
-        // Persist the final entry and the removal of the temporary name.
-        (Pager { fd: dir_fd }).sync() catch |err| {
-            file.destroy()
-            return Err(err)
         }
         return Ok(Some(file))
     }
