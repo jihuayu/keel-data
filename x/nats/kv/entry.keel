@@ -84,72 +84,102 @@ fn kv_entry_headers(operation: KvOperation, expected: Option[u64],
     return Ok(Some(out))
 }
 
-fn kv_entry_from_direct(bucket: String, key: String,
-    requested_revision: Option[u64], reply: KvWireMessage,
+fn kv_entry_decode(bucket: String, expected_key: Option[String],
+    requested_revision: Option[u64], message: KvWireMessage, direct: bool,
 ) -> Result[KvEntry, KvError] {
-    let headers = reply.headers orelse {
-        reply.payload.destroy()
+    let headers = message.headers orelse {
+        message.payload.destroy()
         return Err(KvError.InvalidResponse("direct get response has no headers"))
     }
     let header_meta = kv_wire_parse_headers(headers) catch |error| {
         headers.destroy()
-        reply.payload.destroy()
+        message.payload.destroy()
         return Err(error)
     }
     headers.destroy()
-    if header_meta.status_code == 404 {
-        reply.payload.destroy()
+    if direct && header_meta.status_code == 404 {
+        message.payload.destroy()
         return Err(KvError.NotFound)
     }
-    if header_meta.status_code == 408 || header_meta.status_code == 413 {
-        reply.payload.destroy()
+    if direct && (header_meta.status_code == 408 || header_meta.status_code == 413) {
+        message.payload.destroy()
         return Err(KvError.InvalidResponse("direct get request was rejected"))
     }
-    if header_meta.status_code >= 400 {
-        reply.payload.destroy()
-        return Err(KvError.Server("direct get request failed"))
+    if header_meta.status_code != 0 {
+        message.payload.destroy()
+        return Err(KvError.InvalidResponse("unexpected JetStream direct response status"))
     }
     let sequence = header_meta.sequence orelse {
-        reply.payload.destroy()
+        message.payload.destroy()
         return Err(KvError.InvalidResponse("direct get response has no Nats-Sequence"))
     }
     if sequence < 1 {
-        reply.payload.destroy()
+        message.payload.destroy()
         return Err(KvError.InvalidResponse("invalid Nats-Sequence header"))
     }
-    let expected_subject = kv_entry_subject(bucket, key)
+    if let Some(value) = requested_revision {
+        if sequence as u64 != value {
+            message.payload.destroy()
+            return Err(KvError.InvalidResponse("direct get returned the wrong revision"))
+        }
+    }
     let subject = header_meta.subject orelse {
-        reply.payload.destroy()
+        message.payload.destroy()
         return Err(KvError.InvalidResponse("direct get response has no Nats-Subject"))
     }
-    if subject != expected_subject {
-        reply.payload.destroy()
-        return Err(KvError.WrongKey(
-            requested_revision orelse (sequence as u64),
-            expected_subject,
-            subject,
-        ))
+    let key = match expected_key {
+        Some(value) => {
+            let expected_subject = kv_entry_subject(bucket, value)
+            if subject != expected_subject {
+                message.payload.destroy()
+                return Err(KvError.WrongKey(
+                    requested_revision orelse (sequence as u64),
+                    expected_subject,
+                    subject,
+                ))
+            }
+            value
+        },
+        None => {
+            let prefix = KV_SUBJECT_PREFIX ++ bucket ++ "."
+            if !starts_with(subject, prefix) {
+                message.payload.destroy()
+                return Err(KvError.InvalidResponse("stream entry has the wrong subject"))
+            }
+            let key = byte_slice(subject, byte_len(prefix), byte_len(subject))
+            if !key_valid(key) {
+                message.payload.destroy()
+                return Err(KvError.InvalidResponse("stream entry has an invalid key"))
+            }
+            key
+        },
     }
     let stream = header_meta.stream orelse {
-        reply.payload.destroy()
+        message.payload.destroy()
         return Err(KvError.InvalidResponse("direct get response has no Nats-Stream"))
     }
     if stream != KV_STREAM_PREFIX ++ bucket {
-        reply.payload.destroy()
+        message.payload.destroy()
         return Err(KvError.InvalidResponse("direct get response has the wrong stream"))
     }
     let created = header_meta.timestamp orelse {
-        reply.payload.destroy()
+        message.payload.destroy()
         return Err(KvError.InvalidResponse("direct get response has no Nats-Time-Stamp"))
     }
     let operation = kv_entry_operation(header_meta.operation) catch |error| {
-        reply.payload.destroy()
+        message.payload.destroy()
         return Err(error)
     }
     return Ok(KvEntry {
-        bucket: bucket, key: key, value: reply.payload, revision: sequence as u64,
+        bucket: bucket, key: key, value: message.payload, revision: sequence as u64,
         created: created, operation: operation,
     })
+}
+
+fn kv_entry_from_direct(bucket: String, key: String,
+    requested_revision: Option[u64], reply: KvWireMessage,
+) -> Result[KvEntry, KvError] {
+    return kv_entry_decode(bucket, Some(key), requested_revision, reply, true)
 }
 
 impl KeyValue {
@@ -227,7 +257,7 @@ impl KeyValue {
     fn mutate_empty(mut self, key: String, operation: KvOperation,
         expected_revision: Option[u64], rollup: bool,
     ) -> Result[u64, KvError] {
-        let payload = kv_empty_bytes()
+        let payload = Bytes.create() catch |_| { return Err(KvError.OutOfMemory) }
         defer payload.destroy()
         let revision = try self.mutate(
             key, payload, operation, expected_revision, rollup,
@@ -251,11 +281,5 @@ impl KeyValue {
             key, KvOperation.Purge, expected_revision, true,
         )
         return Ok(revision)
-    }
-}
-
-fn kv_empty_bytes() -> ByteBuffer {
-    return Bytes.owned_with_capacity(0) catch |_| {
-        return kv_empty_bytes()
     }
 }

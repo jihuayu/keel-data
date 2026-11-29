@@ -759,6 +759,20 @@ impl KvConnection {
         )
     }
 
+    fn discard_sid(mut self, sid: i64) -> void {
+        let mut index = 0
+        while index < self.pending.len() {
+            let message = self.pending.iter_get(index)
+            if message.sid == sid {
+                let removed = self.pending.remove(index) orelse { return }
+                self.pending_size -= removed.byte_count()
+                removed.destroy()
+            } else {
+                index += 1
+            }
+        }
+    }
+
     fn request(mut self, subject: String, payload: ByteBuffer,
         deadline_ns: i64,
     ) -> Result[KvWireMessage, KvError] {
@@ -773,6 +787,16 @@ impl KvConnection {
         self.transport_send(payload, deadline_ns) catch |error| { return Err(error) }
         try self.send_text("\r\n", deadline_ns)
         let reply = try self.take_for(self.inbox_sid, Some(inbox), deadline_ns)
+        if let Some(header_block) = reply.headers {
+            let header_meta = kv_wire_parse_headers(header_block) catch |error| {
+                reply.destroy()
+                return Err(error)
+            }
+            if header_meta.status_code == 503 && reply.payload.is_empty() {
+                reply.destroy()
+                return Err(KvError.NoResponders)
+            }
+        }
         return Ok(reply)
     }
 
