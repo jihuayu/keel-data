@@ -302,8 +302,12 @@ fn broker_session(stream: TcpStream, mode: PullMode,
         try mock_send(stream, mock_delivery_frame(request, ACK_ONE, "first") ++ "PING\r\n" ++
             mock_delivery_frame(request, ACK_TWO, "second") ++ third,
         )
-        try mock_expect(stream, "PONG")
-        return mock_expect_unsub(stream, request.sid)
+        let line = try mock_line(stream)
+        if line == "PONG" {
+            return mock_expect_unsub(stream, request.sid)
+        }
+        require(starts_with(line, "UNSUB " ++ request.sid), "buffered expiry unsubscribe")
+        return Ok(void)
     }
     if mode == PullMode.Deleted {
         try mock_status(stream, request, "409 Conflict",

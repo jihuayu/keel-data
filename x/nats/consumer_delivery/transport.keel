@@ -91,6 +91,7 @@ struct DeliveryState {
     scratch: Mutex[DeliveryScratch],
     pending: Vec[DeliveryMessage],
     pending_bytes: i64,
+    pending_pong: bool,
     retired_sids: Vec[i64],
     next_sid: i64,
     max_message_bytes: i64,
@@ -120,6 +121,7 @@ impl DeliveryState {
             }),
             pending: Vec[DeliveryMessage].create(),
             pending_bytes: 0,
+            pending_pong: false,
             retired_sids: Vec[i64].create(),
             next_sid: 1,
             max_message_bytes: config.max_message_bytes,
@@ -701,6 +703,22 @@ impl DeliveryClient {
         return !state.closed && state.wire != None
     }
 
+    // Reports whether receive_for can still consume data without a socket read.
+    fn has_buffered(self, sid: i64) -> bool {
+        self.io.acquire()
+        defer self.io.release()
+        let state = self.state.get()
+        if state.closed || state.wire == None { return false }
+        for i in 0..state.pending.len() {
+            if state.pending.iter_get(i).sid == sid { return true }
+        }
+        let scratch = state.scratch.get()
+        if let Some(chunk) = scratch.chunk {
+            if scratch.offset < chunk.len() { return true }
+        }
+        return false
+    }
+
     pub fn ack_timeout_ns(self) -> i64 {
         return self.request_timeout_ns
     }
@@ -869,6 +887,7 @@ impl DeliveryClient {
             }
             pending_index += 1
         }
+        try send_pending_pong(self.reader, state, self.request_timeout_ns, deadline_ns)
         let wire = state.wire orelse { return Err(DeliveryError.Closed) }
         while true {
             let mut scratch = state.scratch.get()
@@ -914,9 +933,11 @@ impl DeliveryClient {
                 starts_with(line, "HMSG ") || starts_with(line, "HMSG\t") {
                 try begin_frame(state, line)
             } else if line == "PING" {
-                // A buffered PING can precede buffered deliveries after the read deadline.
-                let write_deadline = monotonic_now_ns().saturating_add(self.request_timeout_ns)
-                try send_locked(self.reader, state, "PONG\r\n", write_deadline)
+                // A buffered PING can precede buffered deliveries. Answer it
+                // within the caller's receive deadline, and leave the PONG
+                // pending for a later call if that deadline has no time left.
+                state.pending_pong = true
+                try send_pending_pong(self.reader, state, self.request_timeout_ns, deadline_ns)
             } else if line == "PONG" || line == "+OK" {
             } else if starts_with(line, "INFO ") {
                 let update = parse_nats_tls_info(byte_slice(line, 5, byte_len(line))) catch |error| {
@@ -1065,6 +1086,53 @@ fn message_sid_retired(state: DeliveryState, sid: i64) -> bool {
         if state.retired_sids.iter_get(i) == sid { return true }
     }
     return false
+}
+
+fn pong_write_deadline(deadline_ns: i64, request_timeout_ns: i64) -> i64 {
+    let request_deadline = monotonic_now_ns().saturating_add(request_timeout_ns)
+    if deadline_ns > 0 && deadline_ns < request_deadline { return deadline_ns }
+    return request_deadline
+}
+
+fn send_pending_pong(reader: TaskMgr, mut state: DeliveryState,
+    request_timeout_ns: i64, deadline_ns: i64,
+) -> Result[void, DeliveryError] {
+    if !state.pending_pong || delivery_wait_expired(deadline_ns) {
+        return Ok(void)
+    }
+    let wire = state.wire orelse { return Err(DeliveryError.Closed) }
+    let data = Bytes.owned_from_str("PONG\r\n") catch |error| {
+        return Err(delivery_bytes(error))
+    }
+    defer data.destroy()
+    let write_deadline = pong_write_deadline(deadline_ns, request_timeout_ns)
+    let outcome = wire_send(reader, wire, data, write_deadline)
+    if let Some(error) = outcome.error {
+        if outcome.sent == 0 {
+            if deadline_ns > 0 && delivery_wait_expired(write_deadline) {
+                return Ok(void)
+            }
+            if error == DeliveryError.Canceled || is_canceled() {
+                return Err(DeliveryError.Canceled)
+            }
+        }
+        state.close_wire()
+        return Err(error)
+    }
+    if !outcome.done {
+        if deadline_ns > 0 && delivery_wait_expired(write_deadline) {
+            return Ok(void)
+        }
+        if is_canceled() { return Err(DeliveryError.Canceled) }
+        state.close_wire()
+        return Err(DeliveryError.Closed)
+    }
+    if outcome.sent != data.len() {
+        state.close_wire()
+        return Err(DeliveryError.Protocol("partial NATS write"))
+    }
+    state.pending_pong = false
+    return Ok(void)
 }
 
 fn send_locked(reader: TaskMgr, state: DeliveryState, text: String,

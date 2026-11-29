@@ -239,6 +239,7 @@ impl PullSubscription {
                 match error {
                     DeliveryError.TimedOut => {
                         if delivery_wait_expired(self.request_deadline_ns) {
+                            if self.client.has_buffered(self.sid) { continue }
                             self.finish_failure(DeliveryError.RequestTimeout)
                             return Err(DeliveryError.RequestTimeout)
                         }
