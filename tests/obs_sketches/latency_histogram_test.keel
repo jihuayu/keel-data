@@ -1,0 +1,141 @@
+//! Unit, accuracy, merge, footprint, and allocation checks for LatencyHistogram.
+
+import x.obs.latency_histogram
+import std.fmt.{fmt_i64}
+
+extern "c" fn keel_rt_audit_alloc_total() -> i64
+
+fn relative_error_ok(actual: i64, expected: i64) -> bool {
+    let difference = if actual >= expected { actual - expected } else { expected - actual }
+    return difference * 100 <= expected
+}
+
+fn require_error(actual: i64, expected: i64, label: String) -> void {
+    if !relative_error_ok(actual, expected) {
+        println(label ++ ": actual=" ++ fmt_i64(actual) ++ " expected=" ++ fmt_i64(expected))
+    }
+    assert_msg(relative_error_ok(actual, expected), label ++ " within 1%")
+}
+
+fn test_empty_and_clamping() -> void {
+    let mut histogram = LatencyHistogram.create()
+    assert_eq(histogram.count(), 0 as u64)
+    assert_eq(histogram.min(), 0)
+    assert_eq(histogram.max(), 0)
+    assert_eq(histogram.quantile(0.5), 0)
+    assert_eq(histogram.quantile(-1.0), 0)
+
+    histogram.observe_us(-10)
+    histogram.observe_us(0)
+    histogram.observe_us(1)
+    histogram.observe_us(3_600_000_001)
+    assert_eq(histogram.count(), 4 as u64)
+    assert_eq(histogram.min(), 1)
+    assert_eq(histogram.max(), 3_600_000_000)
+    assert_eq(histogram.quantile(0.0), 1)
+    assert_eq(histogram.quantile(0.5), 1)
+    assert_eq(histogram.quantile(1.0), 3_600_000_000)
+    assert_eq(histogram.quantile(2.0), 3_600_000_000)
+
+    let mut nanos = LatencyHistogram.create()
+    nanos.observe_ns(1)
+    nanos.observe_ns(1999)
+    nanos.observe_ns(0)
+    assert_eq(nanos.count(), 3 as u64)
+    assert_eq(nanos.min(), 1)
+    assert_eq(nanos.max(), 1)
+}
+
+fn test_tail_accuracy() -> void {
+    let mut histogram = LatencyHistogram.create()
+    // 90% 10 us, 9% 1,000 us, 0.9% 100,000 us, 0.099% 1,000,000 us,
+    // and one 1-hour sample.
+    for _ in 0..90_000 { histogram.observe_us(10) }
+    for _ in 0..9_000 { histogram.observe_us(1_000) }
+    for _ in 0..900 { histogram.observe_us(100_000) }
+    for _ in 0..99 { histogram.observe_us(1_000_000) }
+    histogram.observe_us(3_600_000_000)
+    assert_eq(histogram.count(), 100_000 as u64)
+    require_error(histogram.quantile(0.50), 10, "P50 tail fixture")
+    require_error(histogram.quantile(0.90), 1_000, "P90 tail fixture")
+    require_error(histogram.quantile(0.99), 100_000, "P99 tail fixture")
+    require_error(histogram.quantile(0.999), 1_000_000, "P99.9 tail fixture")
+}
+
+fn test_unique_rank_accuracy() -> void {
+    let mut histogram = LatencyHistogram.create()
+    let mut value = 100_000
+    while value > 0 {
+        histogram.observe_us(value)
+        value -= 1
+    }
+    require_error(histogram.quantile(0.50), 50_000, "P50 unique ranks")
+    require_error(histogram.quantile(0.90), 90_000, "P90 unique ranks")
+    require_error(histogram.quantile(0.99), 99_000, "P99 unique ranks")
+    require_error(histogram.quantile(0.999), 99_900, "P99.9 unique ranks")
+}
+
+fn test_merge() -> void {
+    let mut first = LatencyHistogram.create()
+    first.observe_us(1)
+    first.observe_us(10)
+    let mut second = LatencyHistogram.create()
+    second.observe_us(1_000)
+    second.observe_us(3_600_000_000)
+    let mut third = LatencyHistogram.create()
+    third.observe_us(100)
+
+    let mut left = first
+    left.merge(second)
+    left.merge(third)
+    let mut right = second
+    right.merge(third)
+    let mut right_side = first
+    right_side.merge(right)
+
+    assert_eq(left.count(), right_side.count())
+    assert_eq(left.min(), right_side.min())
+    assert_eq(left.max(), right_side.max())
+    let mut q = 0.0
+    while q <= 1.0 {
+        require_error(left.quantile(q), right_side.quantile(q), "associative quantiles")
+        q += 0.01
+    }
+
+    let mut empty = LatencyHistogram.create()
+    let before = left.count()
+    empty.merge(left)
+    left.merge(LatencyHistogram.create())
+    assert_eq(empty.count(), before)
+    assert_eq(left.count(), before)
+    assert_eq(empty.min(), 1)
+    assert_eq(empty.max(), 3_600_000_000)
+}
+
+fn test_footprint_and_allocations() -> void {
+    assert_msg(sizeof[LatencyHistogram]() <= 4096, "histogram fits in 4 KiB")
+    let mut histogram = LatencyHistogram.create()
+    let mut other = LatencyHistogram.create()
+    other.observe_us(42)
+    let before = unsafe { keel_rt_audit_alloc_total() }
+    let mut index = 0
+    while index < 10_000 {
+        histogram.observe_us((index * 7919) % 3_600_000)
+        index += 1
+    }
+    let _ = histogram.quantile(0.999)
+    let _ = histogram.min()
+    let _ = histogram.max()
+    histogram.merge(other)
+    assert_eq(unsafe { keel_rt_audit_alloc_total() } - before, 0)
+}
+
+fn main() -> i64 {
+    test_empty_and_clamping()
+    test_tail_accuracy()
+    test_unique_rank_accuracy()
+    test_merge()
+    test_footprint_and_allocations()
+    println("LatencyHistogram PASS")
+    return 0
+}

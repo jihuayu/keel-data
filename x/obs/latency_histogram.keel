@@ -1,0 +1,168 @@
+//! Fixed-footprint logarithmic latency histogram.
+
+package x.obs
+
+// A representative is chosen at 101% of the lower edge and each bucket ends
+// before the next representative would exceed the 1% relative-error budget.
+// The resulting range from 1 us through 1 hour needs 967 counters.
+const LATENCY_HISTOGRAM_BUCKETS: i64 = 967
+const LATENCY_HISTOGRAM_MIN_US: i64 = 1
+const LATENCY_HISTOGRAM_MAX_US: i64 = 3_600_000_000
+const LATENCY_ANCHOR_STRIDE: i64 = 19
+const LATENCY_ANCHOR_COUNT: i64 = 51
+
+pub struct LatencyHistogram {
+    buckets: [967]u32,
+    anchors: [51]u32,
+    count: u64,
+    min_us: u32,
+    max_us: u32,
+}
+
+impl LatencyHistogram {
+    @no_alloc pub fn create() -> LatencyHistogram {
+        let mut histogram = LatencyHistogram {
+            buckets: [0 as u32; 967],
+            anchors: [0 as u32; 51],
+            count: 0,
+            min_us: 0,
+            max_us: 0,
+        }
+        let mut index = 0
+        let mut lower = LATENCY_HISTOGRAM_MIN_US
+        while index < LATENCY_HISTOGRAM_BUCKETS {
+            if index % LATENCY_ANCHOR_STRIDE == 0 {
+                histogram.anchors[index / LATENCY_ANCHOR_STRIDE] = lower as u32
+            }
+            lower = latency_upper(lower) + 1
+            index += 1
+        }
+        return histogram
+    }
+
+    // Values at or below zero clamp to 1 us. Values above one hour clamp to
+    // the maximum. Both cases count as one observation.
+    @no_alloc pub fn observe_us(mut self, value_us: i64) -> void {
+        let value = if value_us <= 0 {
+            LATENCY_HISTOGRAM_MIN_US
+        } else if value_us > LATENCY_HISTOGRAM_MAX_US {
+            LATENCY_HISTOGRAM_MAX_US
+        } else {
+            value_us
+        }
+        let bucket = self.bucket_for(value)
+        self.buckets[bucket] = self.buckets[bucket].saturating_add(1)
+        self.count = self.count.saturating_add(1)
+        if self.min_us == 0 || value < self.min_us as i64 {
+            self.min_us = value as u32
+        }
+        if value > self.max_us as i64 {
+            self.max_us = value as u32
+        }
+    }
+
+    // Fractional microseconds round up to 1 us. Zero and negative durations
+    // use the same 1 us lower clamp as observe_us.
+    @no_alloc pub fn observe_ns(mut self, value_ns: i64) -> void {
+        if value_ns <= 0 {
+            self.observe_us(LATENCY_HISTOGRAM_MIN_US)
+            return
+        }
+        let value_us = value_ns / 1000
+        self.observe_us(if value_us == 0 { LATENCY_HISTOGRAM_MIN_US } else { value_us })
+    }
+
+    pub fn count(self) -> u64 {
+        return self.count
+    }
+
+    pub fn min(self) -> i64 {
+        return self.min_us as i64
+    }
+
+    pub fn max(self) -> i64 {
+        return self.max_us as i64
+    }
+
+    // Nearest-rank quantiles use the stored bucket weights. This keeps the
+    // result well-defined if an individual u32 counter saturates.
+    pub fn quantile(self, q: f64) -> i64 {
+        if q != q || self.count == 0 { return 0 }
+        let mut stored: u64 = 0
+        for weight in self.buckets { stored = stored.saturating_add(weight as u64) }
+        if stored == 0 { return 0 }
+        let bounded = if q <= 0.0 { 0.0 } else if q >= 1.0 { 1.0 } else { q }
+        let scaled = bounded * stored as f64
+        let mut rank = scaled as u64
+        if (rank as f64) < scaled { rank = rank.saturating_add(1) }
+        if rank == 0 { rank = 1 }
+        if rank > stored { rank = stored }
+
+        let mut cumulative: u64 = 0
+        let mut lower = LATENCY_HISTOGRAM_MIN_US
+        let mut index = 0
+        while index < LATENCY_HISTOGRAM_BUCKETS {
+            cumulative = cumulative.saturating_add(self.buckets[index] as u64)
+            if cumulative >= rank {
+                let mut representative = latency_representative(lower)
+                if representative < self.min_us as i64 { representative = self.min_us as i64 }
+                if representative > self.max_us as i64 { representative = self.max_us as i64 }
+                return representative
+            }
+            lower = latency_upper(lower) + 1
+            index += 1
+        }
+        return self.max()
+    }
+
+    // Bucket counts and total count saturate independently. Merging is
+    // associative for already-saturated inputs because both operations are
+    // monotone and max/min selection is associative.
+    @no_alloc pub fn merge(mut self, other: LatencyHistogram) -> void {
+        let mut index = 0
+        while index < LATENCY_HISTOGRAM_BUCKETS {
+            self.buckets[index] = self.buckets[index].saturating_add(other.buckets[index])
+            index += 1
+        }
+        self.count = self.count.saturating_add(other.count)
+        if other.min_us != 0 {
+            if self.min_us == 0 || other.min_us < self.min_us { self.min_us = other.min_us }
+        }
+        if other.max_us > self.max_us { self.max_us = other.max_us }
+    }
+
+    // Values 1 through 98 occupy one bucket each. Binary-searching the sparse
+    // anchors leaves at most LATENCY_ANCHOR_STRIDE-1 recurrence steps.
+    @no_alloc fn bucket_for(self, value: i64) -> i64 {
+        if value <= 98 { return value - 1 }
+        let mut left = 0
+        let mut right = LATENCY_ANCHOR_COUNT - 1
+        while left < right {
+            let middle = (left + right + 1) / 2
+            if self.anchors[middle] as i64 <= value { left = middle } else { right = middle - 1 }
+        }
+        let mut index = left * LATENCY_ANCHOR_STRIDE
+        let mut lower = self.anchors[left] as i64
+        while index + 1 < LATENCY_HISTOGRAM_BUCKETS {
+            if value <= latency_upper(lower) { return index }
+            lower = latency_upper(lower) + 1
+            index += 1
+        }
+        return LATENCY_HISTOGRAM_BUCKETS - 1
+    }
+}
+
+@no_alloc fn latency_representative(lower: i64) -> i64 {
+    let representative = lower + lower / 100
+    return if representative > LATENCY_HISTOGRAM_MAX_US {
+        LATENCY_HISTOGRAM_MAX_US
+    } else {
+        representative
+    }
+}
+
+@no_alloc fn latency_upper(lower: i64) -> i64 {
+    let representative = latency_representative(lower)
+    let upper = 100 * representative / 99
+    return if upper > LATENCY_HISTOGRAM_MAX_US { LATENCY_HISTOGRAM_MAX_US } else { upper }
+}
