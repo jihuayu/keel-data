@@ -1,5 +1,4 @@
-//! Confined POSIX filesystem storage. Each key is a directory containing a
-//! private record file, so "a" and "a/b" can both hold objects.
+//! Confined POSIX filesystem storage with root-level records and stages.
 
 package x.blob
 
@@ -7,6 +6,7 @@ import operator
 
 import std.bytes.{Bytes}
 import std.collections.{Vec}
+import std.crypto.{sha256_hex}
 import std.task.{is_canceled}
 import std.text.{starts_with, byte_at}
 
@@ -18,16 +18,19 @@ struct FsFile {
 
 extern "c" fn keel_blob_fs_open(root: String) -> i64
 extern "c" fn keel_blob_fs_close(fd: i64) -> void
-extern "c" fn keel_blob_fs_file(root: i64, key: String) -> i64
+extern "c" fn keel_blob_fs_file(root: i64, key: String, name: String) -> i64
 extern "c" fn keel_blob_fs_read(fd: i64, offset: i64, out: *mut u8, count: i64) -> i64
 @no_suspend extern "c" fn keel_blob_fs_read_chunk(fd: i64, offset: i64, count: i64) -> i64
 @no_suspend extern "c" fn keel_blob_fs_chunk_address() -> i64
-extern "c" fn keel_blob_fs_stage(root: i64, key: String, typ: *mut u8, size: i64) -> i64
+extern "c" fn keel_blob_fs_stage(root: i64, key: String, name: String, typ: *mut u8, size: i64) -> i64
 extern "c" fn keel_blob_fs_append(stage: i64, data: *mut u8, size: i64) -> i64
 extern "c" fn keel_blob_fs_stage_etag(stage: i64, out: *mut u8) -> void
 extern "c" fn keel_blob_fs_publish(stage: i64, create_only: bool, etag: *mut u8, size: i64) -> i64
 extern "c" fn keel_blob_fs_abort(stage: i64) -> void
-extern "c" fn keel_blob_fs_delete(root: i64, key: String) -> i64
+extern "c" fn keel_blob_fs_delete(root: i64, key: String, name: String) -> i64
+extern "c" fn keel_blob_fs_has_record(root: i64, name: String) -> bool
+extern "c" fn keel_blob_fs_record_file(root: i64, name: String) -> i64
+extern "c" fn keel_blob_fs_next_record(handle: i64, name: *mut u8) -> i64
 extern "c" fn keel_blob_fs_open_dir(parent: i64, name: String) -> i64
 extern "c" fn keel_blob_fs_dir_fd(handle: i64) -> i64
 extern "c" fn keel_blob_fs_next_dir(handle: i64, name: *mut u8) -> i64
@@ -47,6 +50,13 @@ fn blob_fs_error(status: i64) -> BlobErr {
 }
 
 fn blob_fs_capability() -> BlobCapability { return BlobCapability.full(1) }
+
+// Hash the original key bytes, including their separators, into a lowercase
+// name independent of filesystem case folding and component length limits.
+// The record also carries the original bytes for identity checks and listing.
+fn blob_fs_record_name(key: String) -> String {
+    return ".keel-blob-object-" ++ sha256_hex(key)
+}
 
 fn blob_fs_buffer(size: i64) -> Result[Bytes, BlobErr] {
     let buffer = Bytes.owned_with_capacity(size) catch |_| { return Err(BlobErr.Corrupt) }
@@ -70,7 +80,7 @@ fn blob_fs_file_info(fd: i64) -> Result[FsFile, BlobErr] {
 fn blob_fs_open_file(root: i64, key: String) -> Result[FsFile, BlobErr] {
     if !blob_valid_key(key) { return Err(BlobErr.PermissionDenied) }
     if is_canceled() { return Err(BlobErr.Canceled) }
-    return blob_fs_file_info(unsafe { keel_blob_fs_file(root, key) })
+    return blob_fs_file_info(unsafe { keel_blob_fs_file(root, key, blob_fs_record_name(key)) })
 }
 
 fn blob_fs_close_file(file: FsFile) -> void { unsafe { keel_blob_fs_close(file.fd) } }
@@ -122,6 +132,17 @@ fn blob_fs_file_text(file: FsFile, offset: i64, count: i64) -> Result[String, Bl
     defer buffer.destroy()
     if buffer.len() != count { return Err(BlobErr.Corrupt) }
     return blob_fs_text(buffer)
+}
+
+fn blob_fs_key_size(file: FsFile) -> Result[i64, BlobErr] {
+    let bytes = try blob_fs_read_bytes(file.fd, 6, 2)
+    defer bytes.destroy()
+    if bytes.len() != 2 { return Err(BlobErr.Corrupt) }
+    let low = (bytes.at(0) orelse 0) as i64
+    let high = (bytes.at(1) orelse 0) as i64
+    let size = low + 256 * high
+    if size > 4095 || 40 + size > file.start { return Err(BlobErr.Corrupt) }
+    return Ok(size)
 }
 
 fn blob_fs_range_bytes(file: FsFile, offset: i64, max_bytes: i64) -> Result[Bytes, BlobErr] {
@@ -196,21 +217,22 @@ fn blob_fs_open_writer(root: i64, key: String, content_type: String,
     if is_canceled() { return Err(BlobErr.Canceled) }
     let typ = Bytes.owned_from_str(content_type) catch |_| { return Err(BlobErr.Corrupt) }
     defer typ.destroy()
-    let handle = unsafe { keel_blob_fs_stage(root, key, typ.as_mut_ptr(), typ.len()) }
+    let handle = unsafe { keel_blob_fs_stage(root, key, blob_fs_record_name(key), typ.as_mut_ptr(), typ.len()) }
     if handle < 0 { return Err(blob_fs_error(handle)) }
     let stage = FsUpload { handle: handle, create_only: opts.if_none_match_star, expected: opts.if_match_etag }
     return Ok(blob_multipart_writer(stage, blob_fs_capability().min_part_bytes))
 }
 
-fn blob_fs_list(parent: i64, name: String, key: String, prefix: String,
-           entries: Vec[BlobEntry]) -> Result[void, BlobErr] {
+fn blob_fs_list_legacy(root: i64, parent: i64, name: String, key: String, prefix: String,
+                       entries: Vec[BlobEntry]) -> Result[void, BlobErr] {
     if is_canceled() { return Err(BlobErr.Canceled) }
     let handle = unsafe { keel_blob_fs_open_dir(parent, name) }
     if handle == -1 || handle == -3 { return Ok(void) }
     if handle < 0 { return Err(blob_fs_error(handle)) }
     defer { unsafe { keel_blob_fs_close_dir(handle) } }
     let dir = unsafe { keel_blob_fs_dir_fd(handle) }
-    if key != "" && starts_with(key, prefix) {
+    if key != "" && starts_with(key, prefix) &&
+       !unsafe { keel_blob_fs_has_record(root, blob_fs_record_name(key)) } {
         let fd = unsafe { keel_blob_fs_dir_file(dir) }
         if fd >= 0 {
             let file = try blob_fs_file_info(fd)
@@ -232,7 +254,34 @@ fn blob_fs_list(parent: i64, name: String, key: String, prefix: String,
         if !blob_valid_key(child) { continue }
         let path = if key == "" { child } else { key ++ "/" ++ child }
         if path.len <= 4095 && (starts_with(path, prefix) || starts_with(prefix, path ++ "/")) {
-            try blob_fs_list(dir, child, path, prefix, entries)
+            try blob_fs_list_legacy(root, dir, child, path, prefix, entries)
+        }
+    }
+    return Ok(void)
+}
+
+fn blob_fs_list_records(root: i64, prefix: String, entries: Vec[BlobEntry]) -> Result[void, BlobErr] {
+    let handle = unsafe { keel_blob_fs_open_dir(root, ".") }
+    if handle < 0 { return Err(blob_fs_error(handle)) }
+    defer { unsafe { keel_blob_fs_close_dir(handle) } }
+    let name_buf = try blob_fs_buffer(255)
+    defer name_buf.destroy()
+    while true {
+        if is_canceled() { return Err(BlobErr.Canceled) }
+        let size = unsafe { keel_blob_fs_next_record(handle, name_buf.as_mut_ptr()) }
+        if size < 0 { return Err(blob_fs_error(size)) }
+        if size == 0 { return Ok(void) }
+        name_buf.set_len(size)
+        let name = try blob_fs_text(name_buf)
+        let fd = unsafe { keel_blob_fs_record_file(root, name) }
+        if fd == -1 || fd == -3 { continue }
+        let file = try blob_fs_file_info(fd)
+        defer blob_fs_close_file(file)
+        let key = try blob_fs_file_text(file, 40, try blob_fs_key_size(file))
+        if !blob_valid_key(key) || blob_fs_record_name(key) != name { return Err(BlobErr.Corrupt) }
+        if starts_with(key, prefix) {
+            let etag = try blob_fs_file_text(file, 8, 32)
+            entries.push(BlobEntry { key: key, size: file.size, etag: etag })
         }
     }
     return Ok(void)
@@ -279,7 +328,8 @@ impl BlobOperator for FsBlob {
         let file = try blob_fs_open_file(self.root, key)
         defer blob_fs_close_file(file)
         let etag = try blob_fs_file_text(file, 8, 32)
-        let content_type = try blob_fs_file_text(file, 40, file.start - 40)
+        let type_start = 40 + (try blob_fs_key_size(file))
+        let content_type = try blob_fs_file_text(file, type_start, file.start - type_start)
         return Ok(BlobStat { key: blob_copy_text(key), size: file.size, etag: etag, content_type: content_type })
     }
 
@@ -318,7 +368,7 @@ impl BlobOperator for FsBlob {
     pub fn delete(self, key: String) -> Result[void, BlobErr] {
         if !blob_valid_key(key) { return Err(BlobErr.PermissionDenied) }
         if is_canceled() { return Err(BlobErr.Canceled) }
-        let status = unsafe { keel_blob_fs_delete(self.root, key) }
+        let status = unsafe { keel_blob_fs_delete(self.root, key, blob_fs_record_name(key)) }
         if status < 0 { return Err(blob_fs_error(status)) }
         return Ok(void)
     }
@@ -327,7 +377,8 @@ impl BlobOperator for FsBlob {
         if !blob_valid_prefix(prefix) { return Err(BlobErr.PermissionDenied) }
         let entries = Vec[BlobEntry].create()
         errdefer entries.destroy()
-        try blob_fs_list(self.root, ".", "", prefix, entries)
+        try blob_fs_list_records(self.root, prefix, entries)
+        try blob_fs_list_legacy(self.root, self.root, ".", "", prefix, entries)
         blob_sort_entries(entries)
         return Ok(entries)
     }

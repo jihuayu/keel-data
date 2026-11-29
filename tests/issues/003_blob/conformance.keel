@@ -8,6 +8,7 @@ import x.blob.{BlobErr, BlobOperator, FsBlob, MemBlob, PutOpts}
 
 extern "c" fn symlink(target: String, path: String) -> i32
 extern "c" fn unlink(path: String) -> i32
+extern "c" fn rename(from: String, to: String) -> i32
 
 fn expect_error[T](result: Result[T, BlobErr], expected: BlobErr, operation: String) -> void {
     match result {
@@ -324,6 +325,100 @@ fn verify_reopen(a: FsBlob, root: String) -> Result[void, BlobErr] {
     return Ok(void)
 }
 
+fn verify_fs_namespace(cwd: OsFs, root: String, outside: String, fs: FsBlob,
+                       dst: FsBlob) -> Result[void, BlobErr] {
+    let first = Bytes.owned_from_str("first") catch |_| { return Err(BlobErr.Corrupt) }
+    defer first.destroy()
+    let second = Bytes.owned_from_str("other") catch |_| { return Err(BlobErr.Corrupt) }
+    defer second.destroy()
+    let _ = try fs.put_with("Folder/Case", first, PutOpts.create_only(""))
+    let _ = try fs.put_with("Folder/case", second, PutOpts.create_only(""))
+    let _ = try fs.put_with("folder/Case", second, PutOpts.create_only(""))
+    let entries = try fs.list_prefix("Folder/")
+    defer entries.destroy()
+    assert_eq(entries.len(), 2)
+    assert_eq(entries.index_get(0).key, "Folder/Case")
+    assert_eq(entries.index_get(1).key, "Folder/case")
+    try fs.delete("Folder/case")
+    let upper = try fs.read("Folder/Case", 5)
+    defer upper.destroy()
+    assert_msg(upper.eq(first), "deleting the lowercase key must preserve the uppercase object")
+    let lower = try fs.read("folder/Case", 5)
+    defer lower.destroy()
+    assert_msg(lower.eq(second), "parent component case must distinguish objects")
+    try fs.delete("Folder/Case")
+    try fs.delete("folder/Case")
+
+    let mut component = ""
+    while component.len < 255 { component = component ++ "A" }
+    let mut long_key = component
+    while long_key.len < 4095 { long_key = long_key ++ "/" ++ component }
+    let _ = try fs.put(long_key, first)
+    let long_entry = try fs.list_prefix(long_key)
+    defer long_entry.destroy()
+    assert_eq(long_entry.len(), 1)
+    assert_eq(long_entry.index_get(0).key, long_key)
+    try fs.delete(long_key)
+
+    cwd.mkdir_all(root ++ "/relocated") catch |_| { return Err(BlobErr.Corrupt) }
+    using let mut upload = try fs.open_multipart_writer("relocated", "")
+    try upload.write_part(second)
+    assert_eq(unsafe { rename(root ++ "/relocated", outside ++ "/relocated") } as i64, 0)
+    defer { cwd.remove(outside ++ "/relocated") catch |_| { assert_msg(false, "stage leaked outside root") } }
+    let _ = try upload.complete()
+    expect_error(dst.stat("relocated"), BlobErr.NotFound, "publication escaped the root")
+    let published = try fs.read("relocated", 5)
+    defer published.destroy()
+    assert_msg(published.eq(second), "stage must publish in its original root")
+    try fs.delete("relocated")
+
+    {
+        using let mut abandoned = try fs.open_multipart_writer("deep/abandoned/path", "")
+        try abandoned.write_part(first)
+    }
+    expect_error(fs.put_with("deep/failed/path", first, PutOpts.create("", false, Some("missing"))),
+                 BlobErr.PreconditionFailed, "failed CAS must leave no namespace")
+    let _ = try fs.put("deep/deleted/path", first)
+    try fs.delete("deep/deleted/path")
+    assert_msg(!cwd.exists(root ++ "/deep"), "transient nested keys left directories behind")
+    return Ok(void)
+}
+
+fn verify_legacy_root(cwd: OsFs, root: String, fs: FsBlob) -> Result[void, BlobErr] {
+    let tag = "0123456789abcdef0123456789abcdef"
+    let record = Bytes.owned_from_str("KBL1...." ++ tag ++ "told") catch |_| { return Err(BlobErr.Corrupt) }
+    defer record.destroy()
+    record.set(4, 1) catch |_| { return Err(BlobErr.Corrupt) }
+    record.set(5, 0) catch |_| { return Err(BlobErr.Corrupt) }
+    record.set(6, 0) catch |_| { return Err(BlobErr.Corrupt) }
+    record.set(7, 0) catch |_| { return Err(BlobErr.Corrupt) }
+    cwd.mkdir_all(root ++ "/Legacy/Child") catch |_| { return Err(BlobErr.Corrupt) }
+    cwd.write_bytes_atomic(root ++ "/Legacy/.keel-blob-data", record) catch |_| { return Err(BlobErr.Corrupt) }
+    cwd.write_bytes_atomic(root ++ "/Legacy/Child/.keel-blob-data", record) catch |_| { return Err(BlobErr.Corrupt) }
+    let info = try fs.stat("Legacy")
+    assert_eq(info.etag, tag)
+    assert_eq(info.content_type, "t")
+    assert_eq(info.size, 3)
+    expect_error(fs.stat("legacy"), BlobErr.NotFound, "legacy lookup must match stored case")
+    let entries = try fs.list_prefix("Legacy")
+    defer entries.destroy()
+    assert_eq(entries.len(), 2)
+
+    let input = Bytes.owned_from_str("new") catch |_| { return Err(BlobErr.Corrupt) }
+    defer input.destroy()
+    let migrated = try fs.put_with("Legacy", input, PutOpts.create("", false, Some(tag)))
+    let merged = try fs.list_prefix("Legacy")
+    defer merged.destroy()
+    assert_eq(merged.len(), 2)
+    assert_eq(merged.index_get(0).etag, migrated)
+    try fs.delete("Legacy")
+    expect_error(fs.stat("Legacy"), BlobErr.NotFound, "deleting a migrated key must not expose stale data")
+    assert_msg(cwd.exists(root ++ "/Legacy/Child"), "parent delete must preserve legacy descendants")
+    try fs.delete("Legacy/Child")
+    assert_msg(!cwd.exists(root ++ "/Legacy"), "last legacy child must prune empty ancestors")
+    return Ok(void)
+}
+
 fn fs_conformance() -> void {
     let cwd = OsFs.open(".") catch |_| { assert_msg(false, "open cwd"); return }
     defer cwd.destroy()
@@ -339,21 +434,13 @@ fn fs_conformance() -> void {
     defer dst.destroy()
 
     verify_object_matrix(fs) catch |_| { assert_msg(false, "filesystem operation matrix") }
-    cwd.remove(root ++ "/object/a") catch |_| { assert_msg(false, "remove first child directory") }
-    cwd.remove(root ++ "/object/z") catch |_| { assert_msg(false, "remove second child directory") }
-    cwd.remove(root ++ "/object") catch |_| { assert_msg(false, "remove object directory") }
     verify_key_rules(fs)
-    // An If-Match attempt on a missing key leaves an empty directory.
-    cwd.remove(root ++ "/missing") catch |_| { assert_msg(false, "remove missing-key directory") }
     verify_cas(fs, second) catch |_| { assert_msg(false, "filesystem CAS races") }
-    cwd.remove(root ++ "/race-create") catch |_| { assert_msg(false, "remove create race directory") }
-    cwd.remove(root ++ "/race-match") catch |_| { assert_msg(false, "remove match race directory") }
     verify_canceled_upload(fs)
-    cwd.remove(root ++ "/canceled") catch |_| { assert_msg(false, "canceled upload left staged data") }
     verify_reopen(fs, root) catch |_| { assert_msg(false, "filesystem metadata and payload persistence") }
-    cwd.remove(root ++ "/persistent") catch |_| { assert_msg(false, "remove persistent object directory") }
     verify_symlink(root, outside, fs, dst) catch |_| { assert_msg(false, "symlink confinement") }
-    cwd.remove(outside ++ "/existing") catch |_| { assert_msg(false, "remove sibling object directory") }
+    verify_fs_namespace(cwd, root, outside, fs, dst) catch |_| { assert_msg(false, "filesystem namespace") }
+    verify_legacy_root(cwd, root, fs) catch |_| { assert_msg(false, "legacy filesystem records") }
 }
 
 fn main() -> void {

@@ -53,8 +53,6 @@ fn snapshots_and_stages() -> void {
     defer cwd.destroy()
     let root = cwd.temp_dir() catch |_| { assert_msg(false, "create temp root"); return }
     defer {
-        cwd.remove(root ++ "/key") catch |_| { assert_msg(false, "remove key directory") }
-        cwd.remove(root ++ "/abandoned") catch |_| { assert_msg(false, "remove aborted directory") }
         cwd.remove(root) catch |_| { assert_msg(false, "remove temp root") }
     }
     let fs = FsBlob.open(root) catch |_| { assert_msg(false, "open FsBlob"); return }
