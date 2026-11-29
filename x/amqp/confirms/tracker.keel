@@ -231,6 +231,11 @@ impl ConfirmTracker {
                 results.destroy()
                 return Err(ConfirmError.Protocol("publisher confirms still pending"))
             }
+            if entry.outcome == None {
+                if let Some(returned) = entry.owned_return { returned.destroy() }
+                results.destroy()
+                return Err(ConfirmError.Protocol("publisher confirms still pending"))
+            }
             let result = entry.confirmation() orelse {
                 results.destroy()
                 return Err(ConfirmError.Protocol("publisher confirms still pending"))

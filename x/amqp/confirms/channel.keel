@@ -266,10 +266,10 @@ impl AmqpConfirmChannel {
                 return Err(e)
             }
             if remaining == 0 {
+                self.returning = None
                 if !self.tracker.record_owned_return(returning.seqno, returning.metadata) {
                     return Err(ConfirmError.Protocol("Basic.Return has no matching mandatory publish"))
                 }
-                self.returning = None
             } else { self.returning = Some(returning) }
             return Ok(void)
         }
