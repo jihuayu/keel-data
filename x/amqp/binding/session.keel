@@ -6,10 +6,8 @@ import wire
 import tls_setup
 
 import std.bytes.{ByteBuffer}
-import std.net.{TcpStream}
-import std.task.{monotonic_now_ns}
 import std.text.scan.{byte_at, byte_len, contains}
-import std.tls.{TlsErr, TlsStream}
+import std.tls.{TlsStream}
 import x.amqp.{AmqpConfig}
 import x.amqp.tls.{AmqpEndpoint, AmqpTlsConfig, AmqpTlsError, AmqpTlsFrame, AmqpTlsSession, amqp_select_tls}
 
@@ -112,15 +110,7 @@ fn binding_connect_session(url: String, config: Option[AmqpTlsConfig], deadline_
         binding_has_nul(settings.user) || binding_has_nul(settings.password) || binding_has_nul(settings.vhost) {
         return Err(AmqpTlsError.Invalid("invalid AMQP connection settings"))
     }
-    let mut tcp = TcpStream.connect(endpoint.host, endpoint.port) catch |e| {
-        if monotonic_now_ns() >= deadline_ns { return Err(AmqpTlsError.Tls(TlsErr.TimedOut)) }
-        return Err(AmqpTlsError.Network(e))
-    }
-    if monotonic_now_ns() >= deadline_ns {
-        tcp.close()
-        return Err(AmqpTlsError.Tls(TlsErr.TimedOut))
-    }
-    let stream = try binding_tls_upgrade(tcp, tls, deadline_ns)
+    let stream = try binding_tls_connect(endpoint, tls, deadline_ns)
     let mut session = BindingTlsSession { stream: Some(stream), frame_max: 4096, channel_max: 0, heartbeat_secs: 0 }
     session.handshake(settings) catch |e| { session.destroy(); return Err(e) }
     return Ok(session)

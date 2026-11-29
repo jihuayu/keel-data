@@ -3,13 +3,14 @@
 package x.amqp.binding
 
 import wire
+import tls_trust
 
 import std.bytes.{ByteBuffer}
 import std.net.{TcpStream}
 import std.sync.{Completion, SyncErr}
 import std.task.{monotonic_now_ns}
 import std.tls.{TlsClientConfig, TlsErr, TlsStream}
-import x.amqp.tls.{AmqpTlsError}
+import x.amqp.tls.{AmqpEndpoint, AmqpTlsError}
 
 extern "c" fn keel_os_thread_start(thread: *mut usize, entry: fn(*mut BindingTlsJob) -> void, job: *mut BindingTlsJob) -> bool
 extern "c" fn keel_os_thread_detach(thread: usize) -> void
@@ -47,7 +48,7 @@ impl[T] BindingOperationSlot[T] {
 struct BindingTlsJob {
     storage: ByteBuffer,
     hostname: ByteBuffer,
-    ca_file: ByteBuffer,
+    trust: BindingTlsTrust,
     tcp: TcpStream,
     deadline_ns: i64,
     ready: Completion,
@@ -55,20 +56,13 @@ struct BindingTlsJob {
     outcome: BindingOperationSlot[Option[Result[TlsStream, TlsErr]]],
 }
 
-// OpenSSL can block before entering its deadline-aware socket loop. The
-// native thread owns its inputs and takes responsibility for cleanup if the
-// caller's wait expires. Only the caller performs the TCP dial.
-fn binding_tls_upgrade(tcp: TcpStream, config: TlsClientConfig, deadline_ns: i64) -> Result[TlsStream, AmqpTlsError] {
-    let job = binding_tls_start(tcp, config, deadline_ns) catch |e| {
-        let mut owned = tcp
-        owned.close()
-        return Err(e)
-    }
+fn binding_tls_connect(endpoint: AmqpEndpoint, config: TlsClientConfig, deadline_ns: i64) -> Result[TlsStream, AmqpTlsError] {
+    let job = try binding_tls_start(endpoint, config, deadline_ns)
     defer job.release()
     let error = binding_tls_wait_error(job.ready.wait_until(deadline_ns), deadline_ns)
     if let Some(e) = error {
         // Our reference keeps the descriptor alive until shutdown returns.
-        let _ = unsafe { shutdown(tcp.fd, SOCKET_SHUT_RDWR) }
+        let _ = unsafe { shutdown(job.tcp.fd, SOCKET_SHUT_RDWR) }
         return Err(e)
     }
     let outcome = job.outcome.get() orelse { return Err(AmqpTlsError.Tls(TlsErr.Canceled)) }
@@ -88,11 +82,19 @@ fn binding_tls_wait_error(move waited: Result[void, SyncErr], deadline_ns: i64) 
     return None
 }
 
-fn binding_tls_start(tcp: TcpStream, config: TlsClientConfig, deadline_ns: i64) -> Result[BindingTlsJob, AmqpTlsError] {
+fn binding_tls_start(endpoint: AmqpEndpoint, config: TlsClientConfig, deadline_ns: i64) -> Result[BindingTlsJob, AmqpTlsError] {
+    let trust = try binding_tls_trust(config.ca_file, deadline_ns)
+    errdefer trust.destroy()
+    if monotonic_now_ns() >= deadline_ns { return Err(AmqpTlsError.Tls(TlsErr.TimedOut)) }
+    // Dial in the caller's execution context to preserve its egress policy.
+    let mut tcp = TcpStream.connect(endpoint.host, endpoint.port) catch |e| {
+        if monotonic_now_ns() >= deadline_ns { return Err(AmqpTlsError.Tls(TlsErr.TimedOut)) }
+        return Err(AmqpTlsError.Network(e))
+    }
+    errdefer tcp.close()
+    if monotonic_now_ns() >= deadline_ns { return Err(AmqpTlsError.Tls(TlsErr.TimedOut)) }
     let hostname = try binding_c_string(config.hostname)
     errdefer hostname.destroy()
-    let ca_file = try binding_c_string(config.ca_file)
-    errdefer ca_file.destroy()
     let ready = Completion.try_create() orelse { return Err(AmqpTlsError.OutOfMemory) }
     errdefer ready.destroy()
     let references = try BindingOperationSlot[i64].create(2)
@@ -102,7 +104,7 @@ fn binding_tls_start(tcp: TcpStream, config: TlsClientConfig, deadline_ns: i64) 
     let storage = try binding_buffer(sizeof[BindingTlsJob]())
     errdefer storage.destroy()
     let job = BindingTlsJob {
-        storage: storage, hostname: hostname, ca_file: ca_file, tcp: tcp,
+        storage: storage, hostname: hostname, trust: trust, tcp: tcp,
         deadline_ns: deadline_ns, ready: ready, references: references, outcome: outcome,
     }
     let address = unsafe { storage.as_mut_ptr() as *mut BindingTlsJob }
@@ -117,19 +119,11 @@ fn binding_tls_start(tcp: TcpStream, config: TlsClientConfig, deadline_ns: i64) 
     return Ok(job)
 }
 
-fn binding_c_string(value: String) -> Result[ByteBuffer, AmqpTlsError] {
-    let data = try binding_buffer(value.len + 1)
-    errdefer data.destroy()
-    data.append_str(value) catch |e| { return Err(binding_bytes_error(e)) }
-    try binding_write(data, 0, 1)
-    return Ok(data)
-}
-
 fn binding_tls_worker(address: *mut BindingTlsJob) -> void {
     let job = unsafe { *address }
     let config = TlsClientConfig {
         hostname: unsafe { keel_bytes_borrow_cstr(job.hostname.runtime_handle(), 0) },
-        ca_file: unsafe { keel_bytes_borrow_cstr(job.ca_file.runtime_handle(), 0) },
+        ca_file: unsafe { keel_bytes_borrow_cstr(job.trust.path.runtime_handle(), 0) },
         deadline_ns: job.deadline_ns as u64,
     }
     job.outcome.set(Some(TlsStream.connect(job.tcp, config)))
@@ -156,13 +150,13 @@ impl BindingTlsJob {
         let references = self.references
         let outcome = self.outcome
         let hostname = self.hostname
-        let ca_file = self.ca_file
+        let trust = self.trust
         let storage = self.storage
         ready.destroy()
         references.destroy()
         outcome.destroy()
         hostname.destroy()
-        ca_file.destroy()
+        trust.destroy()
         storage.destroy()
     }
 }

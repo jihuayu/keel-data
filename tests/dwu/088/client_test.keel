@@ -6,7 +6,6 @@ import std.bytes.{ByteBuffer}
 import std.encoding.{hex_decode}
 import std.fmt.{fmt_i64}
 import std.fs.{OsFs}
-import std.io.{Reactor}
 import std.net.{NetErr, TcpListener}
 import std.sync.{Channel}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns, with_cancel_shield}
@@ -18,6 +17,8 @@ extern "c" fn mkfifo(path: String, mode: u32) -> i32
 extern "c" fn open(path: String, flags: i32) -> i32
 extern "c" fn close(fd: i32) -> i32
 extern "c" fn unlink(path: String) -> i32
+extern "c" fn accept(fd: i32, address: usize, length: usize) -> i32
+extern "c" fn waitpid(pid: i32, status: usize, options: i32) -> i32
 
 // Runtime storage for keel_net_egress_policy_t from rt_net_public.h.
 @repr(.c)
@@ -482,37 +483,41 @@ fn verify_blocked_ca_deadline(mgr: TaskMgr) -> void {
     let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| { return fail[void]("bind CA test listener") }
     defer listener.close()
     let url = "amqps://127.0.0.1:" ++ fmt_i64(listener.port)
-    // Hold both ends open with no data so OpenSSL blocks in the CA read.
+
+    // Without a writer the CA source blocks on open.
+    let connect_deadline = monotonic_now_ns() + 250000000
+    expect_ca_timeout(url, fifo, connect_deadline)
+    let finished = monotonic_now_ns()
+    assert_msg(finished >= connect_deadline && finished < connect_deadline + 1000000000,
+        "connect returned at the CA open deadline")
+
+    // With a writer and no data the CA source instead blocks on read.
     let keeper = unsafe { open(fifo, 2) } // O_RDWR
     assert_msg(keeper >= 0, "hold CA FIFO open")
-    let timer = Reactor.create()
-    defer timer.destroy()
+    defer { assert_eq(unsafe { close(keeper) }, 0) }
     let scope = TaskScope.create(mgr, deadline())
     defer scope.destroy()
     scope.spawn(move || {
-        defer { assert_eq(unsafe { close(keeper) }, 0) }
-        timer.sleep_ns(2500000000) catch |_| { fail[void]("delay CA FIFO EOF") }
-    }) catch |_| {
-        let _ = unsafe { close(keeper) }
-        return fail[void]("spawn CA FIFO keeper")
+        with_cancel_shield(250, || { expect_ca_timeout(url, fifo, deadline()) })
+    }) catch |_| { return fail[void]("spawn blocked CA reader") }
+    assert_msg(scope.join() == 0, "CA reader returned while the FIFO was still blocked")
+    assert_eq(unsafe { waitpid(-1, 0, 1) }, -1) // WNOHANG. Both readers were reaped.
+
+    // The underlying listener is nonblocking. Neither attempt may dial it.
+    let peer = unsafe { accept(listener.fd as i32, 0, 0) }
+    if peer >= 0 {
+        let _ = unsafe { close(peer) }
+        fail[void]("blocked CA load opened a TCP connection")
     }
-    let connect_deadline = monotonic_now_ns() + 500000000
+}
+
+fn expect_ca_timeout(url: String, fifo: String, connect_deadline: i64) -> void {
     let config = AmqpTlsConfig.create(fifo).with_deadline_ns(connect_deadline as u64)
     match BindingClient.connect(url, Some(config), 7, 0) {
         Err(AmqpTlsError.Tls(TlsErr.TimedOut)) => {},
         Ok(client) => { client.destroy(); fail[void]("empty CA FIFO connected") },
         Err(_) => { fail[void]("blocked CA load returned the wrong error") },
     }
-    let finished = monotonic_now_ns()
-    assert_msg(finished >= connect_deadline && finished < connect_deadline + 1000000000,
-        "connect returned before the blocked CA load finished")
-    let mut peer = listener.accept() catch |_| { return fail[void]("accept CA test connection") }
-    defer peer.close()
-    let eof = peer.recv_owned_bytes(1) catch |_| { return fail[void]("read CA test connection") }
-    defer eof.destroy()
-    assert_msg(eof.is_empty(), "timed-out CA load disconnected its peer")
-    assert_msg(monotonic_now_ns() < connect_deadline + 1000000000, "peer disconnected while the CA load was still blocked")
-    assert_msg(scope.join() == 0, "CA FIFO keeper released")
 }
 
 fn main() -> i64 {

@@ -1,0 +1,94 @@
+//! Snapshot explicit CA bundles before starting the TLS worker.
+
+package x.amqp.binding
+
+import wire
+
+import std.bytes.{ByteBuffer}
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.os.{OsErr, run_process}
+import std.task.{monotonic_now_ns, worker_index}
+import std.text.scan.{byte_at}
+import std.tls.{TlsErr}
+import x.amqp.tls.{AmqpTlsError}
+
+extern "c" fn tmpfile() -> usize
+extern "c" fn fileno(file: usize) -> i32
+extern "c" fn ioctl(fd: i32, request: usize) -> i32
+extern "c" fn fwrite(data: *mut u8, size: usize, count: usize, file: usize) -> usize
+extern "c" fn fseek(file: usize, offset: i64, whence: i32) -> i32
+extern "c" fn fclose(file: usize) -> i32
+
+const BINDING_CA_MAX_BYTES: i64 = 16 * 1024 * 1024
+const BINDING_SEEK_SET: i32 = 0
+
+@cfg(target_os: "macos")
+const BINDING_FIOCLEX: usize = 0x20006601
+@cfg(target_os: "linux")
+const BINDING_FIOCLEX: usize = 0x5451
+
+fn binding_c_string(value: String) -> Result[ByteBuffer, AmqpTlsError] {
+    let data = try binding_buffer(value.len + 1)
+    errdefer data.destroy()
+    data.append_str(value) catch |e| { return Err(binding_bytes_error(e)) }
+    try binding_write(data, 0, 1)
+    return Ok(data)
+}
+
+struct BindingTlsTrust {
+    file: usize,
+    path: ByteBuffer,
+}
+
+impl BindingTlsTrust {
+    fn destroy(self) -> void {
+        if self.file != 0 { let _ = unsafe { fclose(self.file) } }
+        self.path.destroy()
+    }
+}
+
+fn binding_tls_trust(ca_file: String, deadline_ns: i64) -> Result[BindingTlsTrust, AmqpTlsError] {
+    if ca_file == "" { return Ok(BindingTlsTrust { file: 0, path: try binding_c_string("") }) }
+
+    // A child process can be terminated and reaped if opening or reading the
+    // CA path blocks. Bound its output as well as the time spent reading it.
+    let args = Vec[String].create()
+    defer args.destroy()
+    args.push("-c")
+    args.push(fmt_i64(BINDING_CA_MAX_BYTES + 1))
+    // Prefix relative paths so head treats even a path named '-' as a file.
+    args.push(if byte_at(ca_file, 0) == 47 { ca_file } else { "./" ++ ca_file })
+    let remaining = deadline_ns - monotonic_now_ns()
+    if remaining <= 0 { return Err(AmqpTlsError.Tls(TlsErr.TimedOut)) }
+    let output = run_process("/usr/bin/head", args, BINDING_CA_MAX_BYTES + 1, remaining) catch |e| {
+        // Native task cancellation is masked by the connect shield until its
+        // deadline. Process capture reports expiration of that shield as cancellation.
+        if monotonic_now_ns() >= deadline_ns || (e == OsErr.Canceled && worker_index() >= 0) {
+            return Err(AmqpTlsError.Tls(TlsErr.TimedOut))
+        }
+        if e == OsErr.Canceled { return Err(AmqpTlsError.Tls(TlsErr.Canceled)) }
+        return Err(AmqpTlsError.Tls(TlsErr.BadConfig))
+    }
+    defer output.destroy()
+    if output.timed_out || monotonic_now_ns() >= deadline_ns {
+        return Err(AmqpTlsError.Tls(TlsErr.TimedOut))
+    }
+    let size = output.stdout.len()
+    if output.signaled || output.exit_code != 0 || size == 0 || size > BINDING_CA_MAX_BYTES {
+        return Err(AmqpTlsError.Tls(TlsErr.BadConfig))
+    }
+
+    // std.tls takes a path. OpenSSL reads the anonymous snapshot through a
+    // descriptor path, so it never reopens the original CA source.
+    let file = unsafe { tmpfile() }
+    if file == 0 { return Err(AmqpTlsError.Tls(TlsErr.IoFailed)) }
+    errdefer { let _ = unsafe { fclose(file) } }
+    let fd = unsafe { fileno(file) }
+    if fd < 0 || unsafe { ioctl(fd, BINDING_FIOCLEX) } != 0 ||
+        unsafe { fwrite(output.stdout.as_mut_ptr(), 1, size as usize, file) } != size as usize ||
+        unsafe { fseek(file, 0, BINDING_SEEK_SET) } != 0 {
+        return Err(AmqpTlsError.Tls(TlsErr.IoFailed))
+    }
+    return Ok(BindingTlsTrust { file: file, path: try binding_c_string("/dev/fd/" ++ fmt_i64(fd as i64)) })
+}
