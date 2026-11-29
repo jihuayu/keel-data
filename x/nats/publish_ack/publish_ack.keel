@@ -1,0 +1,7 @@
+//! JetStream publish acknowledgements over the NATS protocol.
+
+package x.nats.publish_ack
+
+import ack
+import errors
+import headers
