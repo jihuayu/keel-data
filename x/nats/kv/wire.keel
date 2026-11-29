@@ -75,6 +75,7 @@ struct KvSpan {
 
 struct KvHeaderMeta {
     status_code: i64,
+    stream: Option[String],
     subject: Option[String],
     sequence: Option[i64],
     timestamp: Option[String],
@@ -86,7 +87,7 @@ struct KvHeaderMeta {
 impl KvHeaderMeta {
     fn create() -> KvHeaderMeta {
         return KvHeaderMeta {
-            status_code: 0, subject: None, sequence: None, timestamp: None,
+            status_code: 0, stream: None, subject: None, sequence: None, timestamp: None,
             operation: None, num_pending: None, last_sequence: None,
         }
     }
@@ -277,6 +278,7 @@ fn kv_wire_parse_headers(headers: ByteBuffer) -> Result[KvHeaderMeta, KvError] {
     }
     let mut meta = KvHeaderMeta.create()
     meta.status_code = kv_wire_status(text)
+    meta.stream = try kv_wire_header_value(text, "Nats-Stream")
     meta.subject = try kv_wire_header_value(text, "Nats-Subject")
     meta.timestamp = try kv_wire_header_value(text, "Nats-Time-Stamp")
     meta.operation = try kv_wire_header_value(text, "KV-Operation")
@@ -665,7 +667,8 @@ impl KvConnection {
             let line = try self.read_line(deadline_ns)
             if starts_with(line, "MSG ") || starts_with(line, "MSG\t") ||
                 starts_with(line, "HMSG ") || starts_with(line, "HMSG\t") {
-                return self.read_message(line, deadline_ns)
+                let message = try self.read_message(line, deadline_ns)
+                return Ok(message)
             }
             if line == "PING" {
                 try self.send_text("PONG\r\n", deadline_ns)
@@ -769,12 +772,14 @@ impl KvConnection {
         )
         self.transport_send(payload, deadline_ns) catch |error| { return Err(error) }
         try self.send_text("\r\n", deadline_ns)
-        return self.take_for(self.inbox_sid, Some(inbox), deadline_ns)
+        let reply = try self.take_for(self.inbox_sid, Some(inbox), deadline_ns)
+        return Ok(reply)
     }
 
     fn publish_ack(mut self, subject: String, payload: ByteBuffer,
         headers: Option[ByteBuffer], expected: Option[u64], deadline_ns: i64,
     ) -> Result[u64, KvError] {
+        defer { if let Some(value) = headers { value.destroy() } }
         if !kv_wire_subject(subject, false) {
             return Err(KvError.Invalid("invalid JetStream publish subject"))
         }
