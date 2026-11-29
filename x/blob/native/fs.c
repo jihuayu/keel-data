@@ -5,6 +5,8 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -19,6 +21,12 @@ struct keel_cancel_state;
 extern bool keel_task_is_canceled(void);
 extern struct keel_cancel_state *keel_task_ambient_cancel(void);
 extern bool keel_cancel_is_canceled(const struct keel_cancel_state *state);
+extern int64_t keel_sync_completion_create(void);
+extern void keel_sync_completion_complete(int64_t completion);
+extern int64_t keel_sync_completion_wait(int64_t completion);
+extern void keel_sync_completion_destroy(int64_t completion);
+extern char *keel_bytes_data(int64_t handle);
+extern void keel_bytes_destroy(int64_t handle);
 
 enum {
     BLOB_NOT_FOUND = -1,
@@ -27,6 +35,12 @@ enum {
     BLOB_CORRUPT = -4,
     BLOB_CANCELED = -5,
     BLOB_LOCK_BUSY = -6,
+    BLOB_READ_BUSY = -7,
+    BLOB_TIMED_OUT = -8,
+    MAX_READ_WORKERS = 64,
+    WAIT_OK = 1,
+    WAIT_CANCELED = 2,
+    WAIT_TIMED_OUT = 3,
     ETAG_BYTES = 32,
     HEADER_BYTES = 8 + ETAG_BYTES,
     MAX_TYPE_BYTES = 65535,
@@ -42,6 +56,7 @@ static const uint8_t magic[] = {'K', 'B', 'L', '2'};
 typedef struct {
     int64_t fd;
     int64_t start;
+    int64_t size;
     size_t key_length;
     uint8_t etag[ETAG_BYTES];
 } blob_file;
@@ -57,6 +72,21 @@ typedef struct {
     char name[sizeof(".keel-blob-stage-") + ETAG_BYTES];
     uint8_t etag[ETAG_BYTES];
 } blob_stage;
+
+typedef struct {
+    atomic_uint refs;
+    atomic_bool abandoned;
+    int64_t done;
+    int fd;
+    char *key;
+    char *name;
+    int64_t buffer;
+    int64_t offset;
+    int64_t count;
+    int64_t result;
+} blob_read_job;
+
+static atomic_uint read_workers;
 
 static int map_error(int error) {
     switch (error) {
@@ -82,10 +112,15 @@ static int make_etag(uint8_t out[ETAG_BYTES]) {
     return 0;
 }
 
-static int64_t read_at(int fd, int64_t offset, uint8_t *out, int64_t count) {
+static bool read_canceled(const atomic_bool *abandoned) {
+    return abandoned ? atomic_load_explicit(abandoned, memory_order_relaxed) : blob_canceled();
+}
+
+static int64_t read_at(int fd, int64_t offset, uint8_t *out, int64_t count,
+                       const atomic_bool *abandoned) {
     int64_t done = 0;
     while (done < count) {
-        if (blob_canceled()) return BLOB_CANCELED;
+        if (read_canceled(abandoned)) return BLOB_CANCELED;
         size_t request = (uint64_t)(count - done) > (1U << 20)
             ? (1U << 20) : (size_t)(count - done);
         ssize_t n = pread(fd, out + done, request, (off_t)(offset + done));
@@ -144,9 +179,13 @@ static int open_legacy_component(int parent, const char *name) {
     return fd;
 }
 
-static int open_legacy_key(int root, const char *key) {
+static int open_legacy_key(int root, const char *key, const atomic_bool *abandoned) {
     int fd = open_directory(root, ".");
     while (fd >= 0 && *key != '\0') {
+        if (read_canceled(abandoned)) {
+            close(fd);
+            return BLOB_CANCELED;
+        }
         const char *slash = strchr(key, '/');
         size_t length = slash ? (size_t)(slash - key) : strlen(key);
         char name[256];
@@ -165,7 +204,7 @@ static int open_legacy_key(int root, const char *key) {
     return fd;
 }
 
-static blob_file open_object(int parent, const char *name, bool legacy) {
+static blob_file open_object(int parent, const char *name, bool legacy, const atomic_bool *abandoned) {
     blob_file file = {0};
     int fd = openat(parent, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) {
@@ -179,7 +218,7 @@ static blob_file open_object(int parent, const char *name, bool legacy) {
     } else if (!S_ISREG(st.st_mode) || st.st_nlink > 1) {
         file.fd = BLOB_DENIED;
     } else {
-        int64_t count = read_at(fd, 0, header, HEADER_BYTES);
+        int64_t count = read_at(fd, 0, header, HEADER_BYTES, abandoned);
         const uint8_t *version = legacy ? legacy_magic : magic;
         if (count != HEADER_BYTES || memcmp(header, version, sizeof(magic)) != 0) {
             file.fd = count < 0 ? count : BLOB_CORRUPT;
@@ -193,6 +232,7 @@ static blob_file open_object(int parent, const char *name, bool legacy) {
             st.st_size >= start) {
             file.fd = fd;
             file.start = start;
+            file.size = st.st_size - start;
             file.key_length = key_length;
             memcpy(file.etag, header + 8, ETAG_BYTES);
             return file;
@@ -211,33 +251,49 @@ void keel_blob_fs_close(int64_t fd) { close((int)fd); }
 
 int64_t keel_blob_fs_dup_root(int64_t root) { return open_directory((int)root, "."); }
 
-static int64_t payload_fd(blob_file file) {
+static int64_t snapshot_handle(blob_file file) {
     if (file.fd < 0) return file.fd;
-    if (lseek((int)file.fd, (off_t)file.start, SEEK_SET) >= 0) return file.fd;
-    int status = map_error(errno);
-    close((int)file.fd);
-    return status;
+    blob_file *snapshot = malloc(sizeof(*snapshot));
+    if (!snapshot) {
+        close((int)file.fd);
+        return BLOB_CORRUPT;
+    }
+    *snapshot = file;
+    return (int64_t)(intptr_t)snapshot;
+}
+
+void keel_blob_fs_close_snapshot(int64_t handle) {
+    blob_file *file = (blob_file *)(intptr_t)handle;
+    close((int)file->fd);
+    free(file);
+}
+
+int64_t keel_blob_fs_file_start(int64_t handle) {
+    return ((blob_file *)(intptr_t)handle)->start;
+}
+
+int64_t keel_blob_fs_file_size(int64_t handle) {
+    return ((blob_file *)(intptr_t)handle)->size;
+}
+
+int64_t keel_blob_fs_file_key_size(int64_t handle) {
+    return (int64_t)((blob_file *)(intptr_t)handle)->key_length;
+}
+
+void keel_blob_fs_file_etag(int64_t handle, uint8_t *out) {
+    memcpy(out, ((blob_file *)(intptr_t)handle)->etag, ETAG_BYTES);
 }
 
 int64_t keel_blob_fs_dir_file(int64_t parent) {
-    return payload_fd(open_object((int)parent, object_name, true));
+    return snapshot_handle(open_object((int)parent, object_name, true, NULL));
 }
 
-int64_t keel_blob_fs_file_start(int64_t fd) {
-    off_t start = lseek((int)fd, 0, SEEK_CUR);
-    return start < 0 ? map_error(errno) : (int64_t)start;
-}
-
-int64_t keel_blob_fs_file_end(int64_t fd) {
-    struct stat st;
-    return fstat((int)fd, &st) == 0 ? (int64_t)st.st_size : map_error(errno);
-}
-
-static blob_file open_record(int root, const char *name, const char *key) {
-    blob_file file = open_object(root, name, false);
+static blob_file open_record(int root, const char *name, const char *key,
+                             const atomic_bool *abandoned) {
+    blob_file file = open_object(root, name, false, abandoned);
     if (file.fd < 0) return file;
     uint8_t stored[MAX_KEY_BYTES];
-    int64_t count = read_at((int)file.fd, HEADER_BYTES, stored, (int64_t)file.key_length);
+    int64_t count = read_at((int)file.fd, HEADER_BYTES, stored, (int64_t)file.key_length, abandoned);
     if (count != (int64_t)file.key_length ||
         strlen(key) != file.key_length || memcmp(stored, key, file.key_length) != 0) {
         close((int)file.fd);
@@ -246,24 +302,138 @@ static blob_file open_record(int root, const char *name, const char *key) {
     return file;
 }
 
-int64_t keel_blob_fs_file(int64_t root, const char *key, const char *name) {
-    blob_file file = open_record((int)root, name, key);
-    if (file.fd != BLOB_NOT_FOUND) return payload_fd(file);
-    int parent = open_legacy_key((int)root, key);
+static int64_t open_snapshot(int root, const char *key, const char *name,
+                             const atomic_bool *abandoned) {
+    blob_file file = open_record(root, name, key, abandoned);
+    if (file.fd != BLOB_NOT_FOUND) return snapshot_handle(file);
+    int parent = open_legacy_key(root, key, abandoned);
     if (parent < 0) return parent;
-    int64_t fd = keel_blob_fs_dir_file(parent);
+    file = open_object(parent, object_name, true, abandoned);
     close(parent);
-    return fd;
+    return snapshot_handle(file);
 }
 
-int64_t keel_blob_fs_read(int64_t fd, int64_t offset, uint8_t *out, int64_t count) {
-    return read_at((int)fd, offset, out, count);
+static void dispose_read_job(blob_read_job *job) {
+    if (job->fd >= 0) close(job->fd);
+    if (job->key && job->result >= 0) keel_blob_fs_close_snapshot(job->result);
+    if (job->buffer) keel_bytes_destroy(job->buffer);
+    if (job->done) keel_sync_completion_destroy(job->done);
+    free(job->key);
+    free(job->name);
+    free(job);
+}
+
+static void release_read_job(blob_read_job *job) {
+    if (atomic_fetch_sub_explicit(&job->refs, 1, memory_order_acq_rel) == 1)
+        dispose_read_job(job);
+}
+
+static void *run_read_job(void *arg) {
+    blob_read_job *job = arg;
+    if (job->key) {
+        job->result = open_snapshot(job->fd, job->key, job->name, &job->abandoned);
+    } else {
+        job->result = read_at(job->fd, job->offset, (uint8_t *)keel_bytes_data(job->buffer),
+                              job->count, &job->abandoned);
+    }
+    close(job->fd);
+    job->fd = -1;
+    keel_sync_completion_complete(job->done);
+    release_read_job(job);
+    atomic_fetch_sub_explicit(&read_workers, 1, memory_order_relaxed);
+    return NULL;
+}
+
+static blob_read_job *create_read_job(int fd) {
+    blob_read_job *job = calloc(1, sizeof(*job));
+    if (!job) return NULL;
+    job->result = BLOB_CANCELED;
+    job->fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (job->fd >= 0) job->done = keel_sync_completion_create();
+    if (!job->done) {
+        dispose_read_job(job);
+        return NULL;
+    }
+    atomic_init(&job->refs, 2);
+    atomic_init(&job->abandoned, false);
+    return job;
+}
+
+// The worker owns a duplicate descriptor and all memory used by its syscalls.
+// Canceling a wait drops the caller's reference. The worker can finish and
+// release the request even after the policy, reader, or root has been closed.
+static int64_t await_read_job(blob_read_job *job) {
+    int64_t result = BLOB_CANCELED;
+    if (blob_canceled()) {
+        dispose_read_job(job);
+        return result;
+    }
+    if (atomic_fetch_add_explicit(&read_workers, 1, memory_order_relaxed) >= MAX_READ_WORKERS) {
+        result = BLOB_READ_BUSY;
+    } else {
+        pthread_attr_t attrs;
+        int error = pthread_attr_init(&attrs);
+        if (error == 0) {
+            error = pthread_attr_setdetachstate(&attrs, PTHREAD_CREATE_DETACHED);
+            pthread_t thread;
+            if (error == 0) error = pthread_create(&thread, &attrs, run_read_job, job);
+            pthread_attr_destroy(&attrs);
+        }
+        if (error == 0) {
+            int64_t status = keel_sync_completion_wait(job->done);
+            if (status == WAIT_OK && !blob_canceled()) {
+                result = job->result;
+                if (result >= 0) {
+                    job->buffer = 0;
+                    job->result = BLOB_CANCELED;
+                }
+            } else {
+                atomic_store_explicit(&job->abandoned, true, memory_order_relaxed);
+                if (status == WAIT_TIMED_OUT) result = BLOB_TIMED_OUT;
+                else if (status != WAIT_CANCELED && status != WAIT_OK) result = BLOB_CORRUPT;
+            }
+            release_read_job(job);
+            return result;
+        }
+        result = error == EAGAIN ? BLOB_READ_BUSY : BLOB_CORRUPT;
+    }
+    atomic_fetch_sub_explicit(&read_workers, 1, memory_order_relaxed);
+    dispose_read_job(job);
+    return result;
+}
+
+int64_t keel_blob_fs_file(int64_t root, const char *key, const char *name) {
+    blob_read_job *job = create_read_job((int)root);
+    if (!job) return BLOB_CORRUPT;
+    job->key = strdup(key);
+    job->name = strdup(name);
+    if (!job->key || !job->name) {
+        dispose_read_job(job);
+        return BLOB_CORRUPT;
+    }
+    return await_read_job(job);
+}
+
+// Takes ownership of the output buffer until a nonnegative result transfers
+// it back to the caller. It is freed on error, including an abandoned read.
+int64_t keel_blob_fs_read(int64_t handle, int64_t offset, int64_t buffer, int64_t count) {
+    const blob_file *file = (const blob_file *)(intptr_t)handle;
+    blob_read_job *job = create_read_job((int)file->fd);
+    if (!job) {
+        keel_bytes_destroy(buffer);
+        return BLOB_CORRUPT;
+    }
+    job->offset = offset;
+    job->count = count;
+    job->buffer = buffer;
+    return await_read_job(job);
 }
 
 // The caller copies at most one chunk into its slice before it may suspend.
-int64_t keel_blob_fs_read_chunk(int64_t fd, int64_t offset, int64_t count) {
+int64_t keel_blob_fs_read_chunk(int64_t handle, int64_t offset, int64_t count) {
     if (count < 0 || count > CHUNK_BYTES) return BLOB_CORRUPT;
-    return read_at((int)fd, offset, read_chunk, count);
+    const blob_file *file = (const blob_file *)(intptr_t)handle;
+    return read_at((int)file->fd, offset, read_chunk, count, NULL);
 }
 
 int64_t keel_blob_fs_chunk_address(void) { return (int64_t)(intptr_t)read_chunk; }
@@ -373,7 +543,7 @@ static int compare_legacy(int parent, bool create_only, const uint8_t *expected,
     if (create_only) return BLOB_PRECONDITION;
     if (length < 0) return 0;
 
-    return compare_tag(open_object(parent, object_name, true), false, expected, length);
+    return compare_tag(open_object(parent, object_name, true, NULL), false, expected, length);
 }
 
 // Only legacy records have a directory tree. Prune under the root lock, and
@@ -387,7 +557,7 @@ static void prune_legacy(int root, const char *key) {
         char *slash = strrchr(path, '/');
         const char *name = slash ? slash + 1 : path;
         if (slash) *slash = '\0';
-        int parent = slash ? open_legacy_key(root, path) : open_directory(root, ".");
+        int parent = slash ? open_legacy_key(root, path, NULL) : open_directory(root, ".");
         if (parent < 0) return;
         int child = open_legacy_component(parent, name);
         int removed = child >= 0 ? unlinkat(parent, name, AT_REMOVEDIR) : -1;
@@ -406,8 +576,8 @@ int64_t keel_blob_fs_publish(int64_t handle, bool create_only, const uint8_t *ex
     blob_stage *stage = (blob_stage *)(intptr_t)handle;
     if (blob_canceled()) return BLOB_CANCELED;
     int root = stage->root;
-    blob_file current = open_record(root, stage->destination, stage->key);
-    int legacy = open_legacy_key(root, stage->key);
+    blob_file current = open_record(root, stage->destination, stage->key, NULL);
+    int legacy = open_legacy_key(root, stage->key, NULL);
     int status = current.fd == BLOB_NOT_FOUND ? compare_legacy(legacy, create_only, expected, length)
                                              : compare_tag(current, create_only, expected, length);
     if (blob_canceled()) status = BLOB_CANCELED;
@@ -427,9 +597,9 @@ int64_t keel_blob_fs_publish(int64_t handle, bool create_only, const uint8_t *ex
 
 int64_t keel_blob_fs_delete(int64_t root, const char *key, const char *name) {
     if (blob_canceled()) return BLOB_CANCELED;
-    blob_file current = open_record((int)root, name, key);
+    blob_file current = open_record((int)root, name, key, NULL);
     int status = compare_tag(current, false, NULL, -1);
-    int legacy = status == 0 ? open_legacy_key((int)root, key) : BLOB_NOT_FOUND;
+    int legacy = status == 0 ? open_legacy_key((int)root, key, NULL) : BLOB_NOT_FOUND;
     if (status == 0 && (current.fd == BLOB_NOT_FOUND || legacy >= 0))
         status = compare_legacy(legacy, false, NULL, -1);
     if (blob_canceled()) status = BLOB_CANCELED;
@@ -449,7 +619,7 @@ bool keel_blob_fs_has_record(int64_t root, const char *name) {
 }
 
 int64_t keel_blob_fs_record_file(int64_t root, const char *name) {
-    return payload_fd(open_object((int)root, name, false));
+    return snapshot_handle(open_object((int)root, name, false, NULL));
 }
 
 int64_t keel_blob_fs_open_dir(int64_t parent, const char *name) {

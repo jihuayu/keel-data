@@ -1,0 +1,109 @@
+package main
+
+import std.bytes.{Bytes}
+import std.fs.{OsFs}
+import std.io.{Reactor}
+import std.mem.{__alloc_state, __free_state}
+import std.task.{monotonic_now_ns}
+import x.blob.{BlobErr, BlobOperator, BlobPolicy, BlobPolicyConfig, FsBlob}
+
+extern "c" fn getenv(name: String) -> i64
+extern "c" fn setenv(name: String, value: String, overwrite: i32) -> i32
+extern "c" fn unsetenv(name: String) -> i32
+extern "c" fn mkdir(path: i64, mode: i32) -> i32
+extern "c" fn access(path: i64, mode: i32) -> i32
+extern "c" fn usleep(microseconds: u32) -> i32
+extern "c" fn preadv(fd: i32, vector: i64, count: i32, offset: i64) -> i64
+
+@repr(c) struct IoVector {
+    base: *mut u8,
+    length: usize,
+}
+
+// The regression executable interposes the first matching payload pread.
+// All other reads, including the hedge, use real positional file I/O.
+@export(abi: .c, symbol: "pread")
+fn gated_pread(fd: i32, out: *mut u8, count: usize, offset: i64) -> i64 {
+    let entered = unsafe { getenv("KDATA_BLOB_TEST_ENTERED") }
+    let blocked = entered != 0 && count == 733 && offset == 48 &&
+        unsafe { mkdir(entered, 448) } == 0
+    if blocked {
+        let release = unsafe { getenv("KDATA_BLOB_TEST_RELEASE") }
+        let mut waits = 0
+        while waits < 2000 && unsafe { access(release, 0) } != 0 {
+            let _ = unsafe { usleep(1000) }
+            waits += 1
+        }
+    }
+    let vector = __alloc_state(sizeof[IoVector]())
+    assert_msg(vector != 0, "allocate test iovec")
+    defer __free_state(vector)
+    unsafe { ptr_store[IoVector](vector, 0, IoVector { base: out, length: count }) }
+    let result = unsafe { preadv(fd, vector, 1, offset) }
+    if blocked && result == count as i64 {
+        let finished = unsafe { getenv("KDATA_BLOB_TEST_FINISHED") }
+        let _ = unsafe { mkdir(finished, 448) }
+    }
+    return result
+}
+
+fn verify_winning_read(cwd: OsFs, root: String, entered: String, finished: String) -> Result[void, BlobErr] {
+    let fs = try FsBlob.open(root)
+    defer fs.destroy()
+    let data = Bytes.owned_with_capacity(733) catch |_| { return Err(BlobErr.Corrupt) }
+    defer data.destroy()
+    data.set_len(733)
+    data.set(732, 37) catch |_| { return Err(BlobErr.Corrupt) }
+    let _ = try fs.put("blocking", data)
+
+    let mut config = BlobPolicyConfig.create()
+    config.max_concurrent = 2
+    config.hedge_after_ns = 100000000
+    let policy = BlobPolicy.create(fs, config)
+    defer policy.destroy()
+    let output = try policy.read("blocking", 733)
+    defer output.destroy()
+    assert_msg(cwd.exists(entered), "primary must enter the gated pread")
+    assert_msg(!cwd.exists(finished), "winner waited for the blocked pread")
+    assert_msg(output.eq(data), "hedge must return the complete payload")
+    assert_eq(policy.stats().hedges_won, 1)
+    assert_eq(policy.stats().active, 0)
+    try fs.delete("blocking")
+    return Ok(void)
+}
+
+fn blocked_filesystem_read() -> void {
+    let cwd = OsFs.open(".") catch |_| { assert_msg(false, "open cwd"); return }
+    defer cwd.destroy()
+    let root = cwd.temp_dir() catch |_| { assert_msg(false, "create filesystem root"); return }
+    defer { cwd.remove(root) catch |_| { assert_msg(false, "remove filesystem root") } }
+    let entered = root ++ "/entered"
+    let release = root ++ "/release"
+    let finished = root ++ "/finished"
+    assert_eq(unsafe { setenv("KDATA_BLOB_TEST_ENTERED", entered, 1) } as i64, 0)
+    assert_eq(unsafe { setenv("KDATA_BLOB_TEST_RELEASE", release, 1) } as i64, 0)
+    assert_eq(unsafe { setenv("KDATA_BLOB_TEST_FINISHED", finished, 1) } as i64, 0)
+    defer {
+        let _ = unsafe { unsetenv("KDATA_BLOB_TEST_ENTERED") }
+        let _ = unsafe { unsetenv("KDATA_BLOB_TEST_RELEASE") }
+        let _ = unsafe { unsetenv("KDATA_BLOB_TEST_FINISHED") }
+    }
+
+    verify_winning_read(cwd, root, entered, finished) catch |_| { assert_msg(false, "hedged filesystem read") }
+    assert_msg(!cwd.exists(finished), "destroying the policy or filesystem waited for the loser")
+    cwd.mkdir_all(release) catch |_| { assert_msg(false, "release blocked pread"); return }
+    let reactor = Reactor.create()
+    defer reactor.destroy()
+    let deadline = monotonic_now_ns() + 2000000000
+    while !cwd.exists(finished) && monotonic_now_ns() < deadline {
+        reactor.sleep_ns(1000000) catch |_| { assert_msg(false, "wait for worker to finish"); return }
+    }
+    assert_msg(cwd.exists(finished), "abandoned pread must finish using its retained descriptor")
+    cwd.remove(finished) catch |_| { assert_msg(false, "remove finished gate") }
+    cwd.remove(release) catch |_| { assert_msg(false, "remove release gate") }
+    cwd.remove(entered) catch |_| { assert_msg(false, "remove entered gate") }
+}
+
+fn main() -> void { blocked_filesystem_read() }
+
+test "filesystem hedge returns while the primary is in pread" { blocked_filesystem_read() }
