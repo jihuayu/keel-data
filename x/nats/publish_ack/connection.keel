@@ -140,6 +140,11 @@ impl JsConnection {
                 connection.destroy()
                 return Err(error)
             }
+        } else {
+            connection.read_initial_info(config.request_timeout_ms) catch |error| {
+                connection.destroy()
+                return Err(error)
+            }
         }
         connection.handshake(config) catch |error| {
             connection.destroy()
@@ -182,6 +187,17 @@ impl JsConnection {
         self.tls = Some(tls)
         try self.apply_info(info)
         return Ok(void)
+    }
+
+    fn read_initial_info(mut self, timeout_ms: i64) -> Result[void, PubAckError] {
+        let line = try self.read_line(js_deadline_after_ms(timeout_ms))
+        if !starts_with(line, "INFO ") {
+            return Err(PubAckError.Protocol("expected initial NATS INFO"))
+        }
+        let info = parse_nats_tls_info(byte_slice(line, 5, byte_len(line))) catch |error| {
+            return Err(js_nats_tls_error(error))
+        }
+        return self.apply_info(info)
     }
 
     fn handshake(mut self, config: NatsConfig) -> Result[void, PubAckError] {
@@ -382,10 +398,10 @@ impl JsConnection {
             try js_copy(out, chunk, self.offset, last)
             self.offset = if newline == None { last } else { last + 1 }
             if newline != None {
-                if out.len() < 2 || out.at(out.len() - 2) != Some(13 as u8) {
+                if out.len() < 1 || out.at(out.len() - 1) != Some(13 as u8) {
                     return Err(PubAckError.Protocol("expected NATS control line CRLF"))
                 }
-                out.set_len(out.len() - 2)
+                out.set_len(out.len() - 1)
                 let text = out.to_str() catch |error| { return Err(js_connection_bytes_error(error)) }
                 out.clear()
                 return Ok(text)
