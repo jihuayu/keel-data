@@ -12,6 +12,12 @@ import x.nats.consumer_delivery.{
     pull,
 }
 import x.nats.{NatsConfig}
+import x.pong_fault.{
+    arm_pong_block,
+    disarm_pong_block,
+    pong_block_hits,
+    pong_faults_available,
+}
 
 import std.bytes.{Bytes, ByteBuffer}
 import std.fmt.{fmt_i64}
@@ -87,6 +93,7 @@ enum PullMode {
     Empty,
     PartialTimeout,
     BufferedExpiry,
+    BlockedPong,
     Deleted,
     Leadership,
     Idle,
@@ -307,6 +314,17 @@ fn broker_session(stream: TcpStream, mode: PullMode,
             return mock_expect_unsub(stream, request.sid)
         }
         require(starts_with(line, "UNSUB " ++ request.sid), "buffered expiry unsubscribe")
+        return Ok(void)
+    }
+    if mode == PullMode.BlockedPong {
+        try mock_send(stream, mock_delivery_frame(request, ACK_ONE, "first") ++ "PING\r\n" ++
+            mock_delivery_frame(request, ACK_TWO, "second"),
+        )
+        let line = try mock_line(stream)
+        if line == "PONG" {
+            return mock_expect_unsub(stream, request.sid)
+        }
+        require(starts_with(line, "UNSUB " ++ request.sid), "blocked PONG unsubscribe")
         return Ok(void)
     }
     if mode == PullMode.Deleted {
@@ -540,6 +558,44 @@ fn test_buffered_expiry() -> void {
     expect_error(subscription.next(), DeliveryError.RequestTimeout, "partial frame at expiry")
 }
 
+fn test_blocked_pong_expiry() -> void {
+    if !pong_faults_available() {
+        println("DWU 119 blocked PONG coverage skipped")
+        return
+    }
+    let broker_run = start_broker(PullMode.BlockedPong) catch |_| {
+        require(false, "start blocked PONG broker")
+        return
+    }
+    defer broker_run.destroy()
+    let mut config = NatsConfig.create()
+    config.request_timeout_ms = 2000
+    let mut client = DeliveryClient.connect("127.0.0.1", broker_run.port, config) catch |_| {
+        require(false, "connect blocked PONG client")
+        return
+    }
+    defer client.destroy()
+    let options = PullOptions.create().with_batch(3).with_expires_ns(200000000)
+    let mut subscription = pull(client, "ORDERS", "worker", options) catch |_| {
+        require(false, "start blocked PONG request")
+        return
+    }
+    defer subscription.destroy()
+    let first = expect_delivery(subscription.next(), "blocked PONG first")
+    require(payload_text(first) == "first", "blocked PONG first payload")
+    first.destroy()
+    arm_pong_block(monotonic_now_ns() + 4000000000)
+    defer disarm_pong_block()
+    let started = monotonic_now_ns()
+    let second = expect_delivery(subscription.next(), "delivery buffered behind blocked PONG")
+    require(payload_text(second) == "second", "blocked PONG second payload")
+    second.destroy()
+    expect_error(subscription.next(), DeliveryError.RequestTimeout, "blocked PONG expiry")
+    require(pong_block_hits() > 0, "blocked PONG fault was exercised")
+    let elapsed = monotonic_now_ns() - started
+    require(elapsed < 1200000000, "blocked PONG preserves the configured expiry")
+}
+
 fn test_cancellation(cancel_task: bool) -> void {
     let ready = Completion.create()
     defer ready.destroy()
@@ -625,6 +681,7 @@ fn main() -> i64 {
     test_empty_and_conflicts()
     test_partial_timeout()
     test_buffered_expiry()
+    test_blocked_pong_expiry()
     test_idle_timeout()
     test_cancellation(false)
     test_cancellation(true)
