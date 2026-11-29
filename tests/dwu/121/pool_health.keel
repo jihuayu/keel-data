@@ -293,12 +293,13 @@ fn test_mark_broken_channel(mgr: TaskMgr) -> void {
     replacement.release() catch |_| { fail[void]("release explicitly replaced channel") }
 }
 
-fn test_dead_cached_channel(mgr: TaskMgr) -> void {
+fn test_dead_cached_channel(mgr: TaskMgr, scenario: i64) -> void {
     let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| {
         return fail[void]("bind cached channel broker")
     }
     defer listener.close()
-    let first_broker = launch(listener, SCENARIO_DROP_IDLE, 1, mgr)
+    let first_broker = launch(listener, scenario, 1, mgr)
+    defer first_broker.destroy()
     let mut config = AmqpPoolConfig.create(url(listener), 1, 1)
     config.reconnect_backoff_ms = 1
     let pool = AmqpPool.open(config) catch |_| { return fail[void]("open health-check pool") }
@@ -306,8 +307,11 @@ fn test_dead_cached_channel(mgr: TaskMgr) -> void {
     let first = pool.acquire_channel(deadline()) catch |_| { return fail[void]("open cached channel") }
     let connection_id = first.connection_id()
     first.release() catch |_| { fail[void]("return cached channel before peer close") }
-    assert_eq(first_broker.join(), 0)
-    first_broker.destroy()
+    if scenario == SCENARIO_DROP_IDLE {
+        assert_eq(first_broker.join(), 0)
+    } else {
+        pause(2100)
+    }
 
     let recovery = launch(listener, SCENARIO_PLAIN, 1, mgr)
     defer recovery.destroy()
@@ -315,7 +319,7 @@ fn test_dead_cached_channel(mgr: TaskMgr) -> void {
         return fail[void]("replace closed cached channel during acquire")
     }
     assert_msg(replacement.is_open() && replacement.connection_id() != connection_id,
-        "checkout detected EOF before leasing the cached channel")
+        "checkout rejected a closed or heartbeat-expired cached channel")
     replacement.release() catch |_| { fail[void]("release healthy cached channel") }
 }
 
@@ -332,7 +336,8 @@ fn main() -> void {
     test_cumulative_ack(mgr)
     test_channel_only_eviction(mgr)
     test_mark_broken_channel(mgr)
-    test_dead_cached_channel(mgr)
+    test_dead_cached_channel(mgr, SCENARIO_DROP_IDLE)
+    test_dead_cached_channel(mgr, SCENARIO_MISSED_HEARTBEAT)
     test_connection_replacement(mgr, SCENARIO_CONNECTION_CLOSE)
     test_connection_replacement(mgr, SCENARIO_TRANSPORT_CLOSE)
     println("AMQP pool health PASS")

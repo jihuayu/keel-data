@@ -23,6 +23,7 @@ pub const SCENARIO_DRAIN: i64 = 8
 pub const SCENARIO_TLS_STALL: i64 = 9
 pub const SCENARIO_MANDATORY_RETURN: i64 = 10
 pub const SCENARIO_DROP_IDLE: i64 = 11
+pub const SCENARIO_MISSED_HEARTBEAT: i64 = 12
 
 pub const ROLE_ACCEPT: i64 = 1
 pub const ROLE_ACCEPT_REPEATED: i64 = 2
@@ -195,12 +196,12 @@ fn mock_send_start(stream: MockStream) -> Result[void, MockError] {
     return mock_write_frame(stream, 1, 0, payload)
 }
 
-fn mock_send_tune(stream: MockStream) -> Result[void, MockError] {
+fn mock_send_tune(stream: MockStream, heartbeat: u16) -> Result[void, MockError] {
     let payload = try mock_method_payload(10, 30)
     defer payload.destroy()
     try mock_write(payload, OFFERED_CHANNEL_MAX as u64, 2)
     try mock_write(payload, FRAME_MAX as u64, 4)
-    try mock_write(payload, 0, 2)
+    try mock_write(payload, heartbeat as u64, 2)
     return mock_write_frame(stream, 1, 0, payload)
 }
 
@@ -220,7 +221,7 @@ fn mock_await_method(stream: MockStream, class_id: u16, method_id: u16,
     return Err(MockError.Closed)
 }
 
-fn mock_handshake(stream: MockStream) -> Result[void, MockError] {
+fn mock_handshake(stream: MockStream, heartbeat: u16) -> Result[void, MockError] {
     let protocol = try mock_recv_exact(stream, 8)
     defer protocol.destroy()
     if protocol.len() != 8 || mock_word(protocol, 0, 4) != 0x414d5150 ||
@@ -229,7 +230,7 @@ fn mock_handshake(stream: MockStream) -> Result[void, MockError] {
     }
     try mock_send_start(stream)
     try mock_await_method(stream, 10, 11)
-    try mock_send_tune(stream)
+    try mock_send_tune(stream, heartbeat)
     try mock_await_method(stream, 10, 31)
     try mock_await_method(stream, 10, 40)
     return mock_send_connection_open_ok(stream)
@@ -363,7 +364,7 @@ fn mock_scenario_confirms(scenario: i64) -> bool {
 }
 
 fn mock_serve(stream: MockStream, scenario: i64) -> Result[void, MockError] {
-    try mock_handshake(stream)
+    try mock_handshake(stream, if scenario == SCENARIO_MISSED_HEARTBEAT { 1 } else { 0 })
     let mut tags: [256]i64 = [0; 256]
     while true {
         let frame = try mock_read_frame(stream)

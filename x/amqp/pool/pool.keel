@@ -904,25 +904,34 @@ const POOL_POLLIN: i16 = 1
 const POOL_POLL_FAILURE: i16 = 8 | 16 | 32
 const POOL_MSG_PEEK: i32 = 2
 
-fn pool_peer_closed(stream: TcpStream) -> bool {
-    let scratch = pool_buffer(sizeof[PoolPollFd]()) catch |_| { return false }
+enum PoolPeerState { Idle, Readable, Closed, }
+
+fn pool_peer_state(stream: TcpStream) -> PoolPeerState {
+    let scratch = pool_buffer(sizeof[PoolPollFd]()) catch |_| { return PoolPeerState.Idle }
     defer scratch.destroy()
     let descriptor = unsafe { scratch.as_mut_ptr() as *mut PoolPollFd }
     unsafe { *descriptor = PoolPollFd { fd: stream.fd as i32, events: POOL_POLLIN, revents: 0 } }
-    if unsafe { poll(descriptor, 1, 0) } <= 0 { return false }
+    if unsafe { poll(descriptor, 1, 0) } <= 0 { return PoolPeerState.Idle }
     let events = unsafe { (*descriptor).revents }
-    if (events & POOL_POLL_FAILURE) != 0 { return true }
-    if (events & POOL_POLLIN) == 0 { return false }
-    return unsafe { recv(stream.fd as i32, scratch.as_mut_ptr(), 1, POOL_MSG_PEEK) } == 0
+    if (events & POOL_POLL_FAILURE) != 0 { return PoolPeerState.Closed }
+    if (events & POOL_POLLIN) == 0 { return PoolPeerState.Idle }
+    // The runtime creates nonblocking sockets. Peeking preserves both
+    // application frames and TLS records for the connection dispatcher.
+    let bytes = unsafe { recv(stream.fd as i32, scratch.as_mut_ptr(), 1, POOL_MSG_PEEK) }
+    if bytes > 0 { return PoolPeerState.Readable }
+    return PoolPeerState.Closed
 }
 
 fn pool_connection_healthy(config: AmqpPoolConfig, runtime: ConnRuntime) -> bool {
     if runtime.broken { return false }
     let session = runtime.session orelse { return false }
     if !config.health_check_on_acquire { return true }
-    if pool_peer_closed(session.stream) { return false }
-    return runtime.heartbeat_secs == 0 ||
-        monotonic_now_ns() - runtime.last_read_ns < (runtime.heartbeat_secs as i64) * 2000000000
+    return match pool_peer_state(session.stream) {
+        PoolPeerState.Closed => false,
+        PoolPeerState.Readable => true,
+        PoolPeerState.Idle => runtime.heartbeat_secs == 0 ||
+            monotonic_now_ns() - runtime.last_read_ns < (runtime.heartbeat_secs as i64) * 2000000000,
+    }
 }
 
 struct PoolIo {
