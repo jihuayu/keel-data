@@ -61,6 +61,7 @@ struct JsExchange {
 fn js_core_error(error: NatsError) -> JsError {
     if is_canceled() { return JsError.Canceled }
     if error == NatsError.RequestTimeout { return JsError.Timeout }
+    if error == NatsError.NoResponders { return JsError.NoResponders }
     return JsError.Core(error)
 }
 
@@ -107,20 +108,12 @@ struct JsCoreConnection {
 }
 
 impl JsCoreConnection {
-    fn request(mut self, subject: String, inbox: String, payload: ByteBuffer,
+    fn request(mut self, subject: String, _inbox: String, payload: ByteBuffer,
         deadline_ns: i64,
     ) -> Result[ByteBuffer, JsError] {
         try js_check_wait(deadline_ns)
-        let sid = self.client.subscribe(inbox, None) catch |error| { return Err(js_core_error(error)) }
-        self.client.unsubscribe(sid, Some(1)) catch |error| { return Err(js_core_error(error)) }
-        self.client.publish_with_reply(subject, inbox, payload) catch |error| { return Err(js_core_error(error)) }
-        while true {
-            try js_check_wait(deadline_ns)
-            let reply = self.client.next_message() catch |error| { return Err(js_core_error(error)) }
-            if reply.sid == sid && reply.subject == inbox { return js_take_reply(reply.payload, reply.headers) }
-            reply.destroy()
-        }
-        return Err(JsError.Closed)
+        let reply = self.client.request(subject, payload) catch |error| { return Err(js_core_error(error)) }
+        return js_take_reply(reply.payload, reply.headers)
     }
 }
 

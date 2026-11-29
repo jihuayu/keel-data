@@ -156,7 +156,7 @@ fn account_reply(wire: BrokerWire) -> Result[BrokerRequest, NetErr] {
     try wire.send("PING\r\n")
     require(try wire.line() == "PONG", "NATS server heartbeat")
     try wire.send(frame(request.inbox, "999", INVALID_CONFIG) ++
-        frame("_INBOX.stale", request.sid, STREAM_NOT_FOUND))
+        frame("_INBOX.stale", "998", STREAM_NOT_FOUND))
     try reply(wire, request, ACCOUNT)
     return Ok(request)
 }
@@ -271,7 +271,16 @@ fn greeting(wire: BrokerWire) -> Result[void, NetErr] {
     return wire.send("PONG\r\n")
 }
 
-enum BrokerMode { Full, TlsRoundTrip, Timeout, PartialTimeout, Disconnect, Cancel }
+enum BrokerMode { Full, TlsRoundTrip, Timeout, PartialTimeout, ControlFlood, Disconnect, Cancel }
+
+fn control_flood(wire: BrokerWire) -> Result[void, NetErr] {
+    let start = monotonic_now_ns()
+    let burst = "PING\r\nPONG\r\n"
+    while monotonic_now_ns() - start < 3000000000 {
+        wire.send(burst) catch |_| { return Ok(void) }
+    }
+    return Ok(void)
+}
 
 fn broker_session(wire: BrokerWire, mode: BrokerMode, waiting: Completion) -> Result[void, NetErr] {
     try greeting(wire)
@@ -288,6 +297,7 @@ fn broker_session(wire: BrokerWire, mode: BrokerMode, waiting: Completion) -> Re
     let request = try read_request(wire, "$JS.API.INFO", 1)
     waiting.complete()
     if mode == BrokerMode.Disconnect { return Ok(void) }
+    if mode == BrokerMode.ControlFlood { return control_flood(wire) }
     if mode == BrokerMode.PartialTimeout {
         try wire.send("MSG " ++ request.inbox ++ " " ++ request.sid ++ " 100\r\n{")
     }
@@ -498,7 +508,8 @@ fn cancel_flow(port: i64, secure: bool, waiting: Completion) -> Result[void, JsE
 
 fn run_client(port: i64, secure: bool, mode: BrokerMode, waiting: Completion) -> Result[void, JsError] {
     if mode == BrokerMode.Cancel { return cancel_flow(port, secure, waiting) }
-    let timeout = if mode == BrokerMode.Timeout || mode == BrokerMode.PartialTimeout { 250 } else { 5000 }
+    let timeout = if mode == BrokerMode.Timeout || mode == BrokerMode.PartialTimeout ||
+        mode == BrokerMode.ControlFlood { 250 } else { 5000 }
     let mut flow = ManagementFixture { admin: try connect(port, secure, timeout) }
     defer flow.admin.destroy()
     if mode == BrokerMode.Full || mode == BrokerMode.TlsRoundTrip {
@@ -559,10 +570,12 @@ fn main() -> i32 {
     run_fixture(false, BrokerMode.Full) catch |error| { require(false, "management: " ++ error_label(error)) }
     run_fixture(false, BrokerMode.Timeout) catch |error| { require(false, "core timeout: " ++ error_label(error)) }
     run_fixture(false, BrokerMode.PartialTimeout) catch |error| { require(false, "partial reply: " ++ error_label(error)) }
+    run_fixture(false, BrokerMode.ControlFlood) catch |error| { require(false, "core control flood: " ++ error_label(error)) }
     run_fixture(false, BrokerMode.Disconnect) catch |error| { require(false, "disconnect: " ++ error_label(error)) }
     run_fixture(false, BrokerMode.Cancel) catch |error| { require(false, "core cancel: " ++ error_label(error)) }
     run_fixture(true, BrokerMode.TlsRoundTrip) catch |error| { require(false, "TLS management: " ++ error_label(error)) }
     run_fixture(true, BrokerMode.Timeout) catch |error| { require(false, "TLS timeout: " ++ error_label(error)) }
+    run_fixture(true, BrokerMode.ControlFlood) catch |error| { require(false, "TLS control flood: " ++ error_label(error)) }
     run_fixture(true, BrokerMode.Cancel) catch |error| { require(false, "TLS cancel: " ++ error_label(error)) }
     println("DWU 085 JetStream loopback broker OK")
     return 0
