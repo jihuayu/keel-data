@@ -1,0 +1,311 @@
+//! Connection/channel capacity, fairness, cancellation, and TLS pool tests.
+
+import mock_broker
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.net.{TcpListener}
+import std.sync.{Completion}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import std.tls.{backend_available}
+import x.amqp.pool.{AmqpPool, AmqpPoolConfig, AmqpPoolError}
+import x.amqp.tls.{AmqpTlsConfig}
+
+const CERTS: String = "tests/dwu/059/certs/"
+
+fn fail[T](message: String) -> T {
+    assert_msg(false, message)
+    return fail[T](message)
+}
+
+fn deadline() -> i64 { return monotonic_now_ns() + 10000000000 }
+
+fn short_deadline() -> i64 { return monotonic_now_ns() + 80000000 }
+
+fn pause(ms: i64) -> void {
+    let timer = Completion.create()
+    defer timer.destroy()
+    timer.wait_until(monotonic_now_ns() + ms * 1000000) catch |_| {}
+}
+
+fn launch(listener: TcpListener, scenario: i64, count: i64, mgr: TaskMgr) -> TaskScope {
+    let scope = TaskScope.create(mgr, deadline())
+    for _index in 0..count {
+        scope.spawn(entry_code(scenario, ROLE_ACCEPT), listener.fd)
+            catch |_| { return fail[TaskScope]("spawn loopback acceptor") }
+    }
+    return scope
+}
+
+fn plain_url(listener: TcpListener) -> String {
+    return "amqp://guest:guest@127.0.0.1:" ++ fmt_i64(listener.port) ++ "/"
+}
+
+fn tls_url(listener: TcpListener) -> String {
+    return "amqps://guest:guest@127.0.0.1:" ++ fmt_i64(listener.port) ++ "/"
+}
+
+fn open_pool(url: String, connections: i64, channels: i64) -> AmqpPool {
+    let mut config = AmqpPoolConfig.create(url, connections, channels)
+    config.health_check_on_acquire = false
+    config.reconnect_backoff_ms = 1
+    config.max_reconnect_backoff_ms = 2
+    return AmqpPool.open(config) catch |_| { return fail[AmqpPool]("open pool") }
+}
+
+fn test_connection_limit(mgr: TaskMgr) -> void {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| {
+        return fail[void]("bind connection limit broker")
+    }
+    defer listener.close()
+    let brokers = launch(listener, SCENARIO_PLAIN, 2, mgr)
+    defer brokers.destroy()
+    let pool = open_pool(plain_url(listener), 2, 2)
+    defer { pool.destroy() catch |_| { fail[void]("destroy connection limit pool") } }
+
+    let first = pool.acquire_connection(deadline()) catch |_| {
+        return fail[void]("acquire first pooled connection")
+    }
+    let second = pool.acquire_connection(deadline()) catch |_| {
+        return fail[void]("acquire second pooled connection")
+    }
+    assert_msg(first.connection_id() != second.connection_id(), "connections use independent slots")
+    let third = pool.acquire_connection(short_deadline())
+    match third {
+        Ok(lease) => {
+            lease.release() catch |_| {}
+            fail[void]("connection limit admitted a third exclusive lease")
+        },
+        Err(error) => {
+            assert_msg(error == AmqpPoolError.TimedOut, "connection waiter timed out")
+        },
+    }
+    first.release() catch |_| { fail[void]("release first connection") }
+    second.release() catch |_| { fail[void]("release second connection") }
+    assert_eq(pool.stats().active_connections, 0)
+}
+
+fn test_channel_limit_and_reuse(mgr: TaskMgr) -> void {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| {
+        return fail[void]("bind channel limit broker")
+    }
+    defer listener.close()
+    let brokers = launch(listener, SCENARIO_PLAIN, 2, mgr)
+    defer brokers.destroy()
+    let pool = open_pool(plain_url(listener), 2, 1)
+    defer { pool.destroy() catch |_| { fail[void]("destroy channel limit pool") } }
+
+    let first = pool.acquire_channel(deadline()) catch |_| {
+        return fail[void]("acquire first pooled channel")
+    }
+    let second = pool.acquire_channel(deadline()) catch |_| {
+        return fail[void]("acquire second pooled channel")
+    }
+    assert_msg(first.connection_id() != second.connection_id(), "per-connection channel budget forced a second socket")
+    let third = pool.acquire_channel(short_deadline())
+    match third {
+        Ok(lease) => {
+            lease.release() catch |_| {}
+            fail[void]("channel limit admitted a third channel")
+        },
+        Err(error) => {
+            assert_msg(error == AmqpPoolError.TimedOut, "channel waiter timed out")
+        },
+    }
+
+    let connection_id = first.connection_id()
+    let channel_id = first.channel_id()
+    first.release() catch |_| { fail[void]("release first channel") }
+    let reused = pool.acquire_channel(deadline()) catch |_| {
+        return fail[void]("acquire reused channel")
+    }
+    assert_msg(reused.connection_id() == connection_id && reused.channel_id() == channel_id,
+        "released channel is reused after its FIFO budget is returned")
+    reused.release() catch |_| { fail[void]("release reused channel") }
+    second.release() catch |_| { fail[void]("release second channel") }
+}
+
+fn test_negotiated_channel_clamp(mgr: TaskMgr) -> void {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| {
+        return fail[void]("bind negotiated channel broker")
+    }
+    defer listener.close()
+    let brokers = launch(listener, SCENARIO_PLAIN, 1, mgr)
+    defer brokers.destroy()
+    let pool = open_pool(plain_url(listener), 1, 10)
+    defer { pool.destroy() catch |_| { fail[void]("destroy negotiated channel pool") } }
+
+    let first = pool.acquire_channel(deadline()) catch |_| {
+        return fail[void]("open first negotiated channel")
+    }
+    let second = pool.acquire_channel(deadline()) catch |_| {
+        return fail[void]("open second negotiated channel")
+    }
+    let third = pool.acquire_channel(deadline()) catch |_| {
+        return fail[void]("open third negotiated channel")
+    }
+    assert_msg(first.channel_id() == 1 && second.channel_id() == 2 && third.channel_id() == 3,
+        "broker Tune channel_max clamps the configured per-socket budget")
+    let overflow = pool.acquire_channel(short_deadline())
+    match overflow {
+        Ok(lease) => {
+            lease.release() catch |_| {}
+            fail[void]("negotiated channel_max did not reject a fourth channel")
+        },
+        Err(error) => { assert_msg(error == AmqpPoolError.TimedOut, "clamped channel waiter timed out") },
+    }
+    first.release() catch |_| {}
+    second.release() catch |_| {}
+    third.release() catch |_| {}
+}
+
+fn test_fair_handoff(mgr: TaskMgr) -> void {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| {
+        return fail[void]("bind fair handoff broker")
+    }
+    defer listener.close()
+    let brokers = launch(listener, SCENARIO_PLAIN, 1, mgr)
+    defer brokers.destroy()
+    let pool = open_pool(plain_url(listener), 1, 1)
+    defer { pool.destroy() catch |_| { fail[void]("destroy fair handoff pool") } }
+    let held = pool.acquire_channel(deadline()) catch |_| {
+        return fail[void]("hold the only pooled channel")
+    }
+    let order = Vec[i64].try_owned_with_capacity(2) orelse {
+        return fail[void]("allocate waiter order")
+    }
+    defer order.destroy()
+    let token = pool.task_arg()
+    let waiters = TaskScope.create(mgr, deadline())
+    waiters.spawn(move || {
+        let task_pool = AmqpPool.from_task_arg(token) orelse {
+            order.push(-1)
+            return
+        }
+        let lease = task_pool.acquire_channel(deadline()) catch |_| {
+            order.push(-1)
+            return
+        }
+        order.push(lease.channel_id() as i64)
+        lease.release() catch |_| {}
+    }) catch |_| { return fail[void]("spawn fair waiter") }
+    let started = monotonic_now_ns()
+    while pool.stats().waiting_channels == 0 && monotonic_now_ns() < deadline() {
+        pause(1)
+    }
+    assert_msg(monotonic_now_ns() - started < 1000000000, "waiter joined the channel queue")
+    held.release() catch |_| { fail[void]("release held channel") }
+    assert_eq(waiters.join(), 0)
+    waiters.destroy()
+    assert_msg(order.len() == 1 && order.index_get(0) == 1, "released channel went to the FIFO waiter")
+    assert_eq(pool.stats().waiting_channels, 0)
+}
+
+fn test_waiter_cancellation(mgr: TaskMgr) -> void {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| {
+        return fail[void]("bind cancellation broker")
+    }
+    defer listener.close()
+    let brokers = launch(listener, SCENARIO_PLAIN, 1, mgr)
+    defer brokers.destroy()
+    let pool = open_pool(plain_url(listener), 1, 1)
+    defer { pool.destroy() catch |_| { fail[void]("destroy cancellation pool") } }
+    let held = pool.acquire_channel(deadline()) catch |_| {
+        return fail[void]("hold channel for cancellation")
+    }
+    let outcome = Vec[i64].try_owned_with_capacity(1) orelse {
+        return fail[void]("allocate cancellation outcome")
+    }
+    defer outcome.destroy()
+    let token = pool.task_arg()
+    let waiters = TaskScope.create(mgr, 0)
+    waiters.spawn(move || {
+        let task_pool = AmqpPool.from_task_arg(token) orelse {
+            outcome.push(2)
+            return
+        }
+        let lease = task_pool.acquire_channel(0) catch |error| {
+            outcome.push(if error == AmqpPoolError.Canceled { 1 } else { 2 })
+            return
+        }
+        outcome.push(0)
+        lease.release() catch |_| {}
+    }) catch |_| { return fail[void]("spawn canceled waiter") }
+    let started = monotonic_now_ns()
+    while pool.stats().waiting_channels == 0 && monotonic_now_ns() < deadline() {
+        pause(1)
+    }
+    assert_msg(monotonic_now_ns() - started < 1000000000, "cancellation waiter joined the queue")
+    waiters.cancel()
+    assert_eq(waiters.join(), -1)
+    waiters.destroy()
+    assert_msg(outcome.len() == 1 && outcome.index_get(0) == 1,
+        "task cancellation resolved the channel waiter without a lease")
+    assert_eq(pool.stats().waiting_channels, 0)
+    held.release() catch |_| {}
+}
+
+fn test_tls_pool(mgr: TaskMgr) -> void {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| {
+        return fail[void]("bind AMQPS pool broker")
+    }
+    defer listener.close()
+    let brokers = launch(listener, SCENARIO_TLS, 1, mgr)
+    defer brokers.destroy()
+    let mut config = AmqpPoolConfig.create(tls_url(listener), 1, 1)
+        .with_tls(AmqpTlsConfig.create(CERTS ++ "ca.pem"))
+    config.health_check_on_acquire = false
+    let pool = match AmqpPool.open(config) {
+        Ok(pool) => pool,
+        Err(_) => { return fail[void]("open AMQPS pool") },
+    }
+    defer { pool.destroy() catch |_| { fail[void]("destroy AMQPS pool") } }
+    let channel = pool.acquire_channel(deadline()) catch |_| {
+        return fail[void]("acquire channel over pooled TLS")
+    }
+    assert_msg(channel.is_open(), "pooled TLS channel is open")
+    channel.release() catch |_| { fail[void]("release pooled TLS channel") }
+}
+
+fn test_tls_verification_failure(mgr: TaskMgr) -> void {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| {
+        return fail[void]("bind rejected AMQPS broker")
+    }
+    defer listener.close()
+    let brokers = launch(listener, SCENARIO_TLS, 1, mgr)
+    defer brokers.destroy()
+    let mut config = AmqpPoolConfig.create(tls_url(listener), 1, 1)
+        .with_tls(AmqpTlsConfig.create(CERTS ++ "other-ca.pem"))
+    config.health_check_on_acquire = false
+    config.connect_timeout_ms = 2000
+    let pool = match AmqpPool.open(config) {
+        Ok(pool) => pool,
+        Err(_) => { return fail[void]("open rejected AMQPS pool") },
+    }
+    defer { pool.destroy() catch |_| { fail[void]("destroy rejected AMQPS pool") } }
+    let result = pool.acquire_channel(deadline())
+    match result {
+        Ok(lease) => {
+            lease.release() catch |_| {}
+            fail[void]("pool accepted a certificate from an untrusted CA")
+        },
+        Err(_) => {},
+    }
+}
+
+fn keel_vthread_entry(mode: i64, arg: i64) -> void {
+    broker_entry(mode, arg)
+}
+
+fn main() -> void {
+    assert_msg(backend_available(), "TLS backend available")
+    let mgr = TaskMgr.isolated(4, 0)
+    defer mgr.destroy()
+    test_connection_limit(mgr)
+    test_channel_limit_and_reuse(mgr)
+    test_negotiated_channel_clamp(mgr)
+    test_fair_handoff(mgr)
+    test_waiter_cancellation(mgr)
+    test_tls_pool(mgr)
+    test_tls_verification_failure(mgr)
+    println("AMQP pool limits PASS")
+}
