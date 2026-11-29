@@ -386,8 +386,8 @@ fn broker(listener: TcpListener) -> Result[void, NetErr] {
     create_race.destroy()
 
     let active = try expect_direct(data, "$JS.API.DIRECT.GET.KV_alpha.$KV.alpha.bar", "")
+    defer active.destroy()
     try reply_headers(data, active.inbox, entry_headers("$KV.alpha.bar", 10, ""), "new")
-    active.destroy()
 
     let update = try mutation(data)
     require(update.hpub && update.subject == "$KV.alpha.bar", "update HPUB")
@@ -454,19 +454,19 @@ fn broker(listener: TcpListener) -> Result[void, NetErr] {
     try recreate(data, "race", "DEL", 17, None)
 
     let wrong_stream = try mutation(data)
+    defer wrong_stream.destroy()
     require(wrong_stream.subject == "$KV.alpha.foo", "stale bucket publish subject")
     try reply_message(data, wrong_stream.inbox, "{\"stream\":\"OTHER\",\"seq\":15}")
-    wrong_stream.destroy()
 
     let abandoned = try expect_direct(data, "$JS.API.DIRECT.GET.KV_alpha.$KV.alpha.slow", "")
+    defer abandoned.destroy()
     let follow_up = try expect_direct(data, "$JS.API.DIRECT.GET.KV_alpha.$KV.alpha.foo", "")
+    defer follow_up.destroy()
     for _ in 0..2 {
         try reply_headers(data, abandoned.inbox, missing_headers(), "")
         try reply_message(data, completed_inbox, "{\"stream\":\"KV_alpha\",\"seq\":14}")
     }
-    abandoned.destroy()
     try reply_headers(data, follow_up.inbox, entry_headers("$KV.alpha.foo", 9, ""), "v1")
-    follow_up.destroy()
 
     try interrupt_publish(data)
     return Ok(void)
