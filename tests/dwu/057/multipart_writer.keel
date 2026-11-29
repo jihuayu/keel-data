@@ -413,12 +413,22 @@ fn run_case(manager: TaskMgr, mode: i64) -> Result[void, StreamError] {
     defer __free_state(address)
     // The worker copies the context before publishing its port.
     unsafe { ptr_store[WriterFixture](address, 0, WriterFixture { port_arg: port.task_arg(), token: token }) }
-    let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
+    let deadline_ns = monotonic_now_ns() + 5000000000
+    let scope = TaskScope.create(manager, deadline_ns)
     defer scope.destroy()
     scope.spawn(mode, address) catch |_| {
         return Err(StreamError.Invalid("spawn writer mock"))
     }
-    let ready = port.recv() catch |_| { return Err(StreamError.Invalid("writer mock port")) }
+    let remaining_ms = (deadline_ns - monotonic_now_ns() + 999999) / 1000000
+    let timeout_ms = if remaining_ms > 0 { remaining_ms } else { 0 }
+    let ready = select {
+        recv(port) => |received| match received {
+            Ok(value) => value,
+            Err(_) => { return Err(StreamError.Invalid("writer mock port")) },
+        },
+        tick(timeout_ms) => -1,
+    }
+    if ready < 0 { return Err(StreamError.Invalid("writer mock port timeout")) }
     let result = match mode {
         0 => test_success(ready, token),
         1 => test_partial_failure(ready),
