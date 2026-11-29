@@ -105,8 +105,13 @@ impl PgQueryBuilder {
 
     pub fn star(self) -> PgFragment { return self.text("*") }
 
+    fn group_join(self, source: PgFragment) -> PgFragment {
+        if source.owner == self.owner && source.is_join { return self.parens(source) }
+        return source
+    }
+
     pub fn alias(self, value: PgFragment, name: String) -> PgFragment {
-        return self.append(value, " AS ", self.name(name))
+        return self.append(self.group_join(value), " AS ", self.name(name))
     }
 
     pub fn alias_columns(self, source: PgFragment, name: String, columns: []String) -> PgFragment {

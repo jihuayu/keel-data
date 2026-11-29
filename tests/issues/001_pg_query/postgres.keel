@@ -218,6 +218,33 @@ fn composed_query(client: PgClient, q: PgQueryBuilder) -> Result[void, PgError] 
     return Ok(void)
 }
 
+fn nested_joins(client: PgClient, q: PgQueryBuilder) -> Result[void, PgError] {
+    let a = q.cte("a", ["id"], q.values([q.row([q.literal_int(10)]), q.row([q.literal_int(20)])]))
+    let b = q.cte("b", ["id"], q.values([q.row([q.literal_int(1)])]))
+    let c = q.cte("c", ["id"], q.values([q.row([q.literal_int(2)])]))
+    let a_id = q.qualified(["a", "id"])
+    let b_id = q.qualified(["b", "id"])
+    let c_id = q.qualified(["c", "id"])
+    let right = q.join(q.name("b"), PgJoin.Right, q.name("c"), Some(q.binary(b_id, PgOp.Eq, c_id)))
+    let source = q.join(q.name("a"), PgJoin.Cross, right, None)
+    let selected = q.select(PgSelect {
+        projection: q.list([a_id, b_id, c_id]), source: Some(source),
+        order_by: Some(q.order_by(a_id, PgDirection.Asc, PgNulls.Default)),
+    })
+    let query = try build(q, q.with_ctes(false, [a, b, c], selected))
+    let rows = try client.query_typed(query.sql, query.params)
+    defer rows.destroy()
+    // The unmatched row from c is paired with both rows from a.
+    assert_eq(rows.row_count(), 2)
+    assert(rows.get_i64(0, 0) == Some(10))
+    assert(rows.get_i64(1, 0) == Some(20))
+    for i in 0..2 {
+        assert(rows.is_null(i, 1))
+        assert(rows.get_i64(i, 2) == Some(2))
+    }
+    return Ok(void)
+}
+
 fn run(arena: ArenaMgr, port: i64) -> Result[void, PgError] {
     let config = PgConfig.create("keel_query_fixture", "postgres", "")
     let client = try PgClient.connect("127.0.0.1", port, config)
@@ -232,6 +259,7 @@ fn run(arena: ArenaMgr, port: i64) -> Result[void, PgError] {
     try locking(client, peer, q, jobs)
     try update_and_delete(client, q, jobs)
     try composed_query(client, q)
+    try nested_joins(client, q)
     let report = migrator.down_to(0) catch |error| { return Err(migration_error(error)) }
     defer report.destroy()
     assert_eq(report.rolled_back.len(), 2)

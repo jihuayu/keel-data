@@ -57,12 +57,15 @@ impl PgQueryBuilder {
             PgJoin.Full => " FULL JOIN ",
             PgJoin.Cross => " CROSS JOIN ",
         }
-        let source = self.append(left, keyword, right)
+        // Preserve the join tree when PostgreSQL would associate joins left-to-right.
+        let mut source = self.append(self.group_join(left), keyword, self.group_join(right))
         if let Some(predicate) = on {
             if kind == PgJoin.Cross { return self.invalid() }
-            return self.append(source, " ON ", predicate)
+            source = self.append(source, " ON ", predicate)
+        } else if kind != PgJoin.Cross {
+            return self.invalid()
         }
-        if kind != PgJoin.Cross { return self.invalid() }
+        source.is_join = source.root >= 0
         return source
     }
 

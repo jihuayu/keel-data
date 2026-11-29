@@ -130,10 +130,27 @@ fn additional_forms(q: PgQueryBuilder) -> Result[void, PgBuildError] {
     return Ok(void)
 }
 
+fn nested_joins(q: PgQueryBuilder) -> Result[void, PgBuildError] {
+    let a = q.name("a")
+    let b = q.name("b")
+    let c = q.name("c")
+    let predicate = q.binary(q.qualified(["b", "id"]), PgOp.Eq, q.qualified(["c", "id"]))
+    let nested = q.join(b, PgJoin.Right, c, Some(predicate))
+
+    let right = try q.build(q.join(a, PgJoin.Cross, nested, None))
+    assert_eq(right.sql, "\"a\" CROSS JOIN (\"b\" RIGHT JOIN \"c\" ON (\"b\".\"id\" = \"c\".\"id\"))")
+    let left = try q.build(q.join(nested, PgJoin.Cross, a, None))
+    assert_eq(left.sql, "(\"b\" RIGHT JOIN \"c\" ON (\"b\".\"id\" = \"c\".\"id\")) CROSS JOIN \"a\"")
+    let aliased = try q.build(q.join(a, PgJoin.Cross, q.alias(nested, "bc"), None))
+    assert_eq(aliased.sql, "\"a\" CROSS JOIN (\"b\" RIGHT JOIN \"c\" ON (\"b\".\"id\" = \"c\".\"id\")) AS \"bc\"")
+    return Ok(void)
+}
+
 fn run(arena: ArenaMgr) -> Result[void, PgBuildError] {
     let q = try PgQueryBuilder.create(arena)
     try ctes_and_lock(q)
     try windows_and_json(q)
+    try nested_joins(q)
     return additional_forms(q)
 }
 

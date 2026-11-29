@@ -38,6 +38,7 @@ const INVALID_FRAGMENT: i64 = -4
 pub struct PgFragment {
     owner: usize,
     root: i64,
+    is_join: bool = false,
 }
 
 pub struct PgBuiltQuery {
