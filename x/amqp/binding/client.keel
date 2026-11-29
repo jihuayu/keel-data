@@ -4,7 +4,7 @@ package x.amqp.binding
 
 import fields
 import wire
-import x.amqp.tls.{AmqpTlsError, AmqpTlsFrame, AmqpTlsSession}
+import x.amqp.tls.{AmqpTlsConfig, AmqpTlsError, AmqpTlsFrame, AmqpTlsSession}
 import std.bytes.{ByteBuffer, BytesErr}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns, with_cancel_shield, worker_index}
 import std.tls.{TlsErr}
@@ -61,6 +61,34 @@ pub struct BindingClient {
 }
 
 impl BindingClient {
+    // The TLS config deadline bounds the TLS and AMQP handshakes and channel
+    // setup. The binding deadline applies to channel setup and later RPCs.
+    pub fn connect(url: String, config: Option[AmqpTlsConfig], channel: u16,
+        binding_deadline_ns: u64,
+    ) -> Result[BindingClient, AmqpTlsError] {
+        let configured_ns = match config {
+            Some(tls) => tls.deadline_ns,
+            None => 0 as u64,
+        }
+        if configured_ns == 0 {
+            let session = try AmqpTlsSession.connect(url, config)
+            return BindingClient.open_with_deadline(move session, channel, binding_deadline_ns)
+        }
+
+        let connect_deadline = binding_clamp_deadline(configured_ns)
+        if monotonic_now_ns() >= connect_deadline { return Err(AmqpTlsError.Tls(TlsErr.TimedOut)) }
+        let session = try binding_operation(connect_deadline, || { return AmqpTlsSession.connect(url, config) })
+        let binding_deadline = binding_deadline_from_u64(binding_deadline_ns)
+        let open_deadline = if connect_deadline < binding_deadline { connect_deadline } else { binding_deadline }
+        let mut client = try BindingClient.open_with_deadline(move session, channel, open_deadline as u64)
+        if monotonic_now_ns() >= connect_deadline {
+            client.destroy()
+            return Err(AmqpTlsError.Tls(TlsErr.TimedOut))
+        }
+        client.deadline_ns = binding_deadline
+        return Ok(client)
+    }
+
     // Takes ownership of the session, including on failure.
     pub fn open(move session: AmqpTlsSession, channel: u16) -> Result[BindingClient, AmqpTlsError] {
         return BindingClient.open_with_timeout(move session, channel, BINDING_OPERATION_TIMEOUT_MS)

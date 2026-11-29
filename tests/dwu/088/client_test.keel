@@ -20,6 +20,7 @@ const INVALID_CHANNEL_CLOSE: i64 = 6
 const STALLED_BIND: i64 = 7
 const OVERFLOW_DEADLINE: i64 = 8
 const INVALID_OPEN_TIMEOUT: i64 = 9
+const STALLED_CONNECT: i64 = 10
 
 const HEADERS_BIND: String = "01000700000038003200140000057175657565076865616465727300000000001e06726567696f6e5300000002657507782d6d617463685300000003616c6cce"
 const HEADERS_UNBIND: String = "010007000000370032003200000571756575650768656164657273000000001e06726567696f6e5300000002657507782d6d617463685300000003616c6cce"
@@ -77,13 +78,16 @@ fn send_hex(stream: TlsStream, hex: String) -> void {
     send_bytes(stream, data)
 }
 
-fn broker_handshake(stream: TlsStream) -> void {
+fn broker_start(stream: TlsStream) -> void {
     expect_bytes(stream, "414d515000000901", "AMQP protocol header arrived over TLS")
     // Split Connection.Start across records, including inside its frame header.
     send_hex(stream, "01000000")
     send_hex(stream, "000025000a000a0009000000000000000e45585445524e414c20504c41494e00000005656e5f5553ce")
     expect_bytes(stream, "01000000000023000a000b0000000005504c41494e0000000b00616c696365007040737305656e5f5553ce",
         "Connection.Start-Ok with decoded PLAIN credentials and locale")
+}
+
+fn broker_finish_handshake(stream: TlsStream) -> void {
     send_hex(stream, "0100000000000c000a001e002000008000000bce")
     expect_bytes(stream, "0100000000000c000a001f002000008000000bce", "Connection.Tune-Ok limits")
     expect_bytes(stream, "0100000000000c000a0028052f70726f640000ce", "Connection.Open decoded vhost")
@@ -99,6 +103,15 @@ fn broker_expect_shutdown(stream: TlsStream) -> void {
     let eof = stream.recv_owned_bytes(1) catch |_| { return fail[void]("read TLS close_notify") }
     defer eof.destroy()
     assert_msg(eof.is_empty(), "client completed the TLS close exchange")
+}
+
+fn broker_expect_abort(stream: TlsStream) -> void {
+    defer stream.abort()
+    match stream.recv_owned_bytes(1) {
+        Err(TlsErr.IoFailed) => {},
+        Ok(eof) => { defer eof.destroy(); assert_msg(eof.is_empty(), "client closed without another AMQP frame") },
+        Err(_) => { fail[void]("client did not release the transport") },
+    }
 }
 
 fn broker_connection_close(stream: TlsStream) -> void {
@@ -183,14 +196,15 @@ fn keel_vthread_entry(mode: i64, arg: i64) -> void {
         tcp.close()
         return fail[void]("accept verified TLS")
     }
-    broker_handshake(stream)
+    broker_start(stream)
+    if mode == STALLED_CONNECT {
+        // Withhold Connection.Tune after TLS and Connection.Start have completed.
+        broker_expect_abort(stream)
+        return
+    }
+    broker_finish_handshake(stream)
     if mode == INVALID_OPEN_TIMEOUT {
-        defer stream.abort()
-        match stream.recv_owned_bytes(1) {
-            Err(TlsErr.IoFailed) => {},
-            Ok(eof) => { defer eof.destroy(); assert_msg(eof.is_empty(), "invalid timeout sent no Channel.Open") },
-            Err(_) => { fail[void]("invalid timeout did not release the client transport") },
-        }
+        broker_expect_abort(stream)
         return
     }
     if mode == STALLED_BIND {
@@ -212,11 +226,9 @@ fn keel_vthread_entry(mode: i64, arg: i64) -> void {
     stream.close() catch |_| { fail[void]("close broker TLS") }
 }
 
-fn connect_session(ready: Channel, session_deadline_ns: i64) -> Result[AmqpTlsSession, AmqpTlsError] {
-    let port = ready.recv() catch |_| { return fail[Result[AmqpTlsSession, AmqpTlsError]]("read broker port") }
-    let url = "amqps://alice:p%40ss@127.0.0.1:" ++ fmt_i64(port) ++ "/%2Fprod"
-    let config = AmqpTlsConfig.create(CERTS ++ "ca.pem").with_deadline_ns(session_deadline_ns as u64)
-    return AmqpTlsSession.connect(url, Some(config))
+fn broker_url(ready: Channel) -> String {
+    let port = ready.recv() catch |_| { return fail[String]("read broker port") }
+    return "amqps://alice:p%40ss@127.0.0.1:" ++ fmt_i64(port) ++ "/%2Fprod"
 }
 
 fn headers_arguments() -> Result[FieldTable, AmqpTlsError] {
@@ -329,6 +341,30 @@ fn exercise(mgr: TaskMgr, ready: Channel, mode: i64) -> Result[void, AmqpTlsErro
     let scope = TaskScope.create(mgr, deadline())
     defer scope.destroy()
     scope.spawn(mode, ready.task_arg()) catch |_| { return fail[Result[void, AmqpTlsError]]("spawn fixture broker") }
+    let url = broker_url(ready)
+    let config = AmqpTlsConfig.create(CERTS ++ "ca.pem")
+    if mode == STALLED_CONNECT {
+        let connect_deadline = monotonic_now_ns() + 1000000000
+        match BindingClient.connect(url, Some(config.with_deadline_ns(connect_deadline as u64)), 7, 0) {
+            Err(AmqpTlsError.Tls(TlsErr.TimedOut)) => {},
+            Ok(client) => { client.destroy(); fail[void]("stalled AMQP handshake connected") },
+            Err(_) => { fail[void]("stalled AMQP handshake returned the wrong error") },
+        }
+        let finished = monotonic_now_ns()
+        assert_msg(finished >= connect_deadline && finished < connect_deadline + 3000000000,
+            "connect returned at the configured AMQP handshake deadline")
+        assert_msg(scope.join() == 0, "broker observed the timed-out handshake close")
+        return Ok(void)
+    }
+    if mode == INVALID_OPEN_TIMEOUT {
+        let session = try AmqpTlsSession.connect(url, Some(config.with_deadline_ns(deadline() as u64)))
+        match BindingClient.open_with_timeout(move session, 7, 0) {
+            Err(AmqpTlsError.Invalid(_)) => {},
+            _ => { fail[void]("binding client did not reject a zero operation timeout") },
+        }
+        assert_msg(scope.join() == 0, "broker observed the rejected session close")
+        return Ok(void)
+    }
     let client_deadline = if mode == STALLED_BIND {
         monotonic_now_ns() + 2000000000
     } else {
@@ -339,16 +375,8 @@ fn exercise(mgr: TaskMgr, ready: Channel, mode: i64) -> Result[void, AmqpTlsErro
     } else {
         client_deadline as u64
     }
-    let session = try connect_session(ready, client_deadline)
-    if mode == INVALID_OPEN_TIMEOUT {
-        match BindingClient.open_with_timeout(move session, 7, 0) {
-            Err(AmqpTlsError.Invalid(_)) => {},
-            _ => { fail[void]("binding client did not reject a zero operation timeout") },
-        }
-        assert_msg(scope.join() == 0, "broker observed the rejected session close")
-        return Ok(void)
-    }
-    let mut client = try BindingClient.open_with_deadline(move session, 7, binding_deadline)
+    let connect_config = if mode == SUCCESS { config } else { config.with_deadline_ns(deadline() as u64) }
+    let mut client = try BindingClient.connect(url, Some(connect_config), 7, binding_deadline)
     defer client.destroy()
     let headers = try headers_arguments()
     defer headers.destroy()
@@ -384,7 +412,7 @@ fn main() -> i64 {
     defer mgr.destroy()
     let ready = Channel.create(1)
     defer ready.destroy()
-    for mode in SUCCESS..(INVALID_OPEN_TIMEOUT + 1) {
+    for mode in SUCCESS..(STALLED_CONNECT + 1) {
         exercise(mgr, ready, mode) catch |_| { return fail[i64]("loopback binding scenario " ++ fmt_i64(mode)) }
     }
     println("AMQP binding client PASS")
