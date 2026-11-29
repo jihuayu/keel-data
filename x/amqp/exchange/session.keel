@@ -32,6 +32,7 @@ struct ExchangeTaskCancel {
 
 struct ExchangeOutcome[T] {
     result: Result[T, AmqpTlsError],
+    completed: bool,
 }
 
 struct ExchangeSlot[T] {
@@ -367,13 +368,16 @@ fn exchange_caller_deadline_ns() -> i64 {
     return unsafe { ptr_load[ExchangeTaskCancel](address, 0).deadline_ns }
 }
 
-fn exchange_operation[T](timeout_ms: i64,
+// Run one exchange operation under a bounded task scope. A completed
+// operation result wins over a join that observes cancellation or timeout
+// after the operation finished.
+pub fn exchange_operation[T](timeout_ms: i64,
     operation: fn() -> Result[T, AmqpTlsError],
 ) -> Result[T, AmqpTlsError] {
     // Socket calls inherit deadlines from a Keel task. Enter one for every
     // caller; TaskScope keeps the earlier ambient deadline and cancellation.
     let outcome = ExchangeSlot[ExchangeOutcome[T]].create(ExchangeOutcome[T] {
-        result: Err(AmqpTlsError.Tls(TlsErr.TimedOut)),
+        result: Err(AmqpTlsError.Tls(TlsErr.TimedOut)), completed: false,
     }) catch |e| { return Err(e) }
     defer outcome.destroy()
     let manager = TaskMgr.isolated(1, 1)
@@ -387,7 +391,7 @@ fn exchange_operation[T](timeout_ms: i64,
     }
     let scope = TaskScope.create(manager, deadline)
     scope.spawn(move || {
-        outcome.set(ExchangeOutcome[T] { result: operation() })
+        outcome.set(ExchangeOutcome[T] { result: operation(), completed: true })
     }) catch |_| {
         scope.destroy()
         if monotonic_now_ns() >= deadline {
@@ -397,11 +401,21 @@ fn exchange_operation[T](timeout_ms: i64,
     }
     let status = scope.join()
     scope.destroy()
+    let completed = outcome.get()
+    let keep_completed = match completed.result {
+        Ok(_) => completed.completed,
+        Err(AmqpTlsError.Tls(TlsErr.TimedOut)) => completed.completed && status == 0,
+        Err(AmqpTlsError.Tls(TlsErr.Canceled)) => completed.completed && status == 0,
+        Err(_) => completed.completed,
+    }
+    if keep_completed {
+        return completed.result
+    }
     if status != 0 {
         if is_canceled() && monotonic_now_ns() < deadline {
             return Err(AmqpTlsError.Tls(TlsErr.Canceled))
         }
         return Err(AmqpTlsError.Tls(TlsErr.TimedOut))
     }
-    return outcome.get().result
+    return Err(AmqpTlsError.Tls(TlsErr.TimedOut))
 }

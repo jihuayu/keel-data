@@ -3,13 +3,14 @@
 import std.bytes.{ByteBuffer, Bytes}
 import std.encoding.{hex_decode}
 import std.fmt.{fmt_i64}
+import std.io.{Reactor}
 import std.mem.{ArenaMgr}
 import std.net.{TcpListener}
 import std.sync.{Channel}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns, with_cancel_shield}
 import std.tls.{TlsErr, TlsServerConfig, TlsStream, backend_available}
 import x.amqp.exchange.{ExchangeBindOpts, ExchangeDeclareOpts, ExchangeDeleteOpts, ExchangeSession, ExchangeType,
-    exchange_alternate_exchange}
+    exchange_alternate_exchange, exchange_operation}
 import x.amqp.tls.{AmqpTlsConfig, AmqpTlsError}
 
 // Reuse the local CA and server certificate from the AMQPS substrate tests.
@@ -509,6 +510,27 @@ fn exercise_double_destroy_across_scope(mgr: TaskMgr, ready: Channel) -> void {
     assert_msg(broker.join() == 0, "broker observed destroy across memory scopes")
 }
 
+fn sleep_through_join_timeout() -> Result[void, AmqpTlsError] {
+    let reactor = Reactor.create()
+    defer reactor.destroy()
+    reactor.sleep_ns(100000000) catch |_| { return Err(AmqpTlsError.Tls(TlsErr.IoFailed)) }
+    return Ok(void)
+}
+
+fn completed_operation_after_timeout() -> Result[void, AmqpTlsError] {
+    return with_cancel_shield(1000, sleep_through_join_timeout)
+}
+
+fn exercise_completed_join_timeout() -> void {
+    let started = monotonic_now_ns()
+    match exchange_operation[void](20, completed_operation_after_timeout) {
+        Ok(_) => {},
+        _ => { fail[void]("completed operation result survived the join timeout") },
+    }
+    let elapsed = monotonic_now_ns() - started
+    assert_msg(elapsed >= 90000000, "operation completed after the join deadline")
+}
+
 fn exercise_caller_deadline(mgr: TaskMgr, ready: Channel, broker_mode: i64, client_mode: i64) -> void {
     let broker = launch(mgr, ready, broker_mode)
     defer broker.destroy()
@@ -572,6 +594,7 @@ fn main() -> i64 {
     exercise_stall_without_task(mgr, ready, STALL_CLOSE)
     exercise_double_destroy(mgr, ready)
     exercise_double_destroy_across_scope(mgr, ready)
+    exercise_completed_join_timeout()
     exercise_caller_deadline(mgr, ready, STALL_DECLARE, DEADLINE_CLIENT_DECLARE)
     exercise_caller_deadline(mgr, ready, STALL_CLOSE, DEADLINE_CLIENT_CLOSE)
     exercise_caller_cancel(mgr, ready)
