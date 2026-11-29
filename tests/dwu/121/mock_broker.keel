@@ -343,7 +343,10 @@ fn mock_serve(stream: MockStream, scenario: i64) -> Result[void, MockError] {
             try mock_consume_publish(stream)
             let tag = tags[channel as i64] + 1
             tags[channel as i64] = tag
-            if mock_scenario_confirms(scenario) {
+            if mock_scenario_confirms(scenario) &&
+                scenario != SCENARIO_CHANNEL_CLOSE &&
+                scenario != SCENARIO_CONNECTION_CLOSE &&
+                scenario != SCENARIO_TRANSPORT_CLOSE {
                 if scenario == SCENARIO_CONFIRMS_CUMULATIVE && tag < 2 {
                     continue
                 }

@@ -1602,7 +1602,7 @@ struct PoolChannelOpenOutcome {
 }
 
 fn pool_open_reserved_channel(mut state: AmqpPoolState, connection_slot: i64,
-    channel_slot: i64, deadline_ns: i64,
+    channel_slot: i64, confirms: bool, deadline_ns: i64,
 ) -> Result[PoolChannelOpenOutcome, AmqpPoolError] {
     let connection = state.conns.index_get(connection_slot)
     let reference = connection.runtime orelse { return Err(AmqpPoolError.InvalidLease) }
@@ -1637,6 +1637,38 @@ fn pool_open_reserved_channel(mut state: AmqpPoolState, connection_slot: i64,
     state = awaited.state
     let connection = state.conns.index_get(connection_slot)
     let runtime_ref = connection.runtime orelse { return Err(AmqpPoolError.Closed) }
+    if confirms {
+        let confirm_select = pool_method(CONFIRM_CLASS, CONFIRM_SELECT) catch |error| {
+            pool_set_channel_phase(runtime_ref, channel_slot, ChannelPhase.Vacant)
+            return Err(error)
+        }
+        defer confirm_select.destroy()
+        pool_write(confirm_select, 0, 1) catch |error| {
+            pool_set_channel_phase(runtime_ref, channel_slot, ChannelPhase.Vacant)
+            return Err(error)
+        }
+        conn_runtime_send(runtime_ref, 1, channel_id, confirm_select, deadline_ns) catch |error| {
+            state = pool_evict_connection(state, connection_slot)
+            return Err(error)
+        }
+        let confirmed = pool_read_await(state, connection_slot, channel_id, CONFIRM_CLASS,
+            CONFIRM_SELECT_OK, deadline_ns) catch |error| {
+            return Err(error)
+        }
+        deferred_frame_destroy(confirmed.frame)
+        state = confirmed.state
+        let tracker = ConfirmTracker.create(state.config.confirm_window) catch |error| {
+            pool_set_channel_phase(runtime_ref, channel_slot, ChannelPhase.Vacant)
+            return Err(pool_confirm_error(error))
+        }
+        let runtime = conn_runtime_load(runtime_ref)
+        let channel_entry = runtime.channels.index_get(channel_slot)
+        let mut channel = channel_runtime_load(channel_entry.runtime)
+        channel.confirm = true
+        channel.tracker = Some(tracker)
+        channel.active = true
+        channel_runtime_store(channel_entry.runtime, channel)
+    }
     pool_set_channel_phase(runtime_ref, channel_slot, ChannelPhase.Leased)
     state.active_channels += 1
     return Ok(PoolChannelOpenOutcome {
@@ -2159,9 +2191,9 @@ fn pool_find_opening_channel(runtime: ConnRuntime) -> i64 {
 }
 
 fn pool_open_channel_on_connection(mut state: AmqpPoolState, connection_slot: i64,
-    deadline_ns: i64,
+    confirms: bool, deadline_ns: i64,
 ) -> Result[PoolChannelOpenOutcome, AmqpPoolError] {
-    state = pool_reserve_channel(state, connection_slot, false, deadline_ns) catch |error| {
+    state = pool_reserve_channel(state, connection_slot, confirms, deadline_ns) catch |error| {
         return Err(error)
     }
     let connection = state.conns.index_get(connection_slot)
@@ -2169,7 +2201,8 @@ fn pool_open_channel_on_connection(mut state: AmqpPoolState, connection_slot: i6
     let runtime = conn_runtime_load(reference)
     let channel_slot = pool_find_opening_channel(runtime)
     if channel_slot == NO_INDEX { return Err(AmqpPoolError.InvalidLease) }
-    return pool_open_reserved_channel(state, connection_slot, channel_slot, deadline_ns)
+    return pool_open_reserved_channel(state, connection_slot, channel_slot, confirms,
+        deadline_ns)
 }
 
 impl AmqpPool {
@@ -2177,6 +2210,12 @@ impl AmqpPool {
         deadline_ns: i64,
     ) -> Result[ChannelLease, AmqpPoolError] {
         return self.acquire_channel_mode(false, deadline_ns)
+    }
+
+    pub fn acquire_channel_with_confirms(self,
+        deadline_ns: i64,
+    ) -> Result[ChannelLease, AmqpPoolError] {
+        return self.acquire_channel_mode(true, deadline_ns)
     }
 
     fn acquire_channel_mode(self, confirms: bool,
@@ -2248,7 +2287,8 @@ impl AmqpPool {
             }
             if room_connection != NO_INDEX {
                 pool_state_store(self.state, state)
-                let outcome = pool_open_channel_on_connection(state, room_connection, deadline)
+                let outcome = pool_open_channel_on_connection(state, room_connection, confirms,
+                    deadline)
                 match outcome {
                     Ok(opened) => {
                         let mut opened_state = opened.state
@@ -2354,7 +2394,7 @@ impl AmqpPool {
                 entry.next_attempt_ns = 0
                 state.conns.set(opening, entry)
                 pool_state_store(self.state, state)
-                let opened = pool_open_channel_on_connection(state, opening, deadline)
+                let opened = pool_open_channel_on_connection(state, opening, confirms, deadline)
                 match opened {
                     Ok(outcome) => {
                         let mut opened_state = outcome.state
@@ -2428,6 +2468,334 @@ fn pool_last_leased_channel(state: AmqpPoolState, connection_slot: i64,
     return NO_INDEX
 }
 
+fn pool_retire_channel_now(mut state: AmqpPoolState, connection_slot: i64,
+    channel_slot: i64, deadline_ns: i64,
+) -> AmqpPoolState {
+    let connection = state.conns.index_get(connection_slot)
+    let reference = connection.runtime orelse { return state }
+    let runtime = conn_runtime_load(reference)
+    if channel_slot < 0 || channel_slot >= runtime.channels.len() { return state }
+    let entry = runtime.channels.index_get(channel_slot)
+    if entry.phase == ChannelPhase.Vacant { return state }
+    let physical_id = entry.id
+    let close = pool_method(CHANNEL_CLASS, CHANNEL_CLOSE) catch |_| {
+        return pool_evict_connection(state, connection_slot)
+    }
+    defer close.destroy()
+    pool_write(close, 200, 2) catch |_| {
+        return pool_evict_connection(state, connection_slot)
+    }
+    pool_write(close, 0, 5) catch |_| {
+        return pool_evict_connection(state, connection_slot)
+    }
+    conn_runtime_send(reference, 1, physical_id, close, deadline_ns) catch |_| {
+        return pool_evict_connection(state, connection_slot)
+    }
+    let mut closed = false
+    while !closed {
+        if pool_expired(deadline_ns) {
+            return pool_evict_connection(state, connection_slot)
+        }
+        let connection = state.conns.index_get(connection_slot)
+        let runtime_ref = connection.runtime orelse {
+            return pool_evict_connection(state, connection_slot)
+        }
+        let frame = conn_runtime_read(runtime_ref, deadline_ns,
+            state.config.operation_timeout_ms) catch |_| {
+            return pool_evict_connection(state, connection_slot)
+        }
+        if frame.kind == 8 {
+            frame.destroy()
+            continue
+        }
+        if frame.channel == 0 {
+            if pool_frame_method(frame, CONNECTION_CLASS, CONNECTION_CLOSE) {
+                pool_send_empty_method(state, connection_slot, 0, CONNECTION_CLASS,
+                    CONNECTION_CLOSE_OK, deadline_ns) catch |_| {}
+            }
+            frame.destroy()
+            return pool_evict_connection(state, connection_slot)
+        }
+        if frame.channel != physical_id {
+            frame.destroy()
+            continue
+        }
+        if pool_frame_method(frame, CHANNEL_CLASS, CHANNEL_CLOSE_OK) {
+            frame.destroy()
+            closed = true
+            continue
+        }
+        if pool_frame_method(frame, CHANNEL_CLASS, CHANNEL_CLOSE) {
+            pool_send_empty_method(state, connection_slot, physical_id, CHANNEL_CLASS,
+                CHANNEL_CLOSE_OK, deadline_ns) catch |_| {}
+            frame.destroy()
+            closed = true
+            continue
+        }
+        frame.destroy()
+        continue
+    }
+    return pool_retire_channel_without_close(state, connection_slot, physical_id)
+}
+
+struct PoolPollOutcome {
+    state: AmqpPoolState,
+    skipped: bool,
+    error: Option[AmqpPoolError],
+}
+
+struct PoolLeaseChannelView {
+    entry: ChannelEntry,
+    runtime: ChannelRuntime,
+}
+
+fn pool_lease_channel(state: AmqpPoolState, lease: ChannelLease) -> Option[PoolLeaseChannelView] {
+    if lease.connection_slot < 0 || lease.connection_slot >= state.conns.len() {
+        return None
+    }
+    let connection = state.conns.index_get(lease.connection_slot)
+    if connection.phase != ConnPhase.Active ||
+        connection.generation != lease.connection_generation {
+        return None
+    }
+    let reference = connection.runtime orelse { return None }
+    let runtime = conn_runtime_load(reference)
+    if runtime.broken || lease.channel_slot < 0 || lease.channel_slot >= runtime.channels.len() {
+        return None
+    }
+    let entry = runtime.channels.index_get(lease.channel_slot)
+    if entry.phase != ChannelPhase.Leased || entry.generation != lease.generation ||
+        entry.id != lease.channel_id {
+        return None
+    }
+    let channel = channel_runtime_load(entry.runtime)
+    return Some(PoolLeaseChannelView { entry: entry, runtime: channel })
+}
+
+fn pool_lease_matches(state: AmqpPoolState, lease: ChannelLease) -> bool {
+    return match pool_lease_channel(state, lease) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn pool_fail_channel_tracker(reference: ArenaRef[ChannelRuntime]) -> void {
+    let mut channel = channel_runtime_load(reference)
+    if let Some(mut tracker) = channel.tracker {
+        tracker.fail(ConfirmError.Reset)
+    }
+    channel.tracker = None
+    channel.confirm = false
+    channel_runtime_store(reference, channel)
+}
+
+fn pool_poll_frame(mut state: AmqpPoolState, connection_slot: i64,
+    deadline_ns: i64,
+) -> PoolPollOutcome {
+    let connection = state.conns.index_get(connection_slot)
+    let reference = match connection.runtime {
+        Some(value) => value,
+        None => {
+            return PoolPollOutcome {
+                state: state, skipped: false, error: Some(AmqpPoolError.Closed),
+            }
+        },
+    }
+    let frame = match conn_runtime_read(reference, deadline_ns,
+        state.config.operation_timeout_ms) {
+        Ok(value) => value,
+        Err(error) => {
+            state = pool_evict_connection(state, connection_slot)
+            return PoolPollOutcome {
+                state: state, skipped: false, error: Some(error),
+            }
+        },
+    }
+    defer frame.destroy()
+    if frame.kind == 8 {
+        return PoolPollOutcome { state: state, skipped: true, error: None }
+    }
+    if frame.channel == 0 {
+        if pool_frame_method(frame, CONNECTION_CLASS, CONNECTION_CLOSE) {
+            let error = match pool_decode_broker_close(frame) {
+                Ok(value) => value,
+                Err(value) => value,
+            }
+            pool_send_empty_method(state, connection_slot, 0, CONNECTION_CLASS,
+                CONNECTION_CLOSE_OK, deadline_ns) catch |_| {}
+            state = pool_evict_connection(state, connection_slot)
+            return PoolPollOutcome {
+                state: state, skipped: false, error: Some(error),
+            }
+        }
+        state = pool_evict_connection(state, connection_slot)
+        return PoolPollOutcome {
+            state: state, skipped: false,
+            error: Some(AmqpPoolError.Protocol("unexpected AMQP connection frame")),
+        }
+    }
+    let runtime = conn_runtime_load(reference)
+    let mut channel_slot = NO_INDEX
+    for index in 0..runtime.channels.len() {
+        if runtime.channels.index_get(index).id == frame.channel &&
+            runtime.channels.index_get(index).phase != ChannelPhase.Vacant {
+            channel_slot = index
+            break
+        }
+    }
+    if channel_slot == NO_INDEX {
+        if pool_frame_method(frame, CHANNEL_CLASS, CHANNEL_CLOSE) {
+            pool_send_empty_method(state, connection_slot, frame.channel, CHANNEL_CLASS,
+                CHANNEL_CLOSE_OK, deadline_ns) catch |_| {}
+            return PoolPollOutcome { state: state, skipped: false, error: None }
+        }
+        if pool_frame_method(frame, BASIC_CLASS, BASIC_ACK) ||
+            pool_frame_method(frame, BASIC_CLASS, BASIC_NACK) {
+            return PoolPollOutcome { state: state, skipped: false, error: None }
+        }
+        state = pool_evict_connection(state, connection_slot)
+        return PoolPollOutcome {
+            state: state, skipped: false,
+            error: Some(AmqpPoolError.Protocol("AMQP frame arrived on an unopened channel")),
+        }
+    }
+    let entry = runtime.channels.index_get(channel_slot)
+    if pool_frame_method(frame, CHANNEL_CLASS, CHANNEL_FLOW) {
+        let mut fields = PoolFields { data: frame.payload, pos: 4 }
+        let enabled = match fields.number(1) {
+            Ok(value) => value,
+            Err(error) => {
+                state = pool_evict_connection(state, connection_slot)
+                return PoolPollOutcome {
+                    state: state, skipped: false, error: Some(error),
+                }
+            },
+        }
+        fields.done() catch |_| {}
+        if enabled > 1 {
+            state = pool_evict_connection(state, connection_slot)
+            return PoolPollOutcome {
+                state: state, skipped: false,
+                error: Some(AmqpPoolError.Protocol("invalid AMQP Channel.Flow flag")),
+            }
+        }
+        let mut channel = channel_runtime_load(entry.runtime)
+        channel.active = enabled == 1
+        channel_runtime_store(entry.runtime, channel)
+        let reply = pool_buffer(1) catch |_| {
+            state = pool_evict_connection(state, connection_slot)
+            return PoolPollOutcome {
+                state: state, skipped: false, error: Some(AmqpPoolError.OutOfMemory),
+            }
+        }
+        defer reply.destroy()
+        pool_write(reply, enabled, 1) catch |_| {}
+        conn_runtime_send(reference, 1, frame.channel, reply, deadline_ns) catch |error| {
+            state = pool_evict_connection(state, connection_slot)
+            return PoolPollOutcome {
+                state: state, skipped: false, error: Some(error),
+            }
+        }
+        return PoolPollOutcome { state: state, skipped: false, error: None }
+    }
+    if pool_frame_method(frame, CHANNEL_CLASS, CHANNEL_CLOSE) {
+        let error = match pool_decode_broker_close(frame) {
+            Ok(value) => value,
+            Err(value) => value,
+        }
+        pool_send_empty_method(state, connection_slot, frame.channel, CHANNEL_CLASS,
+            CHANNEL_CLOSE_OK, deadline_ns) catch |_| {}
+        state = pool_retire_channel_without_close(state, connection_slot, frame.channel)
+        return PoolPollOutcome {
+            state: state, skipped: false, error: Some(error),
+        }
+    }
+    if pool_frame_method(frame, BASIC_CLASS, BASIC_ACK) ||
+        pool_frame_method(frame, BASIC_CLASS, BASIC_NACK) {
+        let ack = pool_frame_method(frame, BASIC_CLASS, BASIC_ACK)
+        let mut fields = PoolFields { data: frame.payload, pos: 4 }
+        let tag = match fields.number(8) {
+            Ok(value) => value,
+            Err(error) => {
+                state = pool_evict_connection(state, connection_slot)
+                return PoolPollOutcome {
+                    state: state, skipped: false, error: Some(error),
+                }
+            },
+        }
+        let flags = match fields.number(1) {
+            Ok(value) => value,
+            Err(error) => {
+                state = pool_evict_connection(state, connection_slot)
+                return PoolPollOutcome {
+                    state: state, skipped: false, error: Some(error),
+                }
+            },
+        }
+        if flags > (if ack { 1 } else { 3 }) {
+            state = pool_evict_connection(state, connection_slot)
+            return PoolPollOutcome {
+                state: state, skipped: false,
+                error: Some(AmqpPoolError.Protocol("invalid AMQP confirmation flags")),
+            }
+        }
+        let mut channel = channel_runtime_load(entry.runtime)
+        if let Some(mut tracker) = channel.tracker {
+            let _ = tracker.settle(tag, (flags & 1) != 0, ack)
+            channel.tracker = Some(tracker)
+            channel_runtime_store(entry.runtime, channel)
+        }
+        return PoolPollOutcome { state: state, skipped: false, error: None }
+    }
+    if pool_frame_method(frame, BASIC_CLASS, BASIC_RETURN) {
+        let mut channel = channel_runtime_load(entry.runtime)
+        if channel.returning != 0 {
+            state = pool_evict_connection(state, connection_slot)
+            return PoolPollOutcome {
+                state: state, skipped: false,
+                error: Some(AmqpPoolError.Protocol("overlapping AMQP Basic.Return")),
+            }
+        }
+        channel.returning = 1
+        channel.return_remaining = 0
+        channel_runtime_store(entry.runtime, channel)
+        return PoolPollOutcome { state: state, skipped: false, error: None }
+    }
+    let mut channel = channel_runtime_load(entry.runtime)
+    if channel.returning == 1 && frame.kind == 2 {
+        if frame.payload.len() < 12 {
+            state = pool_evict_connection(state, connection_slot)
+            return PoolPollOutcome {
+                state: state, skipped: false,
+                error: Some(AmqpPoolError.Protocol("truncated AMQP return header")),
+            }
+        }
+        let size = pool_word(frame.payload, 4, 8) as i64
+        channel.return_remaining = size
+        channel.returning = if size == 0 { 0 } else { 2 }
+        channel_runtime_store(entry.runtime, channel)
+        return PoolPollOutcome { state: state, skipped: false, error: None }
+    }
+    if channel.returning == 2 && frame.kind == 3 {
+        if frame.payload.is_empty() || frame.payload.len() > channel.return_remaining {
+            state = pool_evict_connection(state, connection_slot)
+            return PoolPollOutcome {
+                state: state, skipped: false,
+                error: Some(AmqpPoolError.Protocol("unexpected AMQP return body")),
+            }
+        }
+        channel.return_remaining -= frame.payload.len()
+        if channel.return_remaining == 0 { channel.returning = 0 }
+        channel_runtime_store(entry.runtime, channel)
+        return PoolPollOutcome { state: state, skipped: false, error: None }
+    }
+    state = pool_evict_connection(state, connection_slot)
+    return PoolPollOutcome {
+        state: state, skipped: false,
+        error: Some(AmqpPoolError.Protocol("unexpected AMQP channel method")),
+    }
+}
+
 fn pool_release_channel_lease(pool: AmqpPool, connection_slot: i64,
     connection_generation: u64, channel_slot: i64, generation: u64, broken: bool,
 ) -> Result[void, AmqpPoolError] {
@@ -2454,14 +2822,43 @@ fn pool_release_channel_lease(pool: AmqpPool, connection_slot: i64,
         return Err(AmqpPoolError.InvalidLease)
     }
     let healthy = conn_runtime_is_open(runtime)
-    if !healthy || broken {
+    if !healthy {
         state = pool_evict_connection(state, connection_slot)
     } else {
-        let mut current = entry
-        current.phase = ChannelPhase.Open
-        runtime.channels.set(channel_slot, current)
-        conn_runtime_store(reference, runtime)
-        if state.active_channels > 0 { state.active_channels -= 1 }
+        let channel = channel_runtime_load(entry.runtime)
+        let mut retire = broken
+        if !retire && channel.confirm {
+            match channel.tracker {
+                Some(tracker) => {
+                    if tracker.inflight() > 0 { retire = true }
+                },
+                None => { retire = true },
+            }
+        }
+        if retire {
+            let deadline = pool_deadline_after(state.config.operation_timeout_ms)
+            state = pool_retire_channel_now(state, connection_slot, channel_slot, deadline)
+        } else {
+            let mut current = entry
+            current.phase = ChannelPhase.Open
+            runtime.channels.set(channel_slot, current)
+            conn_runtime_store(reference, runtime)
+            if state.active_channels > 0 { state.active_channels -= 1 }
+            if channel.confirm {
+                if let Some(mut tracker) = channel.tracker {
+                    while true {
+                        if let Some(result) = tracker.take_next() {
+                            let _ = result
+                        } else {
+                            break
+                        }
+                    }
+                    let mut updated = channel_runtime_load(entry.runtime)
+                    updated.tracker = Some(tracker)
+                    channel_runtime_store(entry.runtime, updated)
+                }
+            }
+        }
     }
     state = pool_channel_handoff(state)
     state = pool_conn_handoff(state)
@@ -2508,6 +2905,265 @@ impl ChannelLease {
             }
         pool_state_unlock(self.pool.state)
         return open
+    }
+
+    pub fn publish(self, exchange: String, routing_key: String, body: ByteBuffer,
+        content_type: String, mandatory: bool,
+    ) -> Result[u64, AmqpPoolError] {
+        if !self.confirms {
+            return Err(AmqpPoolError.Invalid("publisher confirms are not enabled for this channel"))
+        }
+        return self.publish_internal(exchange, routing_key, body, content_type, mandatory, true)
+    }
+
+    pub fn publish_unconfirmed(self, exchange: String, routing_key: String,
+        body: ByteBuffer, content_type: String,
+    ) -> Result[void, AmqpPoolError] {
+        if self.confirms {
+            return Err(AmqpPoolError.Invalid("confirm channel requires tracked publication"))
+        }
+        let _ = self.publish_internal(exchange, routing_key, body, content_type, false, false) catch |error| {
+            return Err(error)
+        }
+        return Ok(void)
+    }
+
+    fn publish_internal(self, exchange: String, routing_key: String, body: ByteBuffer,
+        content_type: String, mandatory: bool, confirm: bool,
+    ) -> Result[u64, AmqpPoolError] {
+        if !self.pool.identity.is_valid() { return Err(AmqpPoolError.Closed) }
+        let mut state = pool_state_lock(self.pool.state)
+        defer pool_state_unlock(self.pool.state)
+        let connection = state.conns.index_get(self.connection_slot)
+        if connection.phase != ConnPhase.Active ||
+            connection.generation != self.connection_generation {
+            return Err(AmqpPoolError.InvalidLease)
+        }
+        let reference = connection.runtime orelse { return Err(AmqpPoolError.InvalidLease) }
+        let runtime = conn_runtime_load(reference)
+        if runtime.broken { return Err(AmqpPoolError.Closed) }
+        if body.len() > state.config.max_message_bytes {
+            return Err(AmqpPoolError.Invalid("AMQP body exceeds configured limit"))
+        }
+        if self.channel_slot < 0 || self.channel_slot >= runtime.channels.len() {
+            return Err(AmqpPoolError.InvalidLease)
+        }
+        let entry = runtime.channels.index_get(self.channel_slot)
+        if entry.phase != ChannelPhase.Leased || entry.generation != self.generation ||
+            entry.id != self.channel_id {
+            return Err(AmqpPoolError.InvalidLease)
+        }
+        let mut channel = channel_runtime_load(entry.runtime)
+        if !channel.active { return Err(AmqpPoolError.Confirm(ConfirmError.ChannelPaused)) }
+        if channel.confirm != confirm {
+            return Err(AmqpPoolError.Invalid("channel confirm mode does not match the lease"))
+        }
+
+        let method = try pool_method(BASIC_CLASS, BASIC_PUBLISH)
+        defer method.destroy()
+        try pool_write(method, 0, 2)
+        try pool_shortstr(method, exchange)
+        try pool_shortstr(method, routing_key)
+        try pool_write(method, if mandatory { 1 } else { 0 }, 1)
+        let header = try pool_buffer(32)
+        defer header.destroy()
+        try pool_write(header, BASIC_CLASS as u64, 2)
+        try pool_write(header, 0, 2)
+        try pool_write(header, body.len() as u64, 8)
+        let flags = (if content_type == "" { 0 as u64 } else { 32768 }) |
+            (if mandatory { 128 as u64 } else { 0 })
+        try pool_write(header, flags, 2)
+        if content_type != "" { try pool_shortstr(header, content_type) }
+
+        let mut seqno: u64 = 0
+        if confirm {
+            let mut tracker = channel.tracker orelse {
+                return Err(AmqpPoolError.Invalid("confirm tracker is missing"))
+            }
+            seqno = tracker.reserve(mandatory) catch |error| {
+                channel.tracker = Some(tracker)
+                channel_runtime_store(entry.runtime, channel)
+                return Err(pool_confirm_error(error))
+            }
+            channel.tracker = Some(tracker)
+            channel_runtime_store(entry.runtime, channel)
+        }
+        let operation_deadline = pool_deadline_after(state.config.operation_timeout_ms)
+        conn_runtime_send(reference, 1, self.channel_id, method, operation_deadline) catch |error| {
+            if confirm { pool_fail_channel_tracker(entry.runtime) }
+            state = pool_evict_connection(state, self.connection_slot)
+            pool_state_store(self.pool.state, state)
+            return Err(error)
+        }
+        conn_runtime_send(reference, 2, self.channel_id, header, operation_deadline) catch |error| {
+            if confirm { pool_fail_channel_tracker(entry.runtime) }
+            state = pool_evict_connection(state, self.connection_slot)
+            pool_state_store(self.pool.state, state)
+            return Err(error)
+        }
+        let limit = runtime.frame_max - 8
+        let mut offset = 0
+        while offset < body.len() {
+            let end = if body.len() - offset > limit { offset + limit } else { body.len() }
+            let chunk = body.slice_owned(offset, end) catch |error| {
+                if confirm { pool_fail_channel_tracker(entry.runtime) }
+                state = pool_evict_connection(state, self.connection_slot)
+                pool_state_store(self.pool.state, state)
+                return Err(pool_bytes(error))
+            }
+            defer chunk.destroy()
+            conn_runtime_send(reference, 3, self.channel_id, chunk, operation_deadline) catch |error| {
+                if confirm { pool_fail_channel_tracker(entry.runtime) }
+                state = pool_evict_connection(state, self.connection_slot)
+                pool_state_store(self.pool.state, state)
+                return Err(error)
+            }
+            offset = end
+        }
+        return Ok(seqno)
+    }
+
+    pub fn poll(self, deadline_ns: i64) -> Result[void, AmqpPoolError] {
+        if !self.confirms {
+            return Err(AmqpPoolError.Invalid("publisher confirms are not enabled for this channel"))
+        }
+        if !self.pool.identity.is_valid() { return Err(AmqpPoolError.Closed) }
+        while true {
+            let mut state = pool_state_lock(self.pool.state)
+            if !pool_lease_matches(state, self) {
+                pool_state_unlock(self.pool.state)
+                return Err(AmqpPoolError.ChannelClosed(self.channel_id))
+            }
+            let outcome = pool_poll_frame(state, self.connection_slot, deadline_ns)
+            state = outcome.state
+            pool_state_store(self.pool.state, state)
+            pool_state_unlock(self.pool.state)
+            match outcome.error {
+                Some(error) => { return Err(error) },
+                None => {
+                    if outcome.skipped { continue }
+                    return Ok(void)
+                },
+            }
+        }
+        return Err(AmqpPoolError.Closed)
+    }
+
+    pub fn wait_for_seqno(self, seqno: u64,
+        deadline_ns: i64,
+    ) -> Result[PublishConfirmation, AmqpPoolError] {
+        while true {
+            let mut state = pool_state_lock(self.pool.state)
+            if !pool_lease_matches(state, self) {
+                pool_state_unlock(self.pool.state)
+                return Err(AmqpPoolError.ChannelClosed(self.channel_id))
+            }
+            let connection = state.conns.index_get(self.connection_slot)
+            let reference = connection.runtime orelse {
+                pool_state_unlock(self.pool.state)
+                return Err(AmqpPoolError.ChannelClosed(self.channel_id))
+            }
+            let runtime = conn_runtime_load(reference)
+            let entry = runtime.channels.index_get(self.channel_slot)
+            let mut channel = channel_runtime_load(entry.runtime)
+            let mut tracker = channel.tracker orelse {
+                pool_state_unlock(self.pool.state)
+                return Err(AmqpPoolError.ChannelClosed(self.channel_id))
+            }
+            let taken = tracker.take(seqno) catch |error| {
+                channel.tracker = Some(tracker)
+                channel_runtime_store(entry.runtime, channel)
+                pool_state_unlock(self.pool.state)
+                return Err(pool_confirm_error(error))
+            }
+            channel.tracker = Some(tracker)
+            channel_runtime_store(entry.runtime, channel)
+            pool_state_unlock(self.pool.state)
+            if let Some(result) = taken { return Ok(result) }
+            self.poll(deadline_ns) catch |error| { return Err(error) }
+        }
+        return Err(AmqpPoolError.Closed)
+    }
+
+    pub fn wait_for_all(self,
+        deadline_ns: i64,
+    ) -> Result[Vec[PublishConfirmation], AmqpPoolError] {
+        while self.inflight() > 0 {
+            self.poll(deadline_ns) catch |error| { return Err(error) }
+        }
+        let mut state = pool_state_lock(self.pool.state)
+        if !pool_lease_matches(state, self) {
+            pool_state_unlock(self.pool.state)
+            return Err(AmqpPoolError.ChannelClosed(self.channel_id))
+        }
+        let connection = state.conns.index_get(self.connection_slot)
+        let reference = connection.runtime orelse {
+            pool_state_unlock(self.pool.state)
+            return Err(AmqpPoolError.ChannelClosed(self.channel_id))
+        }
+        let runtime = conn_runtime_load(reference)
+        let entry = runtime.channels.index_get(self.channel_slot)
+        let mut channel = channel_runtime_load(entry.runtime)
+        let mut tracker = channel.tracker orelse {
+            pool_state_unlock(self.pool.state)
+            return Err(AmqpPoolError.ChannelClosed(self.channel_id))
+        }
+        let results = Vec[PublishConfirmation].try_owned_with_capacity(tracker.inflight()) orelse {
+            channel.tracker = Some(tracker)
+            channel_runtime_store(entry.runtime, channel)
+            pool_state_unlock(self.pool.state)
+            return Err(AmqpPoolError.OutOfMemory)
+        }
+        while true {
+            if let Some(result) = tracker.take_next() {
+                results.push(result)
+            } else {
+                break
+            }
+        }
+        channel.tracker = Some(tracker)
+        channel_runtime_store(entry.runtime, channel)
+        pool_state_unlock(self.pool.state)
+        return Ok(results)
+    }
+
+    pub fn next_publish_seqno(self) -> u64 {
+        if !self.pool.identity.is_valid() { return 0 }
+        let state = pool_state_lock(self.pool.state)
+        let value: u64 = match pool_lease_channel(state, self) {
+            Some(found) => match found.runtime.tracker {
+                Some(tracker) => tracker.next_publish_seqno(),
+                None => 0 as u64,
+            },
+            None => 0 as u64,
+        }
+        pool_state_unlock(self.pool.state)
+        return value
+    }
+
+    pub fn inflight(self) -> i64 {
+        if !self.pool.identity.is_valid() { return 0 }
+        let state = pool_state_lock(self.pool.state)
+        let value = match pool_lease_channel(state, self) {
+            Some(found) => match found.runtime.tracker {
+                Some(tracker) => tracker.inflight(),
+                None => 0,
+            },
+            None => 0,
+        }
+        pool_state_unlock(self.pool.state)
+        return value
+    }
+
+    pub fn is_active(self) -> bool {
+        if !self.pool.identity.is_valid() { return false }
+        let state = pool_state_lock(self.pool.state)
+        let value = match pool_lease_channel(state, self) {
+            Some(found) => found.runtime.active,
+            None => false,
+        }
+        pool_state_unlock(self.pool.state)
+        return value
     }
 }
 
