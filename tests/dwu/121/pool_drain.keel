@@ -1,12 +1,13 @@
 //! Bounded drain, immediate close, and reconnect behavior.
 
 import mock_broker
+import std.bytes.{Bytes}
 import std.fmt.{fmt_i64}
 import std.net.{TcpListener}
 import std.sync.{Channel, Completion, SyncErr}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
 import std.tls.{backend_available}
-import x.amqp.pool.{AmqpPool, AmqpPoolConfig, AmqpPoolError}
+import x.amqp.pool.{AmqpPool, AmqpPoolConfig, AmqpPoolError, ChannelLease}
 import x.amqp.tls.{AmqpTlsConfig}
 
 const CERTS: String = "tests/dwu/059/certs/"
@@ -173,6 +174,70 @@ fn test_close_immediate(mgr: TaskMgr) -> void {
     assert_msg(monotonic_now_ns() - started < 250000000, "close is immediate")
     assert_msg(!held.is_open(), "close invalidated active leases")
     held.release() catch |_| {}
+}
+
+fn silent_publisher(pool: AmqpPool) -> ChannelLease {
+    let lease = pool.acquire_channel_with_confirms(deadline()) catch |_| {
+        return fail[ChannelLease]("acquire silent broker channel")
+    }
+    let payload = Bytes.owned_from_str("body") catch |_| { return fail[ChannelLease]("allocate silent broker body") }
+    defer payload.destroy()
+    lease.publish("", "key", payload, "", false) catch |_| {
+        return fail[ChannelLease]("publish without broker reply")
+    }
+    return lease
+}
+
+fn test_silent_broker(mgr: TaskMgr, secure: bool, shutdown: i64) -> void {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| {
+        return fail[void]("bind silent broker")
+    }
+    defer listener.close()
+    let brokers = launch(listener, if secure { SCENARIO_TLS } else { SCENARIO_PLAIN }, 1, mgr)
+    defer brokers.destroy()
+    let mut config = AmqpPoolConfig.create(if secure { tls_url(listener) } else { plain_url(listener) }, 1, 1)
+    if secure { config = config.with_tls(AmqpTlsConfig.create(CERTS ++ "ca.pem")) }
+    config.operation_timeout_ms = 3000
+    let pool = open_configured(config)
+    defer { pool.destroy() catch |_| { fail[void]("destroy silent broker pool") } }
+    if shutdown == 0 {
+        let lease = silent_publisher(pool)
+        let started = monotonic_now_ns()
+        match lease.poll(started + 70000000) {
+            Ok(_) => { fail[void]("silent broker unexpectedly sent a frame") },
+            Err(error) => { assert_msg(error == AmqpPoolError.TimedOut, "silent frame read honors deadline") },
+        }
+        assert_msg(monotonic_now_ns() - started < 700000000, "poll did not wait for the operation timeout")
+        return
+    }
+
+    let ready = Completion.create()
+    defer ready.destroy()
+    let outcome = Channel.create(1)
+    defer outcome.destroy()
+    let polling = TaskScope.create(mgr, deadline())
+    let token = pool.task_arg()
+    polling.spawn(move || {
+        let task_pool = AmqpPool.from_task_arg(token) orelse { return fail[void]("share pool with poll task") }
+        let lease = silent_publisher(task_pool)
+        ready.complete()
+        let result = lease.poll(deadline())
+        let code = match result { Ok(_) => 0, Err(AmqpPoolError.Closed) => 1, Err(_) => 2 }
+        outcome.send(code) catch |_| {}
+    }) catch |_| { return fail[void]("spawn silent broker poll") }
+    ready.wait_until(deadline()) catch |_| { return fail[void]("poll task ready") }
+    pause(30)
+    let started = monotonic_now_ns()
+    if shutdown == 1 {
+        pool.drain(started + 70000000) catch |_| { fail[void]("drain during silent poll") }
+    } else {
+        pool.close() catch |_| { fail[void]("close during silent poll") }
+    }
+    assert_msg(monotonic_now_ns() - started < 700000000, "shutdown did not wait for the blocked read")
+    assert_eq(polling.join(), 0)
+    polling.destroy()
+    assert_eq(channel_code(outcome.recv(), "read silent poll result"), 1)
+    assert_eq(pool.stats().connections, 0)
 }
 
 fn test_stale_lease_after_destroy(mgr: TaskMgr) -> void {
@@ -344,6 +409,10 @@ fn main() -> void {
     test_drain_active_and_waiting(mgr)
     test_drain_deadline_invalidates(mgr)
     test_close_immediate(mgr)
+    for shutdown in 0..3 {
+        test_silent_broker(mgr, false, shutdown)
+        test_silent_broker(mgr, true, shutdown)
+    }
     test_stale_lease_after_destroy(mgr)
     test_replacement_after_recovery(mgr)
     test_bounded_retry(mgr)
