@@ -42,7 +42,7 @@ fn test_valid() -> void {
         "case-insensitive range",
     )
 
-    let padded = parse_content_range("  bytes   4-4/5  ") catch |_| {
+    let padded = parse_content_range("  bytes 4-4/5  ") catch |_| {
         require(false, "padded range")
         return
     }
@@ -74,6 +74,10 @@ fn test_invalid() -> void {
     expect_invalid("", "empty")
     expect_invalid("bytes", "missing range")
     expect_invalid("bytes ", "missing range body")
+    expect_invalid("bytes  0-3/10", "extra unit whitespace")
+    expect_invalid("bytes 0 - 3/10", "whitespace around hyphen")
+    expect_invalid("bytes 0-3 / 10", "whitespace around slash")
+    expect_invalid("bytes\t0-3/10", "tab unit separator")
     expect_invalid("bytes/10", "missing unit separator")
     expect_invalid("items 0-3/10", "wrong unit")
     expect_invalid("bytes 0-3", "missing total")
