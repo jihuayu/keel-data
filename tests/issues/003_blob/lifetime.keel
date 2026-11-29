@@ -60,9 +60,8 @@ fn snapshots_and_stages() -> void {
     defer fs.destroy()
     exercise(fs)
     fs.delete("key") catch |_| { assert_msg(false, "delete key") }
-    cwd.remove(root ++ "/.keel-blob-object-" ++ sha256_hex("key")) catch |_| {
-        assert_msg(false, "remove key tombstone")
-    }
+    assert_msg(!cwd.exists(root ++ "/.keel-blob-object-" ++ sha256_hex("key")),
+               "delete must unlink the root record")
 }
 
 fn main() -> void { snapshots_and_stages() }

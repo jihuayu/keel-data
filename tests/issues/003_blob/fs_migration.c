@@ -14,14 +14,20 @@ static int migration_openat(int parent, const char *name, int flags, ...);
 static const char key[] = "legacy";
 static const char record[] = ".keel-blob-object-test";
 static const char old[] = "KBL1\0\0\0\0" "00000000000000000000000000000000" "old";
+static const char replacement[] = "KBL2\0\0\6\0" "11111111111111111111111111111111" "legacynew";
 static int migrating_root = -1;
 static const char *legacy_path;
 static bool migrated;
 static int relocating_root = -1;
 static int outside_root = -1;
+static bool no_space;
 
 static int migration_openat(int parent, const char *name, int flags, ...) {
     if (flags & O_CREAT) {
+        if (no_space) {
+            errno = ENOSPC;
+            return -1;
+        }
         va_list args;
         va_start(args, flags);
         int mode = va_arg(args, int);
@@ -59,7 +65,6 @@ static void verify_replacement(bool move_directory) {
     int root = open(path, O_RDONLY | O_DIRECTORY);
     assert(root >= 0);
     assert(mkdirat(root, key, 0700) == 0);
-    const char replacement[] = "KBL2\0\0\6\0" "11111111111111111111111111111111" "legacynew";
     write_fixture(root, "legacy/.keel-blob-data", old, sizeof(old) - 1);
     write_fixture(root, "stage", replacement, sizeof(replacement) - 1);
 
@@ -80,9 +85,13 @@ static void verify_replacement(bool move_directory) {
     keel_blob_fs_close_snapshot(snapshot);
     migrating_root = -1;
 
+    // Records written before the shadow bit still need to mask a legacy copy.
+    assert(renameat(root, "moved", root, legacy_path) == 0);
+    assert(keel_blob_fs_delete(root, key, record) == 0);
+    assert(open_snapshot(root, NULL, key, record, NULL) == BLOB_NOT_FOUND);
     assert(unlinkat(root, record, 0) == 0);
-    assert(unlinkat(root, move_directory ? "moved/.keel-blob-data" : "moved", 0) == 0);
-    assert(unlinkat(root, move_directory ? "moved" : key, AT_REMOVEDIR) == 0);
+    assert(unlinkat(root, "legacy/.keel-blob-data", 0) == 0);
+    assert(unlinkat(root, key, AT_REMOVEDIR) == 0);
     assert(close(root) == 0);
     assert(rmdir(path) == 0);
 }
@@ -113,6 +122,10 @@ static void verify_relocation(bool publish) {
         assert(keel_blob_fs_append(stage, (const uint8_t *)"newer", 5) == 0);
         assert(keel_blob_fs_publish(stage, false, NULL, -1) == 0);
         keel_blob_fs_abort(stage);
+
+        no_space = true;
+        assert(keel_blob_fs_delete(root, key, record) == BLOB_CORRUPT);
+        no_space = false;
         blob_file published = open_record(root, record, key, NULL);
         assert(published.fd >= 0 && published.shadows_legacy && published.size == 5);
         assert(close((int)published.fd) == 0);
@@ -134,11 +147,45 @@ static void verify_relocation(bool publish) {
     assert(rmdir(outside) == 0);
 }
 
+static void verify_delete_without_space(bool empty_legacy_dir) {
+    char path[] = "/tmp/keel-blob-full.XXXXXX";
+    assert(mkdtemp(path));
+    int root = open(path, O_RDONLY | O_DIRECTORY);
+    assert(root >= 0);
+    if (empty_legacy_dir) assert(mkdirat(root, key, 0700) == 0);
+    write_fixture(root, record, replacement, sizeof(replacement) - 1);
+    int64_t snapshot = open_snapshot(root, NULL, key, record, NULL);
+    assert(snapshot >= 0);
+
+    no_space = true;
+    assert(keel_blob_fs_stage(root, key, record, NULL, 0) == BLOB_CORRUPT);
+    assert(keel_blob_fs_delete(root, key, record) == 0);
+    assert(keel_blob_fs_delete(root, key, record) == 0);
+    no_space = false;
+    assert(!keel_blob_fs_has_record(root, record));
+    assert(open_snapshot(root, NULL, key, record, NULL) == BLOB_NOT_FOUND);
+
+    // The old inode is unlinked and its bytes remain available to existing readers.
+    blob_file *file = (blob_file *)(intptr_t)snapshot;
+    struct stat st;
+    assert(fstat((int)file->fd, &st) == 0 && st.st_nlink == 0);
+    uint8_t out[3];
+    assert(read_at((int)file->fd, file->start, out, sizeof(out), NULL) == sizeof(out));
+    assert(memcmp(out, "new", sizeof(out)) == 0);
+    keel_blob_fs_close_snapshot(snapshot);
+
+    if (empty_legacy_dir) assert(unlinkat(root, key, AT_REMOVEDIR) == 0);
+    assert(close(root) == 0);
+    assert(rmdir(path) == 0);
+}
+
 int main(void) {
     verify_replacement(false);
     verify_replacement(true);
     verify_relocation(false);
     verify_relocation(true);
+    verify_delete_without_space(false);
+    verify_delete_without_space(true);
 }
 
 // The fixture uses synchronous native calls to control syscall order.

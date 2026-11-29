@@ -709,17 +709,24 @@ int64_t keel_blob_fs_publish(int64_t handle, bool create_only, const uint8_t *ex
 
 int64_t keel_blob_fs_delete(int64_t root, const char *key, const char *name) {
     if (blob_canceled()) return BLOB_CANCELED;
-    blob_file current = open_record((int)root, name, key, NULL);
-    int status = current.fd == BLOB_NOT_FOUND ? check_legacy((int)root, key, false, NULL, -1)
-                                             : compare_tag(current, false, NULL, -1);
+    int parent = (int)root;
+    blob_file current = open_record(parent, name, key, NULL);
+    int status = compare_tag(current, false, NULL, -1);
     if (blob_canceled()) return BLOB_CANCELED;
-    if (status == BLOB_NOT_FOUND) return 0;
-    if (status < 0) return status;
-    if (current.deleted) return 0;
+    if (status < 0 || current.deleted) return status;
 
-    // A legacy directory can move at any time. Keep the deletion at the
-    // root, where it shadows even a legacy record that was moved away and back.
-    int64_t marker = create_stage((int)root, key, name, NULL, 0, tombstone_magic);
+    int legacy = current.shadows_legacy ? 0 : check_legacy(parent, key, false, NULL, -1);
+    if (blob_canceled()) return BLOB_CANCELED;
+    if (legacy == BLOB_NOT_FOUND) {
+        // Free the root record without staging a replacement.
+        if (current.fd == BLOB_NOT_FOUND || unlinkat(parent, name, 0) == 0 || errno == ENOENT)
+            return 0;
+        return map_error(errno);
+    }
+    if (legacy < 0 && current.fd == BLOB_NOT_FOUND) return legacy;
+
+    // Keep the shadow at the root when a legacy record may still reappear.
+    int64_t marker = create_stage(parent, key, name, NULL, 0, tombstone_magic);
     if (marker < 0) return marker;
     int64_t result = keel_blob_fs_stage_sync(marker);
     if (result == 0) result = publish_stage((blob_stage *)(intptr_t)marker);

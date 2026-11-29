@@ -134,9 +134,8 @@ fn blocked_filesystem_read() -> void {
     cwd.remove(finished) catch |_| { assert_msg(false, "remove finished gate") }
     cwd.remove(release) catch |_| { assert_msg(false, "remove release gate") }
     cwd.remove(entered) catch |_| { assert_msg(false, "remove entered gate") }
-    cwd.remove(root ++ "/.keel-blob-object-" ++ sha256_hex("blocking")) catch |_| {
-        assert_msg(false, "remove blocking key tombstone")
-    }
+    assert_msg(!cwd.exists(root ++ "/.keel-blob-object-" ++ sha256_hex("blocking")),
+               "delete must unlink the blocking record")
 }
 
 fn wait_for_gates(cwd: OsFs, gates: String, stage: String) -> Result[void, BlobErr] {
