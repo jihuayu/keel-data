@@ -410,7 +410,14 @@ impl BlobReadSource for PolicyReadSource {
     }
 
     fn read_bytes(self, offset: i64, count: i64) -> Result[Bytes, BlobErr] {
-        return blob_policy_run[Bytes](self.policy, count, true, || self.inner.read_bytes(offset, count))
+        return blob_policy_run[Bytes](self.policy, count, true, || {
+            let data = try self.inner.read_bytes(offset, count)
+            if data.len() != count {
+                data.destroy()
+                return Err(BlobErr.Corrupt)
+            }
+            return Ok(data)
+        })
     }
 
     fn close(self) -> void { self.inner.close() }
@@ -456,7 +463,11 @@ fn blob_policy_range_attempt(self: BlobPolicy, target: PolicyRangeTarget, offset
     defer blob_policy_release(self)
     return match target {
         PolicyRangeTarget.Object(key) => self.inner.read_range_into(key, offset, dst),
-        PolicyRangeTarget.Snapshot(source) => source.read_into(offset, dst),
+        PolicyRangeTarget.Snapshot(source) => {
+            let count = try source.read_into(offset, dst)
+            if count as i64 != dst.len { return Err(BlobErr.Corrupt) }
+            Ok(count)
+        },
     }
 }
 

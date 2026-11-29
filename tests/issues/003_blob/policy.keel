@@ -96,13 +96,68 @@ fn bandwidth_policy() -> void {
     assert_eq(policy.stats().throttled, 1)
 }
 
+fn snapshot_retry(owned: bool, always_short: bool) -> Result[void, BlobErr] {
+    let mem = MemBlob.create()
+    defer mem.destroy()
+    let data = Bytes.owned_from_str("abcdef") catch |_| { return Err(BlobErr.Corrupt) }
+    defer data.destroy()
+    let _ = try mem.put("object", data)
+
+    // With seed 4, the first snapshot transfer is short and the retry is full.
+    let mut faults = ChaosConfig.create(4)
+    faults.partial_read_per_million = if always_short { 1000000 } else { 500000 }
+    faults.partial_max_bytes = 2
+    let chaos = ChaosBlob.create(mem, faults)
+    defer chaos.destroy()
+    let mut config = BlobPolicyConfig.create()
+    config.retry = RetryPolicy.create(2, 1, 1)
+    let policy = BlobPolicy.create(chaos, config)
+    defer policy.destroy()
+
+    using let mut reader = try policy.get_reader_bounded("object", 6)
+    if owned {
+        match reader.read_all(6) {
+            Ok(output) => {
+                defer output.destroy()
+                assert_msg(!always_short && output.eq(data), "owned retry must read the full snapshot")
+            },
+            Err(error) => assert_msg(always_short && error == BlobErr.Corrupt, "owned retry result"),
+        }
+    } else {
+        let dst: []mut u8 = [0, 0, 0, 0, 0, 0, 255]
+        match reader.read(dst) {
+            Ok(count) => {
+                assert_msg(!always_short, "short reads must exhaust the retry budget")
+                assert_eq(count as i64, 6)
+                assert_eq(dst[5] as i64, 102)
+            },
+            Err(error) => assert_msg(always_short && error == BlobErr.Corrupt, "slice retry result"),
+        }
+        assert_eq(dst[6] as i64, 255)
+    }
+    assert_eq(reader.remaining(), if always_short { 6 } else { 0 })
+    assert_eq(policy.stats().admitted, 3)
+    assert_eq(policy.stats().retries, 1)
+    assert_eq(policy.stats().active, 0)
+    return Ok(void)
+}
+
+fn snapshot_retries() -> void {
+    snapshot_retry(true, false) catch |_| { assert_msg(false, "owned snapshot retry") }
+    snapshot_retry(false, false) catch |_| { assert_msg(false, "slice snapshot retry") }
+    snapshot_retry(true, true) catch |_| { assert_msg(false, "owned snapshot retry exhaustion") }
+    snapshot_retry(false, true) catch |_| { assert_msg(false, "slice snapshot retry exhaustion") }
+}
+
 fn main() -> void {
     hedge_policy()
     retry_and_rate_policy()
     bandwidth_policy()
+    snapshot_retries()
 }
 
 test "tail-cut hedged read" { hedge_policy() }
 test "bounded retries and token bucket" { retry_and_rate_policy() }
 
 test "byte bandwidth admission" { bandwidth_policy() }
+test "short snapshot transfers use the retry budget" { snapshot_retries() }
