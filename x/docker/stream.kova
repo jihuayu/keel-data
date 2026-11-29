@@ -1,0 +1,361 @@
+//! Docker 8-byte multiplexed binary stream demuxer (application/vnd.docker.multiplexed-stream) and NDJSON stream decoder.
+
+package x.docker
+
+import std.bytes.{ByteBuffer}
+import std.http.{header_value}
+import std.json.{json_valid}
+import std.text.{to_lower, trim_ascii}
+import std.text.scan.{byte_len, byte_slice, find_byte_offset}
+
+pub enum DockerStreamKind {
+    Stdin,
+    Stdout,
+    Stderr,
+    SystemErr,
+}
+
+pub struct DockerStreamFrame {
+    pub kind: DockerStreamKind,
+    pub payload: ByteBuffer,
+}
+
+impl DockerStreamFrame {
+    pub fn text(self) -> Result[String, DockerError] {
+        return docker_buffer_text(self.payload)
+    }
+
+    pub fn destroy(self) -> void {
+        self.payload.destroy()
+    }
+}
+
+pub struct DockerLogOutput {
+    pub stdout: ByteBuffer,
+    pub stderr: ByteBuffer,
+}
+
+impl DockerLogOutput {
+    pub fn stdout_text(self) -> Result[String, DockerError] {
+        return docker_buffer_text(self.stdout)
+    }
+
+    pub fn stderr_text(self) -> Result[String, DockerError] {
+        return docker_buffer_text(self.stderr)
+    }
+
+    pub fn destroy(self) -> void {
+        let out = self.stdout
+        let err = self.stderr
+        out.destroy()
+        err.destroy()
+    }
+}
+
+fn docker_stream_kind_from_byte(tag: i64) -> Result[DockerStreamKind, DockerError] {
+    if tag == 0 { return Ok(DockerStreamKind.Stdin) }
+    if tag == 1 { return Ok(DockerStreamKind.Stdout) }
+    if tag == 2 { return Ok(DockerStreamKind.Stderr) }
+    if tag == 3 { return Ok(DockerStreamKind.SystemErr) }
+    return Err(DockerError.Protocol("invalid Docker multiplexed stream header type byte"))
+}
+
+// Demultiplex a complete buffered application/vnd.docker.multiplexed-stream payload
+// ([stream_type: 1B, 0, 0, 0, big_endian_u32_size: 4B] + payload).
+pub fn demux_docker_bytes(raw: ByteBuffer, max_bytes: i64) -> Result[DockerLogOutput, DockerError] {
+    let stdout = try docker_buffer(0)
+    let stderr = docker_buffer(0) catch |e| { stdout.destroy(); return Err(e) }
+    let total = raw.len()
+    let mut pos = 0
+    let mut accumulated = 0
+    while pos < total {
+        if total - pos < 8 {
+            stdout.destroy()
+            stderr.destroy()
+            return Err(DockerError.Protocol("truncated 8-byte Docker multiplexed frame header"))
+        }
+        let kind_b = (raw.at(pos) orelse 255) as i64
+        let pad1 = (raw.at(pos + 1) orelse 1) as i64
+        let pad2 = (raw.at(pos + 2) orelse 1) as i64
+        let pad3 = (raw.at(pos + 3) orelse 1) as i64
+        if pad1 != 0 || pad2 != 0 || pad3 != 0 {
+            stdout.destroy()
+            stderr.destroy()
+            return Err(DockerError.Protocol("non-zero reserved bytes in Docker multiplexed frame header"))
+        }
+        let kind = docker_stream_kind_from_byte(kind_b) catch |e| {
+            stdout.destroy()
+            stderr.destroy()
+            return Err(e)
+        }
+        let b4 = (raw.at(pos + 4) orelse 0) as i64
+        let b5 = (raw.at(pos + 5) orelse 0) as i64
+        let b6 = (raw.at(pos + 6) orelse 0) as i64
+        let b7 = (raw.at(pos + 7) orelse 0) as i64
+        let frame_len = (b4 << 24) | (b5 << 16) | (b6 << 8) | b7
+        pos += 8
+        if frame_len < 0 || pos + frame_len > total {
+            stdout.destroy()
+            stderr.destroy()
+            return Err(DockerError.Protocol("truncated Docker multiplexed frame payload"))
+        }
+        if frame_len > max_bytes - accumulated {
+            stdout.destroy()
+            stderr.destroy()
+            return Err(DockerError.Protocol("Docker multiplexed stream exceeds max_response_bytes"))
+        }
+        accumulated += frame_len
+        match kind {
+            DockerStreamKind.Stdout => {
+                docker_append_range(stdout, raw, pos, pos + frame_len) catch |e| {
+                    stdout.destroy(); stderr.destroy(); return Err(e)
+                }
+            },
+            DockerStreamKind.Stderr => {
+                docker_append_range(stderr, raw, pos, pos + frame_len) catch |e| {
+                    stdout.destroy(); stderr.destroy(); return Err(e)
+                }
+            },
+            DockerStreamKind.SystemErr => {
+                docker_append_range(stderr, raw, pos, pos + frame_len) catch |e| {
+                    stdout.destroy(); stderr.destroy(); return Err(e)
+                }
+            },
+            DockerStreamKind.Stdin => {},
+        }
+        pos += frame_len
+    }
+    return Ok(DockerLogOutput { stdout: stdout, stderr: stderr })
+}
+
+// Incremental HTTP body byte stream supporting Transfer-Encoding: chunked, Content-Length, and EOF streams.
+pub struct DockerByteStream {
+    reader: DockerHttpReader,
+    chunked: bool,
+    remaining: i64,
+    eof: bool,
+    closed: bool,
+    max_bytes: i64,
+}
+
+impl DockerByteStream {
+    pub fn close(mut self) -> void {
+        if self.closed { return }
+        self.closed = true
+        self.eof = true
+        self.reader.close_all()
+    }
+
+    pub fn next_byte(mut self) -> Result[Option[u8], DockerError] {
+        if self.eof || self.closed { return Ok(None) }
+        if !self.chunked {
+            if self.remaining == 0 {
+                self.eof = true
+                return Ok(None)
+            }
+            let chunk = try self.reader.available()
+            if self.reader.offset >= chunk.len() {
+                if self.remaining > 0 {
+                    return Err(DockerError.Protocol("truncated Content-Length stream"))
+                }
+                self.eof = true
+                return Ok(None)
+            }
+            let b = chunk.at(self.reader.offset) orelse {
+                self.eof = true
+                return Ok(None)
+            }
+            self.reader.offset += 1
+            if self.remaining > 0 { self.remaining -= 1 }
+            return Ok(Some(b))
+        }
+
+        while self.remaining == 0 {
+            let line = try self.reader.line_crlf()
+            let semi = find_byte_offset(line, ";", 0) orelse byte_len(line)
+            let size = try docker_unsigned_number(trim_ascii(byte_slice(line, 0, semi)), 16)
+            if size == 0 {
+                let _trailers = try self.reader.headers()
+                self.eof = true
+                return Ok(None)
+            }
+            self.remaining = size
+        }
+
+        let chunk = try self.reader.available()
+        if self.reader.offset >= chunk.len() {
+            return Err(DockerError.Protocol("truncated HTTP chunk in DockerByteStream"))
+        }
+        let b = chunk.at(self.reader.offset) orelse {
+            return Err(DockerError.Protocol("truncated HTTP chunk in DockerByteStream"))
+        }
+        self.reader.offset += 1
+        self.remaining -= 1
+        if self.remaining == 0 {
+            if (try self.reader.line_crlf()) != "" {
+                return Err(DockerError.Protocol("invalid HTTP chunk delimiter in DockerByteStream"))
+            }
+        }
+        return Ok(Some(b))
+    }
+
+    // Read the next 8-byte multiplexed Docker frame across arbitrary TCP/chunk boundaries.
+    pub fn next_multiplexed_frame(mut self) -> Result[Option[DockerStreamFrame], DockerError] {
+        let first_opt = try self.next_byte()
+        let b0 = first_opt orelse { return Ok(None) }
+        let mut hdr = [b0, 0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8]
+        for i in 1..8 {
+            let nb = (try self.next_byte()) orelse {
+                return Err(DockerError.Protocol("truncated 8-byte Docker multiplexed header"))
+            }
+            hdr[i] = nb
+        }
+        if hdr[1] != (0 as u8) || hdr[2] != (0 as u8) || hdr[3] != (0 as u8) {
+            return Err(DockerError.Protocol("non-zero reserved bytes in Docker multiplexed header"))
+        }
+        let kind = try docker_stream_kind_from_byte(hdr[0] as i64)
+        let frame_len = ((hdr[4] as i64) << 24) | ((hdr[5] as i64) << 16) | ((hdr[6] as i64) << 8) | (hdr[7] as i64)
+        if frame_len < 0 || frame_len > self.max_bytes {
+            return Err(DockerError.Protocol("Docker multiplexed frame exceeds max_response_bytes"))
+        }
+        let payload = try docker_buffer(frame_len)
+        for _i in 0..frame_len {
+            let pb = self.next_byte() catch |e| { payload.destroy(); return Err(e) }
+            let byte_val = pb orelse {
+                payload.destroy()
+                return Err(DockerError.Protocol("truncated Docker multiplexed frame payload"))
+            }
+            payload.push_byte(byte_val) catch |e| {
+                payload.destroy()
+                return Err(DockerError.Bytes(e))
+            }
+        }
+        return Ok(Some(DockerStreamFrame { kind: kind, payload: payload }))
+    }
+
+    // Read the next balanced JSON object from a streaming endpoint (/images/create or /events).
+    pub fn next_json_object(mut self) -> Result[Option[String], DockerError] {
+        if self.eof || self.closed { return Ok(None) }
+        let mut first: u8 = 0
+        let mut found = false
+        while !found {
+            let next_b = try self.next_byte()
+            if let Some(b) = next_b {
+                let ch = b as i64
+                if ch == 32 || ch == 9 || ch == 10 || ch == 13 { continue }
+                if ch != 123 {
+                    return Err(DockerError.Protocol("expected '{' in Docker JSON stream"))
+                }
+                first = b
+                found = true
+            } else {
+                return Ok(None)
+            }
+        }
+
+        let buf = try docker_buffer(256)
+        defer buf.destroy()
+        buf.push_byte(first) catch |e| { return Err(DockerError.Bytes(e)) }
+        let mut depth = 1
+        let mut in_str = false
+        let mut escaped = false
+        while depth > 0 {
+            if buf.len() >= self.max_bytes {
+                return Err(DockerError.Protocol("Docker JSON stream frame exceeds max_response_bytes"))
+            }
+            let nb = (try self.next_byte()) orelse {
+                return Err(DockerError.Protocol("truncated JSON object in Docker stream"))
+            }
+            buf.push_byte(nb) catch |e| { return Err(DockerError.Bytes(e)) }
+            let ch = nb as i64
+            if in_str {
+                if escaped {
+                    escaped = false
+                } else if ch == 92 {
+                    escaped = true
+                } else if ch == 34 {
+                    in_str = false
+                }
+            } else {
+                if ch == 34 {
+                    in_str = true
+                } else if ch == 123 {
+                    depth += 1
+                } else if ch == 125 {
+                    depth -= 1
+                }
+            }
+        }
+        let raw = try docker_buffer_text(buf)
+        if !json_valid(raw) {
+            return Err(DockerError.Protocol("invalid JSON object in Docker stream"))
+        }
+        return Ok(Some(raw))
+    }
+}
+
+impl DockerClient {
+    fn open_stream(
+        self,
+        method: String,
+        route: String,
+        query: String,
+        extra_headers: String,
+        content_type: String,
+        body: Option[String]
+    ) -> Result[DockerByteStream, DockerError] {
+        let socket = try self.open_socket()
+        let mut reader = DockerHttpReader { socket: socket, chunk: None, offset: 0 }
+        let full_path = self.api_path(route)
+        self.send_request(reader.socket, method, full_path, query, extra_headers, content_type, body) catch |e| {
+            reader.close_all()
+            return Err(e)
+        }
+        let (status, hdrs) = reader.read_status_and_headers() catch |e| {
+            reader.close_all()
+            return Err(e)
+        }
+        if status < 200 || status >= 300 {
+            if status != 101 {
+                let err_buf = docker_buffer(0) catch |e| { reader.close_all(); return Err(e) }
+                defer err_buf.destroy()
+                reader.read_response_body(err_buf, hdrs, status, false, self.config.max_response_bytes) catch |e| {
+                    reader.close_all()
+                    return Err(e)
+                }
+                let err_text = docker_buffer_text(err_buf) catch |_| { "" }
+                reader.close_all()
+                return Err(DockerError.Api(docker_parse_error_body(status, err_text)))
+            }
+        }
+        let mut is_chunked = false
+        let mut rem = -1
+        if status != 101 {
+            if let Some(te) = header_value(hdrs, "transfer-encoding") {
+                if to_lower(trim_ascii(te)) != "chunked" {
+                    reader.close_all()
+                    return Err(DockerError.Protocol("unsupported stream Transfer-Encoding"))
+                }
+                if header_value(hdrs, "content-length") != None {
+                    reader.close_all()
+                    return Err(DockerError.Protocol("conflicting Content-Length and Transfer-Encoding"))
+                }
+                is_chunked = true
+                rem = 0
+            } else if let Some(cl) = header_value(hdrs, "content-length") {
+                rem = docker_unsigned_number(trim_ascii(cl), 10) catch |e| {
+                    reader.close_all()
+                    return Err(e)
+                }
+            }
+        }
+        return Ok(DockerByteStream {
+            reader: reader,
+            chunked: is_chunked,
+            remaining: rem,
+            eof: rem == 0 && !is_chunked,
+            closed: false,
+            max_bytes: self.config.max_response_bytes,
+        })
+    }
+}

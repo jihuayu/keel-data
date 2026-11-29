@@ -1,0 +1,391 @@
+//! Docker Engine API endpoint parsing, 8-byte multiplexed stream demuxing, and a scripted dockerd fixture.
+
+import x.docker
+import std.bytes.{Bytes, ByteBuffer}
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.http.{header_value}
+import std.net.{TcpStream, NetErr, tcp_connect_loopback, tcp_listen_loopback}
+import std.sync.{Channel}
+import std.task.{TaskMgr, monotonic_now_ns}
+import std.text.{parse_i64, split_once, strip_prefix, strip_suffix}
+import std.text.scan.{byte_len, byte_slice, contains, find_byte_offset, starts_with}
+
+fn require(ok: bool, label: String) -> void {
+    if !ok { println(label) }
+    assert_eq(if ok { 1 } else { 0 }, 1)
+}
+
+fn own(text: String) -> ByteBuffer {
+    return Bytes.owned_from_str(text) catch |_| { require(false, "fixture allocation"); return own("") }
+}
+
+fn receive(stream: TcpStream, out: ByteBuffer, count: i64) -> Result[void, NetErr] {
+    while out.len() < count {
+        let chunk = try stream.recv_owned_bytes(count - out.len())
+        defer chunk.destroy()
+        if chunk.is_empty() { return Err(NetErr.IoFailed) }
+        out.append_bytes(chunk) catch |_| { return Err(NetErr.OutOfMemory) }
+    }
+    return Ok(void)
+}
+
+fn read_head(stream: TcpStream) -> Result[String, NetErr] {
+    let out = own("")
+    defer out.destroy()
+    let end = own("\r\n\r\n")
+    defer end.destroy()
+    while !out.ends_with(end) {
+        if out.len() == 8192 { return Err(NetErr.IoFailed) }
+        try receive(stream, out, out.len() + 1)
+    }
+    return Ok(out.to_str() catch |_| { return Err(NetErr.IoFailed) })
+}
+
+fn send_text(stream: TcpStream, text: String) -> Result[void, NetErr] {
+    let mut i = 0
+    while i < byte_len(text) {
+        let n = try stream.send(byte_slice(text, i, byte_len(text)))
+        if n <= 0 { return Err(NetErr.IoFailed) }
+        i += n
+    }
+    return Ok(void)
+}
+
+fn respond_json(stream: TcpStream, status: String, body: String) -> Result[void, NetErr] {
+    return send_text(stream, "HTTP/1.1 " ++ status ++ "\r\nContent-Type: application/json\r\nContent-Length: " ++
+        fmt_i64(byte_len(body)) ++ "\r\n\r\n" ++ body)
+}
+
+fn field(headers: String, name: String) -> String {
+    return header_value(headers, name) orelse ""
+}
+
+fn push_mux_frame(out: ByteBuffer, stream_type: u8, text: String) -> void {
+    let n = byte_len(text)
+    out.push_byte(stream_type) catch |_| { require(false, "mux type") }
+    out.push_byte(0) catch |_| { require(false, "mux pad1") }
+    out.push_byte(0) catch |_| { require(false, "mux pad2") }
+    out.push_byte(0) catch |_| { require(false, "mux pad3") }
+    out.push_byte(((n >> 24) & 255) as u8) catch |_| { require(false, "mux b4") }
+    out.push_byte(((n >> 16) & 255) as u8) catch |_| { require(false, "mux b5") }
+    out.push_byte(((n >> 8) & 255) as u8) catch |_| { require(false, "mux b6") }
+    out.push_byte((n & 255) as u8) catch |_| { require(false, "mux b7") }
+    out.append_str(text) catch |_| { require(false, "mux payload") }
+}
+
+fn fmt_hex(mut n: i64) -> String {
+    if n == 0 { return "0" }
+    let digits = "0123456789abcdef"
+    let mut out = ""
+    while n > 0 {
+        let rem = n % 16
+        out = byte_slice(digits, rem, rem + 1) ++ out
+        n = n / 16
+    }
+    return out
+}
+
+fn verify_offline_protocol() -> Result[void, DockerError] {
+    // 1. Endpoint schemes (unix://, tcp://, https://) and validation
+    let unix_cli = try DockerClient.create(DockerConfig.local_unix())
+    require(unix_cli.unix_socket_path() == "/var/run/docker.sock", "default unix socket path")
+    require(unix_cli.api_path("/containers/json") == "/v1.47/containers/json", "versioned API path")
+
+    let tcp_cli = try DockerClient.create(DockerConfig.create("tcp://127.0.0.1:2375").with_api_version("v1.45"))
+    require(tcp_cli.api_path("/info") == "/v1.45/info", "v1.45 API path")
+
+    match DockerClient.create(DockerConfig.create("unix://relative/docker.sock")) {
+        Ok(_) => { require(false, "accepted relative unix socket path") },
+        Err(_) => {},
+    }
+    match DockerClient.create(DockerConfig.create("http://127.0.0.1:2375").with_api_version("1.47")) {
+        Ok(_) => { require(false, "accepted version without leading 'v'") },
+        Err(_) => {},
+    }
+
+    // 2. X-Registry-Auth Base64URL encoding (no '+' or '/')
+    let auth = RegistryAuth.basic("robot$prod", "p?ss>w+rd/123~", "https://ghcr.io")
+    let auth_hdr = auth.to_header_value()
+    require(!contains(auth_hdr, "+") && !contains(auth_hdr, "/") && auth_hdr != "", "Base64URL X-Registry-Auth")
+
+    // 3. DockerFilters JSON structure & ContainerCreateSpec serialization
+    let filters = DockerFilters.create().add("status", "running").add_label("app", "gateway")
+    let filters_json = filters.to_json()
+    filters.destroy()
+    require(filters_json == "{\"status\":{\"running\":true},\"label\":{\"app=gateway\":true}}", "DockerFilters JSON")
+
+    let spec = ContainerCreateSpec.create("ghcr.io/kovar/worker:0.3")
+        .add_cmd("--serve")
+        .add_env("RUST_LOG", "info")
+        .add_label("tier", "backend")
+        .add_bind_mount("/var/data", "/data", true)
+        .add_port_binding("8080", "127.0.0.1", "18080")
+        .with_resources(536870912, 2000000000)
+        .with_auto_remove(true)
+    let spec_json = spec.to_json() catch |e| { spec.destroy(); return Err(e) }
+    spec.destroy()
+    require(contains(spec_json, "\"ExposedPorts\":{\"8080/tcp\":{}}"), "ExposedPorts JSON")
+    require(contains(spec_json, "\"PortBindings\":{\"8080/tcp\":[{\"HostIp\":\"127.0.0.1\",\"HostPort\":\"18080\"}]}"), "PortBindings JSON")
+    require(contains(spec_json, "\"Binds\":[\"/var/data:/data:ro\"]"), "HostConfig.Binds JSON")
+
+    // 4. 8-byte multiplexed binary frame demuxer & header validation
+    let mux = own("")
+    defer mux.destroy()
+    push_mux_frame(mux, 1, "hello stdout\n")
+    push_mux_frame(mux, 2, "hello stderr\n")
+    let demuxed = try demux_docker_bytes(mux, 65536)
+    defer demuxed.destroy()
+    require((try demuxed.stdout_text()) == "hello stdout\n", "offline demux stdout")
+    require((try demuxed.stderr_text()) == "hello stderr\n", "offline demux stderr")
+
+    let bad_mux = own("")
+    defer bad_mux.destroy()
+    bad_mux.push_byte(1) catch |_| {}
+    bad_mux.push_byte(9) catch |_| {}
+    for _k in 0..6 { bad_mux.push_byte(0) catch |_| {} }
+    match demux_docker_bytes(bad_mux, 65536) {
+        Ok(res) => { res.destroy(); require(false, "accepted non-zero reserved header byte") },
+        Err(_) => {},
+    }
+    return Ok(void)
+}
+
+fn mock_docker_exchange(stream: TcpStream, index: i64) -> Result[void, NetErr] {
+    let head = try read_head(stream)
+    let first_end = find_byte_offset(head, "\r\n", 0) orelse { return Err(NetErr.IoFailed) }
+    let (method, rest) = split_once(byte_slice(head, 0, first_end), " ") orelse { return Err(NetErr.IoFailed) }
+    let (target, version) = split_once(rest, " ") orelse { return Err(NetErr.IoFailed) }
+    require(version == "HTTP/1.1", "Docker HTTP request version")
+    let headers = byte_slice(head, first_end + 2, byte_len(head))
+    let payload = own("")
+    defer payload.destroy()
+    try receive(stream, payload, parse_i64(field(headers, "content-length")) orelse 0)
+    let body = payload.to_str() catch |_| { return Err(NetErr.IoFailed) }
+    let (path, query) = split_once(target, "?") orelse (target, "")
+
+    // 0: GET /_ping via simulated unix:///var/run/docker.sock (Host must be "localhost")
+    if index == 0 {
+        require(method == "GET" && path == "/_ping" && field(headers, "host") == "localhost", "unix /_ping Host: localhost")
+        return send_text(stream, "HTTP/1.1 200 OK\r\nApi-Version: 1.47\r\nContent-Length: 2\r\n\r\nOK")
+    }
+    // 1: GET /v1.47/version
+    if index == 1 {
+        require(method == "GET" && path == "/v1.47/version", "/version path")
+        return respond_json(stream, "200 OK",
+            "{\"Version\":\"27.4.0\",\"ApiVersion\":\"1.47\",\"MinAPIVersion\":\"1.24\",\"Os\":\"linux\",\"Arch\":\"amd64\",\"KernelVersion\":\"6.8.0\"}")
+    }
+    // 2: POST /v1.47/images/create (chunked NDJSON pull progress split mid-JSON + X-Registry-Auth)
+    if index == 2 {
+        require(method == "POST" && path == "/v1.47/images/create" &&
+            query == "fromImage=ghcr.io%2Fkovar%2Fapp&tag=0.3&platform=linux%2Famd64", "pull query")
+        require(field(headers, "x-registry-auth") != "", "pull X-Registry-Auth header")
+        let p1 = "{\"status\":\"Pulling from kovar/app\",\"id\":\"0.3\"}\n{\"status\":\"Download"
+        let p2 = " complete\",\"id\":\"sha256:aaa\"}\n{\"status\":\"Status: Downloaded newer image for ghcr.io/kovar/app:0.3\"}"
+        let wire = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n" ++
+            fmt_hex(byte_len(p1)) ++ "\r\n" ++ p1 ++ "\r\n" ++
+            fmt_hex(byte_len(p2)) ++ "\r\n" ++ p2 ++ "\r\n0\r\n\r\n"
+        return send_text(stream, wire)
+    }
+    // 3: POST /v1.47/networks/create
+    if index == 3 {
+        require(method == "POST" && path == "/v1.47/networks/create" && contains(body, "\"Name\":\"kovar-net\""), "create network")
+        return respond_json(stream, "201 Created", "{\"Id\":\"net-001\",\"Warning\":\"\"}")
+    }
+    // 4: POST /v1.47/volumes/create
+    if index == 4 {
+        require(method == "POST" && path == "/v1.47/volumes/create" && contains(body, "\"Name\":\"kovar-vol\""), "create volume")
+        return respond_json(stream, "201 Created", "{\"Name\":\"kovar-vol\",\"Driver\":\"local\",\"Mountpoint\":\"/var/lib/docker/volumes/kovar-vol/_data\"}")
+    }
+    // 5: POST /v1.47/containers/create
+    if index == 5 {
+        require(method == "POST" && path == "/v1.47/containers/create" && query == "name=worker-0", "create container")
+        require(contains(body, "\"Image\":\"ghcr.io/kovar/app:0.3\""), "create container image")
+        return respond_json(stream, "201 Created", "{\"Id\":\"ctr-9001\",\"Warnings\":[]}")
+    }
+    // 6: POST /v1.47/containers/ctr-9001/start -> 204 No Content
+    if index == 6 {
+        require(method == "POST" && path == "/v1.47/containers/ctr-9001/start", "start container 204")
+        return send_text(stream, "HTTP/1.1 204 No Content\r\n\r\n")
+    }
+    // 7: Repeat start -> 304 Not Modified
+    if index == 7 {
+        require(method == "POST" && path == "/v1.47/containers/ctr-9001/start", "start container 304")
+        return send_text(stream, "HTTP/1.1 304 Not Modified\r\n\r\n")
+    }
+    // 8: GET /v1.47/containers/ctr-9001/logs (8-byte multiplexed frames split across HTTP chunks!)
+    if index == 8 {
+        require(method == "GET" && path == "/v1.47/containers/ctr-9001/logs" &&
+            query == "stdout=true&stderr=true&tail=20", "container logs query")
+        let frames = own("")
+        defer frames.destroy()
+        push_mux_frame(frames, 1, "booting worker\n")
+        push_mux_frame(frames, 2, "warn: cache cold\n")
+        let c1 = frames.slice_owned(0, 5) catch |_| { return Err(NetErr.OutOfMemory) }
+        defer c1.destroy()
+        let c2 = frames.slice_owned(5, frames.len()) catch |_| { return Err(NetErr.OutOfMemory) }
+        defer c2.destroy()
+        try send_text(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.docker.multiplexed-stream\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n")
+        let _w1 = try stream.send_bytes(c1)
+        try send_text(stream, "\r\n" ++ fmt_hex(c2.len()) ++ "\r\n")
+        let _w2 = try stream.send_bytes(c2)
+        return send_text(stream, "\r\n0\r\n\r\n")
+    }
+    // 9, 10, 11: exec_run (create_exec -> start_exec multiplexed -> inspect_exec)
+    if index == 9 {
+        require(method == "POST" && path == "/v1.47/containers/ctr-9001/exec" && contains(body, "\"healthcheck\""), "exec create")
+        return respond_json(stream, "201 Created", "{\"Id\":\"exec-42\"}")
+    }
+    if index == 10 {
+        require(method == "POST" && path == "/v1.47/exec/exec-42/start" && body == "{\"Detach\":false,\"Tty\":false}", "exec start")
+        let mux = own("")
+        defer mux.destroy()
+        push_mux_frame(mux, 1, "healthy\n")
+        push_mux_frame(mux, 2, "")
+        try send_text(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.docker.multiplexed-stream\r\nContent-Length: " ++
+            fmt_i64(mux.len()) ++ "\r\n\r\n")
+        let _sent = try stream.send_bytes(mux)
+        return Ok(void)
+    }
+    if index == 11 {
+        require(method == "GET" && path == "/v1.47/exec/exec-42/json", "exec inspect")
+        return respond_json(stream, "200 OK", "{\"ID\":\"exec-42\",\"Running\":false,\"ExitCode\":0,\"Pid\":4102}")
+    }
+    // 12: GET /v1.47/events
+    if index == 12 {
+        require(method == "GET" && path == "/v1.47/events", "/events path")
+        let ev_body = "{\"Type\":\"container\",\"Action\":\"start\",\"Actor\":{\"ID\":\"ctr-9001\"},\"time\":1764410000}\n"
+        return respond_json(stream, "200 OK", ev_body)
+    }
+    // 13: POST /v1.47/containers/ctr-9001/wait + 14: DELETE /v1.47/containers/ctr-9001 + 15: 404 Not Found
+    if index == 13 {
+        require(method == "POST" && path == "/v1.47/containers/ctr-9001/wait" && query == "condition=not-running", "wait container")
+        return respond_json(stream, "200 OK", "{\"StatusCode\":0}")
+    }
+    if index == 14 {
+        require(method == "DELETE" && path == "/v1.47/containers/ctr-9001" && query == "force=true&v=true", "remove container")
+        return send_text(stream, "HTTP/1.1 204 No Content\r\n\r\n")
+    }
+    return respond_json(stream, "404 Not Found", "{\"message\":\"No such container: ctr-9001\"}")
+}
+
+fn docker_serve(port: Channel) -> Result[void, NetErr] {
+    let mut listener = try tcp_listen_loopback()
+    defer listener.close()
+    port.send(listener.port) catch |_| { return Err(NetErr.IoFailed) }
+    for index in 0..16 {
+        let mut stream = try listener.accept()
+        defer stream.close()
+        try mock_docker_exchange(stream, index)
+    }
+    return Ok(void)
+}
+
+fn kovar_vthread_entry(entry: i64, arg: i64) -> void {
+    let port = Channel.from_task_arg(arg) orelse { require(false, "Docker mock channel"); return }
+    docker_serve(port) catch |_| { require(false, "Docker mock I/O") }
+}
+
+fn mock_unix_connect(path: String) -> Result[i64, NetErr] {
+    let after_prefix = strip_prefix(path, "/tmp/kovar-docker-") orelse { return Err(NetErr.ConnectFailed) }
+    let port_str = strip_suffix(after_prefix, ".sock") orelse { return Err(NetErr.ConnectFailed) }
+    let port = parse_i64(port_str) orelse { return Err(NetErr.ConnectFailed) }
+    let stream = try tcp_connect_loopback(port)
+    return Ok(stream.fd)
+}
+
+fn live_docker(port: i64) -> Result[void, DockerError] {
+    let unix_cfg = DockerConfig.create("unix:///tmp/kovar-docker-" ++ fmt_i64(port) ++ ".sock")
+        .with_unix_connector(mock_unix_connect)
+    let unix_client = try DockerClient.create(unix_cfg)
+    require((try unix_client.ping()) == "1.47", "unix socket ping Api-Version")
+
+    let client = try DockerClient.create(DockerConfig.create("tcp://127.0.0.1:" ++ fmt_i64(port)))
+    let ver = try client.version()
+    require(ver.version == "27.4.0" && ver.api_version == "1.47", "daemon version")
+
+    let creds = RegistryAuth.basic("kovar", "token-xyz", "https://ghcr.io")
+    let pull_status = try client.pull_image("ghcr.io/kovar/app", "0.3", Some("linux/amd64"), Some(creds))
+    require(contains(pull_status, "Downloaded newer image"), "chunked image pull")
+
+    let net_id = try client.create_network("kovar-net", "bridge", false)
+    require(net_id == "net-001", "created network ID")
+
+    let empty_labels = Vec[DockerKeyValue].create()
+    defer empty_labels.destroy()
+    let vol = try client.create_volume("kovar-vol", "local", empty_labels)
+    require(vol.name == "kovar-vol" && contains(vol.mountpoint, "kovar-vol"), "created volume")
+
+    let cspec = ContainerCreateSpec.create("ghcr.io/kovar/app:0.3").add_cmd("--worker")
+    let created = client.create_container(Some("worker-0"), None, cspec) catch |e| { cspec.destroy(); return Err(e) }
+    cspec.destroy()
+    let cid = created.id
+    created.destroy()
+    require(cid == "ctr-9001", "created container ID")
+
+    require(try client.start_container(cid), "first start returns true (204)")
+    require(!(try client.start_container(cid)), "second start returns false (304 Not Modified)")
+
+    let mut log_opts = ContainerLogOptions.create()
+    log_opts.tail = "20"
+    let mut log_stream = try client.open_log_stream(cid, log_opts, false)
+    defer log_stream.close()
+    let f1 = (try log_stream.next_multiplexed_frame()) orelse { return Err(DockerError.Protocol("missing log frame 1")) }
+    defer f1.destroy()
+    let f2 = (try log_stream.next_multiplexed_frame()) orelse { return Err(DockerError.Protocol("missing log frame 2")) }
+    defer f2.destroy()
+    require((try f1.text()) == "booting worker\n" && (try f2.text()) == "warn: cache cold\n", "split-chunk 8-byte mux log stream")
+    require((try log_stream.next_multiplexed_frame()) == None, "log stream EOF")
+
+    let exec_spec = ExecCreateSpec.create(["/bin/app", "healthcheck"])
+    let exec_res = client.exec_run(cid, exec_spec) catch |e| { exec_spec.destroy(); return Err(e) }
+    exec_spec.destroy()
+    defer exec_res.destroy()
+    require(exec_res.exit_code == 0 && (try exec_res.output.stdout_text()) == "healthy\n", "exec_run output and exit code")
+
+    let mut ev_stream = try client.open_events_stream(None, None, None)
+    defer ev_stream.close()
+    let ev_raw = (try ev_stream.next_json_object()) orelse { return Err(DockerError.Protocol("missing event")) }
+    let ev = try parse_docker_event(ev_raw)
+    require(ev.event_type == "container" && ev.action == "start" && ev.actor_id == "ctr-9001", "daemon event stream")
+
+    let waited = try client.wait_container(cid, Some("not-running"))
+    require(waited.status_code == 0, "wait_container status_code")
+    try client.remove_container(cid, true, true)
+
+    match client.inspect_container(cid) {
+        Ok(_) => { require(false, "removed container should return 404") },
+        Err(err) => { require(err.is_not_found(), "404 classified as is_not_found") },
+    }
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    verify_offline_protocol() catch |e| {
+        match e {
+            DockerError.Invalid(msg) => { println("offline invalid: " ++ msg) },
+            DockerError.Protocol(msg) => { println("offline protocol: " ++ msg) },
+            _ => { println("offline docker failure") },
+        }
+        return 1
+    }
+
+    let port = Channel.create(1)
+    defer port.destroy()
+    let manager = TaskMgr.isolated(1, 2)
+    defer manager.destroy()
+    manager.spawn(1, port.task_arg()) catch |_| { require(false, "start Docker mock") }
+    let ready = port.recv() catch |_| { require(false, "receive Docker mock port"); 0 }
+    live_docker(ready) catch |e| {
+        match e {
+            DockerError.Invalid(msg) => { println("live invalid: " ++ msg) },
+            DockerError.Protocol(msg) => { println("live protocol: " ++ msg) },
+            DockerError.Api(err) => { println("live api " ++ fmt_i64(err.status) ++ ": " ++ err.message) },
+            _ => { println("live transport failure") },
+        }
+        require(false, "Docker live fixture")
+    }
+    require(manager.join(monotonic_now_ns() + 5000000000) && manager.completed() == 1, "join Docker mock")
+    println("x.docker PASS")
+    return 0
+}

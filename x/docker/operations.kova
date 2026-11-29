@@ -1,0 +1,558 @@
+//! Docker Engine API operations: System, Containers, Logs, Exec, Images, Volumes, Networks, and Events.
+
+package x.docker
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.http.{header_value}
+import std.json.{JsonBuilder, json_valid}
+import std.text.{trim_ascii}
+import std.url.{percent_encode}
+
+pub struct ExecRunResult {
+    pub exec_id: String,
+    pub exit_code: i64,
+    pub output: DockerLogOutput,
+}
+
+impl ExecRunResult {
+    pub fn destroy(self) -> void {
+        self.output.destroy()
+    }
+}
+
+impl DockerClient {
+    // GET /_ping (unversioned health check; returns negotiated API-Version header if present).
+    pub fn ping(self) -> Result[String, DockerError] {
+        let resp = try self.exchange_raw("GET", "/_ping", false, "", "", "", None)
+        defer resp.body.destroy()
+        let text = trim_ascii(try docker_buffer_text(resp.body))
+        if text != "OK" && text != "" {
+            return Err(DockerError.Protocol("unexpected /_ping response: " ++ text))
+        }
+        return Ok(header_value(resp.headers, "api-version") orelse self.config.api_version)
+    }
+
+    // GET /version
+    pub fn version(self) -> Result[DockerVersion, DockerError] {
+        let raw = try self.exchange_text("GET", "/version", true, "", "", "", None)
+        if !json_valid(raw) { return Err(DockerError.Protocol("invalid /version JSON")) }
+        return Ok(DockerVersion {
+            version: (try docker_json_str(raw, "/Version")) orelse "",
+            api_version: (try docker_json_str(raw, "/ApiVersion")) orelse "",
+            min_api_version: (try docker_json_str(raw, "/MinAPIVersion")) orelse "",
+            os: (try docker_json_str(raw, "/Os")) orelse "",
+            arch: (try docker_json_str(raw, "/Arch")) orelse "",
+            kernel_version: (try docker_json_str(raw, "/KernelVersion")) orelse "",
+        })
+    }
+
+    // GET /info
+    pub fn info(self) -> Result[DockerSystemInfo, DockerError] {
+        let raw = try self.exchange_text("GET", "/info", true, "", "", "", None)
+        if !json_valid(raw) { return Err(DockerError.Protocol("invalid /info JSON")) }
+        return Ok(DockerSystemInfo {
+            id: (try docker_json_str(raw, "/ID")) orelse "",
+            name: (try docker_json_str(raw, "/Name")) orelse "",
+            server_version: (try docker_json_str(raw, "/ServerVersion")) orelse "",
+            containers: (try docker_json_int(raw, "/Containers")) orelse 0,
+            containers_running: (try docker_json_int(raw, "/ContainersRunning")) orelse 0,
+            images: (try docker_json_int(raw, "/Images")) orelse 0,
+            ncpu: (try docker_json_int(raw, "/NCPU")) orelse 0,
+            mem_total: (try docker_json_int(raw, "/MemTotal")) orelse 0,
+            operating_system: (try docker_json_str(raw, "/OperatingSystem")) orelse "",
+            architecture: (try docker_json_str(raw, "/Architecture")) orelse "",
+        })
+    }
+
+    // GET /containers/json
+    pub fn list_containers(self, all: bool, limit: i64, filters: Option[DockerFilters]) -> Result[Vec[ContainerSummary], DockerError] {
+        let params = Vec[DockerQueryParam].create()
+        defer params.destroy()
+        if all { params.push(docker_param("all", "true")) }
+        if limit > 0 { params.push(docker_param("limit", fmt_i64(limit))) }
+        if let Some(f) = filters {
+            if !f.is_empty() { params.push(docker_param("filters", f.to_json())) }
+        }
+        let raw = try self.exchange_text("GET", "/containers/json", true, docker_encode_query(params), "", "", None)
+        if !json_valid(raw) { return Err(DockerError.Protocol("invalid /containers/json array")) }
+        let slices = Vec[String].create()
+        defer slices.destroy()
+        try docker_split_json_array(raw, slices)
+        let out = Vec[ContainerSummary].create()
+        for i in 0..slices.len() {
+            let parsed = docker_parse_container_summary(slices.iter_get(i)) catch |e| {
+                for j in 0..out.len() { out.iter_get(j).destroy() }
+                out.destroy()
+                return Err(e)
+            }
+            out.push(parsed)
+        }
+        return Ok(out)
+    }
+
+    // POST /containers/create
+    pub fn create_container(self, name: Option[String], platform: Option[String], spec: ContainerCreateSpec) -> Result[ContainerCreated, DockerError] {
+        let params = Vec[DockerQueryParam].create()
+        defer params.destroy()
+        if let Some(n) = name {
+            try docker_validate_id_or_name(n, "container name")
+            params.push(docker_param("name", n))
+        }
+        if let Some(p) = platform {
+            if p != "" { params.push(docker_param("platform", p)) }
+        }
+        let body = try spec.to_json()
+        let raw = try self.exchange_text("POST", "/containers/create", true, docker_encode_query(params), "", "application/json", Some(body))
+        if !json_valid(raw) { return Err(DockerError.Protocol("invalid /containers/create response")) }
+        let id = (try docker_json_str(raw, "/Id")) orelse ""
+        let warnings = Vec[String].create()
+        let opt_warn = docker_json_raw(raw, "/Warnings") catch |e| { warnings.destroy(); return Err(e) }
+        if let Some(warn_raw) = opt_warn {
+            docker_parse_string_array(warn_raw, warnings) catch |e| { warnings.destroy(); return Err(e) }
+        }
+        return Ok(ContainerCreated { id: id, warnings: warnings })
+    }
+
+    // GET /containers/{id}/json
+    pub fn inspect_container(self, id: String) -> Result[ContainerInspect, DockerError] {
+        try docker_validate_id_or_name(id, "container ID")
+        let raw = try self.exchange_text("GET", "/containers/" ++ percent_encode(id) ++ "/json", true, "", "", "", None)
+        if !json_valid(raw) { return Err(DockerError.Protocol("invalid container inspect JSON")) }
+        return Ok(ContainerInspect {
+            id: (try docker_json_str(raw, "/Id")) orelse "",
+            name: (try docker_json_str(raw, "/Name")) orelse "",
+            image: (try docker_json_str(raw, "/Config/Image")) orelse "",
+            status: (try docker_json_str(raw, "/State/Status")) orelse "",
+            running: (try docker_json_bool(raw, "/State/Running")) orelse false,
+            exit_code: (try docker_json_int(raw, "/State/ExitCode")) orelse 0,
+            pid: (try docker_json_int(raw, "/State/Pid")) orelse 0,
+            tty: (try docker_json_bool(raw, "/Config/Tty")) orelse false,
+            ip_address: (try docker_json_str(raw, "/NetworkSettings/IPAddress")) orelse "",
+            raw: raw,
+        })
+    }
+
+    // POST /containers/{id}/start (returns false if 304 Not Modified — already started).
+    pub fn start_container(self, id: String) -> Result[bool, DockerError] {
+        try docker_validate_id_or_name(id, "container ID")
+        match self.exchange_text("POST", "/containers/" ++ percent_encode(id) ++ "/start", true, "", "", "", None) {
+            Ok(_) => { return Ok(true) },
+            Err(err) => {
+                if err.is_not_modified() { return Ok(false) }
+                return Err(err)
+            },
+        }
+    }
+
+    // POST /containers/{id}/stop?t={timeout_secs} (returns false if 304 Not Modified — already stopped).
+    pub fn stop_container(self, id: String, timeout_secs: Option[i64]) -> Result[bool, DockerError] {
+        try docker_validate_id_or_name(id, "container ID")
+        let params = Vec[DockerQueryParam].create()
+        defer params.destroy()
+        if let Some(t) = timeout_secs {
+            if t < 0 { return Err(DockerError.Invalid("timeout_secs cannot be negative")) }
+            params.push(docker_param("t", fmt_i64(t)))
+        }
+        match self.exchange_text("POST", "/containers/" ++ percent_encode(id) ++ "/stop", true, docker_encode_query(params), "", "", None) {
+            Ok(_) => { return Ok(true) },
+            Err(err) => {
+                if err.is_not_modified() { return Ok(false) }
+                return Err(err)
+            },
+        }
+    }
+
+    // POST /containers/{id}/restart
+    pub fn restart_container(self, id: String, timeout_secs: Option[i64]) -> Result[void, DockerError] {
+        try docker_validate_id_or_name(id, "container ID")
+        let params = Vec[DockerQueryParam].create()
+        defer params.destroy()
+        if let Some(t) = timeout_secs {
+            if t < 0 { return Err(DockerError.Invalid("timeout_secs cannot be negative")) }
+            params.push(docker_param("t", fmt_i64(t)))
+        }
+        let _raw = try self.exchange_text("POST", "/containers/" ++ percent_encode(id) ++ "/restart", true, docker_encode_query(params), "", "", None)
+        return Ok(void)
+    }
+
+    // POST /containers/{id}/kill?signal={sig}
+    pub fn kill_container(self, id: String, signal: Option[String]) -> Result[void, DockerError] {
+        try docker_validate_id_or_name(id, "container ID")
+        let params = Vec[DockerQueryParam].create()
+        defer params.destroy()
+        if let Some(sig) = signal {
+            if sig != "" { params.push(docker_param("signal", sig)) }
+        }
+        let _raw = try self.exchange_text("POST", "/containers/" ++ percent_encode(id) ++ "/kill", true, docker_encode_query(params), "", "", None)
+        return Ok(void)
+    }
+
+    // POST /containers/{id}/wait?condition={cond}
+    pub fn wait_container(self, id: String, condition: Option[String]) -> Result[ContainerWaitResult, DockerError] {
+        try docker_validate_id_or_name(id, "container ID")
+        let params = Vec[DockerQueryParam].create()
+        defer params.destroy()
+        if let Some(cond) = condition {
+            if cond != "" { params.push(docker_param("condition", cond)) }
+        }
+        let raw = try self.exchange_text("POST", "/containers/" ++ percent_encode(id) ++ "/wait", true, docker_encode_query(params), "", "", None)
+        if !json_valid(raw) { return Err(DockerError.Protocol("invalid /wait JSON")) }
+        let code = (try docker_json_int(raw, "/StatusCode")) orelse 0
+        let msg = (try docker_json_str(raw, "/Error/Message")) orelse ""
+        return Ok(ContainerWaitResult { status_code: code, error_message: msg })
+    }
+
+    // DELETE /containers/{id}?force=...&v=...
+    pub fn remove_container(self, id: String, force: bool, remove_volumes: bool) -> Result[void, DockerError] {
+        try docker_validate_id_or_name(id, "container ID")
+        let params = Vec[DockerQueryParam].create()
+        defer params.destroy()
+        if force { params.push(docker_param("force", "true")) }
+        if remove_volumes { params.push(docker_param("v", "true")) }
+        let _raw = try self.exchange_text("DELETE", "/containers/" ++ percent_encode(id), true, docker_encode_query(params), "", "", None)
+        return Ok(void)
+    }
+
+    // GET /containers/{id}/logs — automatically demuxes 8-byte stdout/stderr headers when opts.tty == false.
+    pub fn container_logs(self, id: String, opts: ContainerLogOptions) -> Result[DockerLogOutput, DockerError] {
+        try docker_validate_id_or_name(id, "container ID")
+        let params = Vec[DockerQueryParam].create()
+        defer params.destroy()
+        params.push(docker_param("stdout", if opts.stdout { "true" } else { "false" }))
+        params.push(docker_param("stderr", if opts.stderr { "true" } else { "false" }))
+        if opts.timestamps { params.push(docker_param("timestamps", "true")) }
+        if opts.tail != "" { params.push(docker_param("tail", opts.tail)) }
+        if opts.since > 0 { params.push(docker_param("since", fmt_i64(opts.since))) }
+        if opts.until > 0 { params.push(docker_param("until", fmt_i64(opts.until))) }
+
+        let resp = try self.exchange_raw("GET", "/containers/" ++ percent_encode(id) ++ "/logs", true, docker_encode_query(params), "", "", None)
+        if opts.tty {
+            let empty_err = docker_buffer(0) catch |e| { resp.body.destroy(); return Err(e) }
+            return Ok(DockerLogOutput { stdout: resp.body, stderr: empty_err })
+        }
+        defer resp.body.destroy()
+        return demux_docker_bytes(resp.body, self.config.max_response_bytes)
+    }
+
+    // Open an incremental log byte stream (e.g. for follow=true multiplexed frame reading).
+    pub fn open_log_stream(self, id: String, opts: ContainerLogOptions, follow: bool) -> Result[DockerByteStream, DockerError] {
+        try docker_validate_id_or_name(id, "container ID")
+        let params = Vec[DockerQueryParam].create()
+        defer params.destroy()
+        params.push(docker_param("stdout", if opts.stdout { "true" } else { "false" }))
+        params.push(docker_param("stderr", if opts.stderr { "true" } else { "false" }))
+        if follow { params.push(docker_param("follow", "true")) }
+        if opts.timestamps { params.push(docker_param("timestamps", "true")) }
+        if opts.tail != "" { params.push(docker_param("tail", opts.tail)) }
+        return self.open_stream("GET", "/containers/" ++ percent_encode(id) ++ "/logs", docker_encode_query(params), "", "", None)
+    }
+
+    // POST /containers/{id}/exec
+    pub fn create_exec(self, container_id: String, spec: ExecCreateSpec) -> Result[String, DockerError] {
+        try docker_validate_id_or_name(container_id, "container ID")
+        let body = try spec.to_json()
+        let raw = try self.exchange_text("POST", "/containers/" ++ percent_encode(container_id) ++ "/exec", true, "", "", "application/json", Some(body))
+        if !json_valid(raw) { return Err(DockerError.Protocol("invalid /exec create JSON")) }
+        let exec_id = (try docker_json_str(raw, "/Id")) orelse ""
+        if exec_id == "" { return Err(DockerError.Protocol("empty Exec Id")) }
+        return Ok(exec_id)
+    }
+
+    // POST /exec/{id}/start (detached mode).
+    pub fn start_exec_detached(self, exec_id: String) -> Result[void, DockerError] {
+        try docker_validate_id_or_name(exec_id, "exec ID")
+        let body = "{\"Detach\":true,\"Tty\":false}"
+        let _raw = try self.exchange_text("POST", "/exec/" ++ percent_encode(exec_id) ++ "/start", true, "", "", "application/json", Some(body))
+        return Ok(void)
+    }
+
+    // POST /exec/{id}/start (attached mode; demuxes 8-byte stdout/stderr frames when tty == false).
+    pub fn start_exec(self, exec_id: String, tty: bool) -> Result[DockerLogOutput, DockerError] {
+        try docker_validate_id_or_name(exec_id, "exec ID")
+        let body = if tty { "{\"Detach\":false,\"Tty\":true}" } else { "{\"Detach\":false,\"Tty\":false}" }
+        let resp = try self.exchange_raw("POST", "/exec/" ++ percent_encode(exec_id) ++ "/start", true, "", "", "application/json", Some(body))
+        if tty {
+            let empty_err = docker_buffer(0) catch |e| { resp.body.destroy(); return Err(e) }
+            return Ok(DockerLogOutput { stdout: resp.body, stderr: empty_err })
+        }
+        defer resp.body.destroy()
+        return demux_docker_bytes(resp.body, self.config.max_response_bytes)
+    }
+
+    // GET /exec/{id}/json
+    pub fn inspect_exec(self, exec_id: String) -> Result[ExecInspect, DockerError] {
+        try docker_validate_id_or_name(exec_id, "exec ID")
+        let raw = try self.exchange_text("GET", "/exec/" ++ percent_encode(exec_id) ++ "/json", true, "", "", "", None)
+        if !json_valid(raw) { return Err(DockerError.Protocol("invalid /exec inspect JSON")) }
+        return Ok(ExecInspect {
+            id: (try docker_json_str(raw, "/ID")) orelse exec_id,
+            running: (try docker_json_bool(raw, "/Running")) orelse false,
+            exit_code: (try docker_json_int(raw, "/ExitCode")) orelse 0,
+            pid: (try docker_json_int(raw, "/Pid")) orelse 0,
+        })
+    }
+
+    // High-level helper: create + attached start + inspect_exec in one call.
+    pub fn exec_run(self, container_id: String, spec: ExecCreateSpec) -> Result[ExecRunResult, DockerError] {
+        let tty = spec.tty
+        let exec_id = try self.create_exec(container_id, spec)
+        let output = try self.start_exec(exec_id, tty)
+        let info = self.inspect_exec(exec_id) catch |e| {
+            output.destroy()
+            return Err(e)
+        }
+        return Ok(ExecRunResult {
+            exec_id: exec_id,
+            exit_code: info.exit_code,
+            output: output,
+        })
+    }
+
+    // GET /images/json
+    pub fn list_images(self, all: bool, filters: Option[DockerFilters]) -> Result[Vec[ImageSummary], DockerError] {
+        let params = Vec[DockerQueryParam].create()
+        defer params.destroy()
+        if all { params.push(docker_param("all", "true")) }
+        if let Some(f) = filters {
+            if !f.is_empty() { params.push(docker_param("filters", f.to_json())) }
+        }
+        let raw = try self.exchange_text("GET", "/images/json", true, docker_encode_query(params), "", "", None)
+        if !json_valid(raw) { return Err(DockerError.Protocol("invalid /images/json array")) }
+        let slices = Vec[String].create()
+        defer slices.destroy()
+        try docker_split_json_array(raw, slices)
+        let out = Vec[ImageSummary].create()
+        for i in 0..slices.len() {
+            let parsed = docker_parse_image_summary(slices.iter_get(i)) catch |e| {
+                for j in 0..out.len() { out.iter_get(j).destroy() }
+                out.destroy()
+                return Err(e)
+            }
+            out.push(parsed)
+        }
+        return Ok(out)
+    }
+
+    // POST /images/create?fromImage=...&tag=... — open streaming JSON progress reader.
+    pub fn open_pull_stream(
+        self,
+        from_image: String,
+        tag: String,
+        platform: Option[String],
+        auth: Option[RegistryAuth]
+    ) -> Result[DockerByteStream, DockerError] {
+        if from_image == "" { return Err(DockerError.Invalid("from_image cannot be empty")) }
+        let params = Vec[DockerQueryParam].create()
+        defer params.destroy()
+        params.push(docker_param("fromImage", from_image))
+        if tag != "" { params.push(docker_param("tag", tag)) }
+        if let Some(plat) = platform {
+            if plat != "" { params.push(docker_param("platform", plat)) }
+        }
+        let mut extra = ""
+        if let Some(creds) = auth {
+            extra = "X-Registry-Auth: " ++ creds.to_header_value() ++ "\r\n"
+        }
+        return self.open_stream("POST", "/images/create", docker_encode_query(params), extra, "", None)
+    }
+
+    // Pull an image to completion, failing if any streamed progress frame reports errorDetail/error.
+    pub fn pull_image(
+        self,
+        from_image: String,
+        tag: String,
+        platform: Option[String],
+        auth: Option[RegistryAuth]
+    ) -> Result[String, DockerError] {
+        let mut stream = try self.open_pull_stream(from_image, tag, platform, auth)
+        defer stream.close()
+        let mut final_status = ""
+        while let Some(frame_json) = try stream.next_json_object() {
+            let ev = try parse_pull_progress(frame_json)
+            if ev.error != "" {
+                return Err(DockerError.Api(DockerApiError { status: 500, message: ev.error }))
+            }
+            if ev.status != "" { final_status = ev.status }
+        }
+        return Ok(final_status)
+    }
+
+    // POST /images/{name}/tag?repo=...&tag=...
+    pub fn tag_image(self, source_image: String, repo: String, tag: String) -> Result[void, DockerError] {
+        try docker_validate_id_or_name(source_image, "image name")
+        if repo == "" { return Err(DockerError.Invalid("repo cannot be empty")) }
+        let params = Vec[DockerQueryParam].create()
+        defer params.destroy()
+        params.push(docker_param("repo", repo))
+        if tag != "" { params.push(docker_param("tag", tag)) }
+        let _raw = try self.exchange_text("POST", "/images/" ++ percent_encode(source_image) ++ "/tag", true, docker_encode_query(params), "", "", None)
+        return Ok(void)
+    }
+
+    // DELETE /images/{name}
+    pub fn remove_image(self, name: String, force: bool, noprune: bool) -> Result[void, DockerError] {
+        try docker_validate_id_or_name(name, "image name")
+        let params = Vec[DockerQueryParam].create()
+        defer params.destroy()
+        if force { params.push(docker_param("force", "true")) }
+        if noprune { params.push(docker_param("noprune", "true")) }
+        let _raw = try self.exchange_text("DELETE", "/images/" ++ percent_encode(name), true, docker_encode_query(params), "", "", None)
+        return Ok(void)
+    }
+
+    // POST /volumes/create
+    pub fn create_volume(self, name: String, driver: String, labels: Vec[DockerKeyValue]) -> Result[VolumeInfo, DockerError] {
+        if name != "" { try docker_validate_id_or_name(name, "volume name") }
+        let mut b = JsonBuilder.create()
+        defer b.close()
+        b.begin_object()
+        if name != "" { b.field_str("Name", name) }
+        if driver != "" { b.field_str("Driver", driver) }
+        if !labels.is_empty() {
+            b.begin_field_object("Labels")
+            for i in 0..labels.len() {
+                let kv = labels.iter_get(i)
+                b.field_str(kv.key, kv.value)
+            }
+            b.end_object()
+        }
+        b.end_object()
+        let raw = try self.exchange_text("POST", "/volumes/create", true, "", "", "application/json", Some(b.finish()))
+        if !json_valid(raw) { return Err(DockerError.Protocol("invalid /volumes/create JSON")) }
+        return Ok(VolumeInfo {
+            name: (try docker_json_str(raw, "/Name")) orelse name,
+            driver: (try docker_json_str(raw, "/Driver")) orelse driver,
+            mountpoint: (try docker_json_str(raw, "/Mountpoint")) orelse "",
+        })
+    }
+
+    // DELETE /volumes/{name}
+    pub fn remove_volume(self, name: String, force: bool) -> Result[void, DockerError] {
+        try docker_validate_id_or_name(name, "volume name")
+        let params = Vec[DockerQueryParam].create()
+        defer params.destroy()
+        if force { params.push(docker_param("force", "true")) }
+        let _raw = try self.exchange_text("DELETE", "/volumes/" ++ percent_encode(name), true, docker_encode_query(params), "", "", None)
+        return Ok(void)
+    }
+
+    // POST /networks/create (returns Network Id).
+    pub fn create_network(self, name: String, driver: String, internal: bool) -> Result[String, DockerError] {
+        try docker_validate_id_or_name(name, "network name")
+        let mut b = JsonBuilder.create()
+        defer b.close()
+        b.begin_object()
+        b.field_str("Name", name)
+        if driver != "" { b.field_str("Driver", driver) }
+        if internal { b.field_bool("Internal", true) }
+        b.end_object()
+        let raw = try self.exchange_text("POST", "/networks/create", true, "", "", "application/json", Some(b.finish()))
+        if !json_valid(raw) { return Err(DockerError.Protocol("invalid /networks/create JSON")) }
+        return Ok((try docker_json_str(raw, "/Id")) orelse "")
+    }
+
+    // POST /networks/{id}/connect
+    pub fn connect_network(self, network_id: String, container_id: String) -> Result[void, DockerError] {
+        try docker_validate_id_or_name(network_id, "network ID")
+        try docker_validate_id_or_name(container_id, "container ID")
+        let mut b = JsonBuilder.create()
+        defer b.close()
+        b.begin_object()
+        b.field_str("Container", container_id)
+        b.end_object()
+        let _raw = try self.exchange_text("POST", "/networks/" ++ percent_encode(network_id) ++ "/connect", true, "", "", "application/json", Some(b.finish()))
+        return Ok(void)
+    }
+
+    // DELETE /networks/{id}
+    pub fn remove_network(self, network_id: String) -> Result[void, DockerError] {
+        try docker_validate_id_or_name(network_id, "network ID")
+        let _raw = try self.exchange_text("DELETE", "/networks/" ++ percent_encode(network_id), true, "", "", "", None)
+        return Ok(void)
+    }
+
+    // GET /events — open streaming daemon events feed.
+    pub fn open_events_stream(self, since: Option[i64], until: Option[i64], filters: Option[DockerFilters]) -> Result[DockerByteStream, DockerError] {
+        let params = Vec[DockerQueryParam].create()
+        defer params.destroy()
+        if let Some(s) = since { params.push(docker_param("since", fmt_i64(s))) }
+        if let Some(u) = until { params.push(docker_param("until", fmt_i64(u))) }
+        if let Some(f) = filters {
+            if !f.is_empty() { params.push(docker_param("filters", f.to_json())) }
+        }
+        return self.open_stream("GET", "/events", docker_encode_query(params), "", "", None)
+    }
+}
+
+pub fn parse_pull_progress(raw: String) -> Result[PullProgressEvent, DockerError] {
+    let status = (try docker_json_str(raw, "/status")) orelse ""
+    let id = (try docker_json_str(raw, "/id")) orelse ""
+    let prog = (try docker_json_str(raw, "/progress")) orelse ""
+    let err_detail = (try docker_json_str(raw, "/errorDetail/message")) orelse ""
+    let err_top = (try docker_json_str(raw, "/error")) orelse ""
+    let err = if err_detail != "" { err_detail } else { err_top }
+    return Ok(PullProgressEvent { status: status, id: id, progress: prog, error: err })
+}
+
+pub fn parse_docker_event(raw: String) -> Result[DockerEvent, DockerError] {
+    let ev_type = (try docker_json_str(raw, "/Type")) orelse ((try docker_json_str(raw, "/type")) orelse "")
+    let action = (try docker_json_str(raw, "/Action")) orelse ((try docker_json_str(raw, "/status")) orelse "")
+    let actor = (try docker_json_str(raw, "/Actor/ID")) orelse ((try docker_json_str(raw, "/id")) orelse "")
+    let tm = (try docker_json_int(raw, "/time")) orelse 0
+    return Ok(DockerEvent { event_type: ev_type, action: action, actor_id: actor, time: tm, raw: raw })
+}
+
+fn docker_parse_container_summary_inner(raw: String, names: Vec[String], labels: Vec[DockerKeyValue]) -> Result[ContainerSummary, DockerError] {
+    let id = (try docker_json_str(raw, "/Id")) orelse ""
+    let img = (try docker_json_str(raw, "/Image")) orelse ""
+    let cmd = (try docker_json_str(raw, "/Command")) orelse ""
+    let state = (try docker_json_str(raw, "/State")) orelse ""
+    let status = (try docker_json_str(raw, "/Status")) orelse ""
+    let created = (try docker_json_int(raw, "/Created")) orelse 0
+    if let Some(names_raw) = try docker_json_raw(raw, "/Names") {
+        try docker_parse_string_array(names_raw, names)
+    }
+    if let Some(lbl_raw) = try docker_json_raw(raw, "/Labels") {
+        try docker_parse_kv_object(lbl_raw, labels)
+    }
+    return Ok(ContainerSummary {
+        id: id,
+        image: img,
+        command: cmd,
+        state: state,
+        status: status,
+        created: created,
+        names: names,
+        labels: labels,
+    })
+}
+
+fn docker_parse_container_summary(raw: String) -> Result[ContainerSummary, DockerError] {
+    let names = Vec[String].create()
+    let labels = Vec[DockerKeyValue].create()
+    return docker_parse_container_summary_inner(raw, names, labels) catch |e| {
+        names.destroy()
+        labels.destroy()
+        return Err(e)
+    }
+}
+
+fn docker_parse_image_summary_inner(raw: String, tags: Vec[String]) -> Result[ImageSummary, DockerError] {
+    let id = (try docker_json_str(raw, "/Id")) orelse ""
+    let sz = (try docker_json_int(raw, "/Size")) orelse 0
+    let cr = (try docker_json_int(raw, "/Created")) orelse 0
+    if let Some(tags_raw) = try docker_json_raw(raw, "/RepoTags") {
+        try docker_parse_string_array(tags_raw, tags)
+    }
+    return Ok(ImageSummary { id: id, size: sz, created: cr, repo_tags: tags })
+}
+
+fn docker_parse_image_summary(raw: String) -> Result[ImageSummary, DockerError] {
+    let tags = Vec[String].create()
+    return docker_parse_image_summary_inner(raw, tags) catch |e| {
+        tags.destroy()
+        return Err(e)
+    }
+}
