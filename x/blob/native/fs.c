@@ -307,9 +307,14 @@ static int64_t open_snapshot(int root, const char *key, const char *name,
     blob_file file = open_record(root, name, key, abandoned);
     if (file.fd != BLOB_NOT_FOUND) return snapshot_handle(file);
     int parent = open_legacy_key(root, key, abandoned);
-    if (parent < 0) return parent;
-    file = open_object(parent, object_name, true, abandoned);
-    close(parent);
+    if (parent >= 0) {
+        file = open_object(parent, object_name, true, abandoned);
+        close(parent);
+    } else {
+        file.fd = parent;
+    }
+    // A migration can publish the root record after the first lookup.
+    if (file.fd == BLOB_NOT_FOUND) file = open_record(root, name, key, abandoned);
     return snapshot_handle(file);
 }
 
