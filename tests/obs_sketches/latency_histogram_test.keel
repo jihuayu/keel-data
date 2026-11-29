@@ -151,6 +151,50 @@ test "repeated merges saturate counters without wrapping" {
     assert_eq(histogram.quantile(0.5), 1)
 }
 
+test "bucket overflow preserves dominant ranks and reports lost weight" {
+    let mut dominant = LatencyHistogram.create()
+    dominant.observe_us(1)
+    for _ in 0..33 {
+        let copy = dominant
+        dominant.merge(copy)
+    }
+    let mut tail = LatencyHistogram.create()
+    tail.observe_us(1_000_000)
+    for _ in 0..29 {
+        let copy = tail
+        tail.merge(copy)
+    }
+    dominant.merge(tail)
+
+    assert_eq(dominant.count(), 9_126_805_504 as u64)
+    assert_msg(dominant.saturated(), "saturated bucket is reported")
+    assert_eq(dominant.dropped(), 4_294_967_297 as u64)
+    assert_eq(dominant.quantile(0.50), 1)
+    assert_eq(dominant.quantile(0.90), 1)
+    require_error(dominant.quantile(0.999), 1_000_000, "saturated tail quantile")
+}
+
+test "multiple saturated buckets share overflow without shifting ranks" {
+    let mut first = LatencyHistogram.create()
+    first.observe_us(1)
+    for _ in 0..33 {
+        let copy = first
+        first.merge(copy)
+    }
+    let mut second = LatencyHistogram.create()
+    second.observe_us(1_000_000)
+    for _ in 0..33 {
+        let copy = second
+        second.merge(copy)
+    }
+    first.merge(second)
+
+    assert_eq(first.count(), 17_179_869_184 as u64)
+    assert_eq(first.dropped(), 8_589_934_594 as u64)
+    assert_eq(first.quantile(0.50), 1)
+    require_error(first.quantile(0.90), 1_000_000, "split saturated tail")
+}
+
 test "histogram footprint and zero allocations after initialization" {
     assert_msg(sizeof[LatencyHistogram]() <= 4096, "histogram fits in 4 KiB")
     let mut histogram = LatencyHistogram.create()

@@ -65,6 +65,10 @@ pub fn obs_json_pool_sketches(out: ByteBuffer, sketches: PoolMetricSketches) -> 
     try obs_json_integer(out, latency.quantile(0.99))
     try out.append_str(",\"p99_9\":")
     try obs_json_integer(out, latency.quantile(0.999))
+    if latency.saturated() {
+        try out.append_str(",\"saturated\":true,\"dropped\":")
+        try obs_json_u64(out, latency.dropped())
+    }
     try out.append_str("},\"distinct_estimate\":")
     try obs_json_u64(out, sketches.distinct_values.estimate())
     return out.append_str("}")

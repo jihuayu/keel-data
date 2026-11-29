@@ -165,3 +165,39 @@ test "JSON export keeps saturated unsigned estimates as decimal integers" {
     }
     assert_eq(payload, "{\"wait_latency_us\":{\"count\":0,\"min\":0,\"max\":0,\"p50\":0,\"p90\":0,\"p99\":0,\"p99_9\":0},\"distinct_estimate\":18446744073709551615}")
 }
+
+test "JSON marks saturated latency weight and keeps percentile ranks consistent" {
+    let mut dominant = LatencyHistogram.create()
+    dominant.observe_us(1)
+    for _ in 0..33 {
+        let copy = dominant
+        dominant.merge(copy)
+    }
+    let mut tail = LatencyHistogram.create()
+    tail.observe_us(1_000_000)
+    for _ in 0..29 {
+        let copy = tail
+        tail.merge(copy)
+    }
+    dominant.merge(tail)
+
+    let mut sketches = PoolMetricSketches.create()
+    sketches.wait_latency_us = dominant
+    assert_msg(sketches.wait_latency_us.saturated(), "saturated latency is reported")
+    assert_eq(sketches.wait_latency_us.quantile(0.90), 1)
+
+    let payload = pool_sketches_json(sketches) catch |_| {
+        assert_msg(false, "serialize saturated latency")
+        return
+    }
+    assert_eq(payload, "{\"wait_latency_us\":{\"count\":9126805504,\"min\":1,\"max\":1000000,\"p50\":1,\"p90\":1,\"p99\":993763,\"p99_9\":993763,\"saturated\":true,\"dropped\":4294967297},\"distinct_estimate\":0}")
+    let cursor = JsonCursor.create(payload)
+    cursor.skip_value() catch |_| {
+        assert_msg(false, "valid saturated pool sketch JSON")
+        return
+    }
+    cursor.expect_eof() catch |_| {
+        assert_msg(false, "saturated pool sketch JSON has no trailing data")
+        return
+    }
+}
