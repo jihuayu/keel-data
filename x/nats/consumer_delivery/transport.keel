@@ -44,6 +44,15 @@ pub struct DeliveryMessage {
 }
 
 impl DeliveryMessage {
+    fn byte_count(self) -> i64 {
+        let header_bytes = match self.headers {
+            Some(headers) => headers.len(),
+            None => 0,
+        }
+        return byte_len(self.subject) + byte_len(self.reply_to orelse "") +
+            header_bytes + self.payload.len()
+    }
+
     pub fn destroy(self) -> void {
         let payload = self.payload
         if let Some(headers) = self.headers { headers.destroy() }
@@ -81,10 +90,12 @@ struct DeliveryState {
     wire: Option[DeliveryWire],
     scratch: Mutex[DeliveryScratch],
     pending: Vec[DeliveryMessage],
+    pending_bytes: i64,
     retired_sids: Vec[i64],
     next_sid: i64,
     max_message_bytes: i64,
     max_pending_messages: i64,
+    max_pending_bytes: i64,
     server_max_payload: i64,
     headers: bool,
     closed: bool,
@@ -108,10 +119,12 @@ impl DeliveryState {
                 offset: 0,
             }),
             pending: Vec[DeliveryMessage].create(),
+            pending_bytes: 0,
             retired_sids: Vec[i64].create(),
             next_sid: 1,
             max_message_bytes: config.max_message_bytes,
             max_pending_messages: config.max_pending_messages,
+            max_pending_bytes: config.max_pending_bytes,
             server_max_payload: 1048576,
             headers: false,
             closed: false,
@@ -734,7 +747,10 @@ impl DeliveryClient {
             let message = state.pending.iter_get(i)
             if message.sid == sid {
                 let removed = state.pending.remove(i)
-                if let Some(value) = removed { value.destroy() }
+                if let Some(value) = removed {
+                    state.pending_bytes -= value.byte_count()
+                    value.destroy()
+                }
             } else {
                 i += 1
             }
@@ -855,7 +871,10 @@ impl DeliveryClient {
             let message = state.pending.iter_get(pending_index)
             if message.sid == sid {
                 let removed = state.pending.remove(pending_index)
-                if let Some(value) = removed { return Ok(value) }
+                if let Some(value) = removed {
+                    state.pending_bytes -= value.byte_count()
+                    return Ok(value)
+                }
             }
             pending_index += 1
         }
@@ -873,12 +892,15 @@ impl DeliveryClient {
                             message.destroy()
                             continue
                         }
-                        if state.pending.len() >= state.max_pending_messages {
+                        let size = message.byte_count()
+                        if state.pending.len() >= state.max_pending_messages ||
+                            size > state.max_pending_bytes - state.pending_bytes {
                             message.destroy()
                             state.closed = true
                             return Err(DeliveryError.PendingLimit)
                         }
                         state.pending.push(message)
+                        state.pending_bytes += size
                         continue
                     },
                     Err(error) => {

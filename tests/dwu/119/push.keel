@@ -108,6 +108,7 @@ enum PushModeTest {
     Close,
     Ackless,
     InvalidDelimiter,
+    PendingBytes,
     Tls,
     TlsError,
 }
@@ -357,6 +358,20 @@ fn tls_broker(wire: TestWire) -> Result[void, NetErr] {
     return mock_send(wire, "PING\r\n")
 }
 
+fn pending_bytes_broker(wire: TestWire) -> Result[void, NetErr] {
+    let first = try mock_subscription(wire)
+    let second = try mock_subscription(wire)
+    let third = try mock_subscription(wire)
+    try mock_delivery(wire, first.0, first.1, None, "one")
+    try mock_delivery(wire, second.0, second.1, None, "")
+    try mock_delivery(wire, first.0, first.1, None, "two")
+    try mock_delivery(wire, second.0, second.1, None, "")
+    try mock_expect_unsub(wire, first.1)
+    try mock_delivery(wire, second.0, second.1, None, "new")
+    try mock_delivery(wire, third.0, third.1, None, "")
+    return mock_header_frame(wire, second.0, second.1, "NATS/1.0\r\n\r\n")
+}
+
 fn broker_session(wire: TestWire, mode: PushModeTest) -> Result[void, NetErr] {
     if mode == PushModeTest.Ordered { return ordered_broker(wire) }
     if mode == PushModeTest.Durable { return durable_broker(wire) }
@@ -371,6 +386,7 @@ fn broker_session(wire: TestWire, mode: PushModeTest) -> Result[void, NetErr] {
         require(data.is_empty(), "invalid delimiter closed the socket")
     }
     if mode == PushModeTest.Tls { return tls_broker(wire) }
+    if mode == PushModeTest.PendingBytes { return pending_bytes_broker(wire) }
     return Ok(void)
 }
 
@@ -712,6 +728,48 @@ fn test_invalid_delimiter() -> void {
     broker_run.scope.join()
 }
 
+fn expect_pending_payload(client: DeliveryClient, sid: i64, payload: String) -> void {
+    let mut connection = client
+    let message = connection.receive_for(sid, monotonic_now_ns() + 1000000000) catch |error| {
+        require(false, "pending delivery: " ++ error_label(error))
+        return
+    }
+    defer message.destroy()
+    require((message.payload.to_str() catch |_| { "invalid" }) == payload, "pending payload")
+}
+
+fn test_pending_bytes() -> void {
+    let broker_run = start_broker(PushModeTest.PendingBytes) catch |_| {
+        require(false, "start pending bytes broker")
+        return
+    }
+    defer broker_run.destroy()
+    let mut config = NatsConfig.create()
+    config.max_pending_bytes = byte_len(PUSH_SUBJECT) + 3
+    let mut client = DeliveryClient.connect("127.0.0.1", broker_run.port, config) catch |_| {
+        require(false, "connect pending bytes client")
+        return
+    }
+    defer client.destroy()
+    let first = client.subscribe(PUSH_SUBJECT, None) catch |_| { 0 }
+    let second = client.subscribe(PUSH_SUBJECT, None) catch |_| { 0 }
+    let third = client.subscribe(PUSH_SUBJECT, None) catch |_| { 0 }
+    require(first > 0 && second > 0 && third > 0, "subscribe pending bytes client")
+    expect_pending_payload(client, second, "")
+    expect_pending_payload(client, first, "one")
+    expect_pending_payload(client, second, "")
+    client.retire(first)
+    expect_pending_payload(client, third, "")
+    expect_pending_payload(client, second, "new")
+    match client.receive_for(third, monotonic_now_ns() + 1000000000) {
+        Ok(message) => {
+            message.destroy()
+            require(false, "queued headers over the byte budget")
+        },
+        Err(error) => { require(error == DeliveryError.PendingLimit, "pending bytes limit") },
+    }
+}
+
 fn test_tls_error() -> void {
     if !backend_available() { return }
     let mut broker_run = start_broker(PushModeTest.TlsError) catch |_| {
@@ -740,6 +798,7 @@ fn main() -> i64 {
     test_close_during_receive()
     test_ackless()
     test_invalid_delimiter()
+    test_pending_bytes()
     test_tls()
     test_tls_error()
     println("DWU 119 push delivery PASS")
