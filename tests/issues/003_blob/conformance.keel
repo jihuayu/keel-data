@@ -238,6 +238,49 @@ fn mem_conformance() -> void {
     assert_eq(mem.object_count(), 0)
 }
 
+fn verify_mem_publications(mem: MemBlob) -> Result[void, BlobErr] {
+    let data = Bytes.owned_from_str("same") catch |_| { return Err(BlobErr.Corrupt) }
+    defer data.destroy()
+    let first = try mem.put_with("metadata", data, PutOpts.create_only("text/plain"))
+    let second = try mem.put_with("metadata", data, PutOpts.create("text/html", false, Some(first)))
+    assert_msg(first != second, "metadata-only publication must issue a fresh ETag")
+    expect_error(mem.put_with("metadata", data, PutOpts.create("", false, Some(first))),
+                 BlobErr.PreconditionFailed, "metadata update must invalidate the old ETag")
+
+    let workers = TaskMgr.isolated(1, 1)
+    defer workers.destroy()
+    let ready = Completion.create()
+    defer ready.destroy()
+    let stop = Completion.create()
+    defer stop.destroy()
+    let deadline = monotonic_now_ns() + 5000000000
+    let scope = TaskScope.create(workers, deadline)
+    defer scope.destroy()
+    scope.spawn(move || {
+        ready.complete()
+        stop.wait() catch |_| {}
+        assert_msg(is_canceled(), "delete must start in a canceled task")
+        expect_error(mem.delete("metadata"), BlobErr.Canceled, "canceled delete")
+    }) catch |_| { return Err(BlobErr.Corrupt) }
+    ready.wait_until(deadline) catch |_| { return Err(BlobErr.TimedOut) }
+    scope.cancel()
+    assert_eq(scope.join(), -1)
+    let current = try mem.stat("metadata")
+    assert_eq(current.etag, second)
+    assert_eq(current.content_type, "text/html")
+    try mem.delete("metadata")
+    let third = try mem.put("metadata", data)
+    assert_msg(third != first && third != second, "recreated key must issue a fresh ETag")
+    try mem.delete("metadata")
+    return Ok(void)
+}
+
+fn mem_publications() -> void {
+    let mem = MemBlob.create()
+    defer mem.destroy()
+    verify_mem_publications(mem) catch |_| { assert_msg(false, "memory publication and canceled delete") }
+}
+
 fn verify_symlink(root: String, outside: String, fs: FsBlob, dst: FsBlob) -> Result[void, BlobErr] {
     let data = Bytes.owned_from_str("outside") catch |_| { return Err(BlobErr.Corrupt) }
     defer data.destroy()
@@ -315,8 +358,10 @@ fn fs_conformance() -> void {
 
 fn main() -> void {
     mem_conformance()
+    mem_publications()
     fs_conformance()
 }
 
 test "MemBlob capability matrix, CAS races and canceled upload" { mem_conformance() }
+test "MemBlob metadata-only publication and canceled delete" { mem_publications() }
 test "FsBlob capability matrix, CAS races, canceled upload and confinement" { fs_conformance() }

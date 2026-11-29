@@ -6,6 +6,7 @@ import operator
 
 import std.bytes.{Bytes}
 import std.collections.{HashMap, Vec}
+import std.fmt.{fmt_u64}
 import std.mem.{ArenaMgr, __alloc_state, __free_state}
 import std.sync.{CoMutex, Mutex}
 import std.text.{starts_with}
@@ -33,6 +34,7 @@ fn mem_release(object: MemObject) -> void {
 
 struct MemState {
     gate: CoMutex,
+    revision: Mutex[u64],
     storage: ArenaMgr,
     objects: HashMap[String, MemObject],
 }
@@ -52,7 +54,7 @@ fn mem_capability() -> BlobCapability {
 // The caller transfers the payload on successful publication.
 fn mem_publish(self: MemBlob, key: String, data: Bytes, opts: PutOpts) -> Result[String, BlobErr] {
     if is_canceled() { return Err(BlobErr.Canceled) }
-    let etag = blob_etag(data)
+    let hash = blob_etag(data)
     let state = mem_state(self.state)
     state.gate.lock()
     defer state.gate.unlock()
@@ -63,8 +65,11 @@ fn mem_publish(self: MemBlob, key: String, data: Bytes, opts: PutOpts) -> Result
         let existing = current orelse { return Err(BlobErr.PreconditionFailed) }
         if existing.etag != expected { return Err(BlobErr.PreconditionFailed) }
     }
+    if state.revision.get() == 18446744073709551615 { return Err(BlobErr.Corrupt) }
     let budget = key.len.saturating_add(opts.content_type.len).saturating_mul(2).saturating_add(4096)
     let text = ArenaMgr.try_create(budget) orelse { return Err(BlobErr.Corrupt) }
+    let revision = state.revision.update(|value| value + 1)
+    let etag = fmt_u64(revision) ++ "-" ++ hash
     with (mem: text) {
         let object = MemObject {
             data: data, etag: blob_copy_text(etag), content_type: blob_copy_text(opts.content_type),
@@ -203,6 +208,7 @@ fn mem_delete(self: MemBlob, key: String) -> Result[void, BlobErr] {
     let state = mem_state(self.state)
     state.gate.lock()
     defer state.gate.unlock()
+    if is_canceled() { return Err(BlobErr.Canceled) }
     if let Some(removed) = state.objects.remove(key) { mem_release(removed) }
     return Ok(void)
 }
@@ -239,7 +245,9 @@ impl MemBlob {
         assert_msg(address != 0, "cannot allocate MemBlob state")
         let storage = ArenaMgr.create(0)
         let objects = with (mem: storage) { HashMap[String, MemObject].create() }
-        let state = MemState { gate: CoMutex.create(), storage: storage, objects: objects }
+        let state = MemState {
+            gate: CoMutex.create(), revision: Mutex[u64].create(0), storage: storage, objects: objects,
+        }
         mem_store(address, state)
         return MemBlob { state: address }
     }
@@ -259,6 +267,7 @@ impl MemBlob {
         let state = mem_state(self.state)
         let gate = state.gate
         let objects = state.objects
+        let revision = state.revision
         gate.lock()
         let mut i = 0
         while i < objects.len() {
@@ -268,6 +277,7 @@ impl MemBlob {
         }
         objects.destroy()
         state.storage.destroy()
+        revision.destroy()
         gate.unlock()
         gate.destroy()
         __free_state(self.state)
