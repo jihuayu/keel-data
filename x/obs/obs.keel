@@ -20,7 +20,7 @@ pub fn compose_observer(logger: SlowQueryLogger, tracer: OtelTracer, metrics: Po
     return SqlObserver.create(SqlHookChain.create(execution, metrics)).with_trace_factory(new_sql_trace)
 }
 
-// Serialize the opt-in sketch bundle into one bounded JSON object.
+// Serialize a bundle from PoolMetrics.sketch_snapshot() or a merged bundle.
 pub fn pool_sketches_json(sketches: PoolMetricSketches) -> Result[String, BytesErr] {
     let out = try Bytes.owned_with_capacity(512)
     defer out.destroy()

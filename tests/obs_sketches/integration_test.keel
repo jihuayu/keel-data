@@ -29,7 +29,7 @@ fn histogram_count(histogram: [8]i64) -> i64 {
     return total
 }
 
-fn test_legacy_and_opt_in() -> void {
+test "caller-owned sketches preserve legacy wait accounting and export JSON" {
     let wait_ns = 1_234_567
     let mut sketches = PoolMetricSketches.create()
     sketches.observe_distinct_u64(1)
@@ -52,6 +52,8 @@ fn test_legacy_and_opt_in() -> void {
         return
     }
     defer legacy.destroy()
+    assert_msg(match legacy.sketch_snapshot() { None => true, Some(_) => false },
+        "the legacy constructor leaves sketches disabled")
     legacy.on_pool_acquire(SqlPoolAcquire {
         pool: pool_depth(), wait_ns: wait_ns, queued: true, reused: false,
     })
@@ -85,7 +87,57 @@ fn test_legacy_and_opt_in() -> void {
     assert_msg(contains(payload, "\"distinct_estimate\":3"), "three distinct values")
 }
 
-fn test_merge_and_allocations() -> void {
+test "enabled pool hooks collect successful and failed waits once" {
+    let metrics = PoolMetrics.create_with_sketches(0) orelse {
+        assert_msg(false, "allocate pool metrics with sketches")
+        return
+    }
+    defer metrics.destroy()
+    let hook: dyn SqlHook = metrics
+    let depth = pool_depth()
+    hook.on_pool_acquire(SqlPoolAcquire {
+        pool: depth, wait_ns: 900_000, queued: false, reused: false,
+    })
+
+    // The first depth callback can grow the legacy pool table. Measure
+    // allocations after that pool has been registered.
+    let before = unsafe { keel_rt_audit_alloc_total() }
+    hook.on_pool_wait(SqlPoolWait { pool: depth, queued_at_ns: 1 })
+    hook.on_pool_acquire(SqlPoolAcquire {
+        pool: depth, wait_ns: 1_234_567, queued: true, reused: true,
+    })
+    let mut failure = SqlErrorEvent {
+        driver: "test", operation: "acquire", statement: "",
+        error: SqlHookError { kind: "Timeout", message: "pool wait timed out" },
+        duration_ns: 6_789_000, trace: None, pool: Some(depth), pool_wait_ns: Some(6_789_000),
+    }
+    hook.on_error(failure)
+    failure.pool_wait_ns = None
+    hook.on_error(failure)
+    metrics.observe_distinct_u64(1)
+    metrics.observe_distinct_u64(1)
+    metrics.observe_distinct_str("pool-a")
+    let snapshot = metrics.snapshot()
+    let sketches = metrics.sketch_snapshot() orelse {
+        assert_msg(false, "enabled metrics have a sketch snapshot")
+        return
+    }
+    let estimate = sketches.distinct_values.estimate()
+    assert_eq(unsafe { keel_rt_audit_alloc_total() } - before, 0)
+
+    assert_eq(snapshot.wait_count, 1)
+    assert_eq(snapshot.wait_duration_count, 2)
+    assert_eq(snapshot.wait_duration_total_ns, 8_023_567)
+    assert_eq(snapshot.wait_duration_max_ns, 6_789_000)
+    assert_eq(histogram_count(snapshot.wait_histogram), 2)
+    assert_eq(snapshot.error_count, 2)
+    assert_eq(sketches.wait_latency_us.count(), 2 as u64)
+    assert_eq(sketches.wait_latency_us.min(), 1_234)
+    assert_eq(sketches.wait_latency_us.max(), 6_789)
+    assert_eq(estimate, 2 as u64)
+}
+
+test "merging and querying pool sketch bundles allocates nothing" {
     let mut left = PoolMetricSketches.create()
     let mut right = PoolMetricSketches.create()
     left.observe_wait_ns(2_000_000)
@@ -97,14 +149,19 @@ fn test_merge_and_allocations() -> void {
     merged.observe_distinct_str("static")
     merged.merge(right)
     assert_eq(merged.wait_latency_us.count(), 3 as u64)
-    assert_eq(merged.wait_latency_us.max(), 4_000_000)
+    assert_eq(merged.wait_latency_us.max(), 4_000)
     let _ = merged.distinct_values.estimate()
     assert_eq(unsafe { keel_rt_audit_alloc_total() } - before, 0)
 }
 
-fn main() -> i64 {
-    test_legacy_and_opt_in()
-    test_merge_and_allocations()
-    println("obs sketch integration PASS")
-    return 0
+test "JSON export keeps saturated unsigned estimates as decimal integers" {
+    let mut sketches = PoolMetricSketches.create()
+    for index in 0..4096 {
+        sketches.distinct_values.observe_hash(index as u64 << 52 as u64)
+    }
+    let payload = pool_sketches_json(sketches) catch |_| {
+        assert_msg(false, "serialize saturated estimate")
+        return
+    }
+    assert_eq(payload, "{\"wait_latency_us\":{\"count\":0,\"min\":0,\"max\":0,\"p50\":0,\"p90\":0,\"p99\":0,\"p99_9\":0},\"distinct_estimate\":18446744073709551615}")
 }
