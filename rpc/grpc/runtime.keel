@@ -430,6 +430,7 @@ impl Call {
         defer self.transport.set_io_deadline(0)
         let result = self.transport.send_data(encoded, false)
         result catch |error| {
+            let grpc_error = grpc_http2_error(error)
             match error {
                 Http2Error.Timeout => {
                     self.finish_local(StatusCode.DeadlineExceeded, "deadline exceeded", true)
@@ -437,9 +438,13 @@ impl Call {
                 Http2Error.RecvBackpressure => {
                     self.finish_local(StatusCode.Cancelled, "receive event queue full", false)
                 },
-                _ => {},
+                _ => {
+                    if self.transport.is_closed() {
+                        return Err(self.record_terminal_error(grpc_error))
+                    }
+                },
             }
-            return Err(grpc_http2_error(error))
+            return Err(grpc_error)
         }
         return Ok(void)
     }

@@ -622,6 +622,7 @@ impl Http2Transport {
     pub fn set_io_deadline(mut self, deadline_ns: i64) -> void {
         self.io_deadline_ns = deadline_ns
     }
+    fn is_closed(self) -> bool { return self.closed }
     pub fn is_reset(self) -> bool { return self.reset_seen }
     pub fn reset_code(self) -> i64 { return self.reset_code }
     pub fn send_window(self) -> i64 {
@@ -695,10 +696,9 @@ impl Http2Transport {
         if self.pending.len() >= self.config.max_pending_events {
             // The peer may already have a partial gRPC message. End the
             // stream before discarding data or allowing another send.
-            if self.reset_seen {
-                http2_event_destroy(event)
-                return Err(Http2Error.StreamReset)
-            }
+            defer http2_event_destroy(event)
+            if self.reset_seen { return Err(Http2Error.StreamReset) }
+            defer self.discard_pending()
             self.reset_seen = true
             self.reset_code = http2_cancel
             let deadline = self.io_deadline_ns
@@ -706,10 +706,12 @@ impl Http2Transport {
             if deadline <= 0 || reset_deadline < deadline {
                 self.io_deadline_ns = reset_deadline
             }
-            self.send_reset(http2_cancel) catch |_| {}
+            let reset = self.send_reset(http2_cancel)
             self.io_deadline_ns = deadline
-            http2_event_destroy(event)
-            self.discard_pending()
+            reset catch |error| {
+                self.abort()
+                return Err(error)
+            }
             return Err(Http2Error.RecvBackpressure)
         }
         self.pending.push(event)
