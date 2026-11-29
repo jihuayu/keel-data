@@ -1355,7 +1355,7 @@ fn pool_close_state(mut state: AmqpPoolState) -> AmqpPoolState {
     return state
 }
 
-fn pool_drain_idle(mut state: AmqpPoolState, deadline_ns: i64) -> AmqpPoolState {
+fn pool_drain_idle(pool: AmqpPool, mut state: AmqpPoolState, deadline_ns: i64) -> AmqpPoolState {
     let close_deadline = pool_min_deadline(deadline_ns,
         pool_deadline_after(state.config.operation_timeout_ms))
     for slot in 0..state.conns.len() {
@@ -1377,7 +1377,7 @@ fn pool_drain_idle(mut state: AmqpPoolState, deadline_ns: i64) -> AmqpPoolState 
             let current = conn_runtime_load(reference)
             if channel_slot >= current.channels.len() { break }
             if current.channels.index_get(channel_slot).phase == ChannelPhase.Open {
-                state = pool_retire_channel_now(state, slot, channel_slot, close_deadline)
+                state = pool_retire_channel_now(pool, state, slot, channel_slot, close_deadline)
             }
         }
         let connection = state.conns.index_get(slot)
@@ -1527,58 +1527,7 @@ fn pool_retire_channel_without_close(mut state: AmqpPoolState, connection_slot: 
     return state
 }
 
-fn pool_route_frame(mut state: AmqpPoolState, connection_slot: i64, frame: AmqpTlsFrame,
-    deadline_ns: i64,
-) -> Result[AmqpPoolState, AmqpPoolError] {
-    defer frame.destroy()
-    if frame.channel == 0 {
-        if pool_frame_method(frame, CONNECTION_CLASS, CONNECTION_CLOSE) {
-            let error = try pool_decode_broker_close(frame)
-            pool_send_empty_method(state, connection_slot, 0, CONNECTION_CLASS, CONNECTION_CLOSE_OK,
-                deadline_ns) catch |_| {}
-            state = pool_evict_connection(state, connection_slot)
-            return Err(error)
-        }
-        return Err(AmqpPoolError.Protocol("unexpected AMQP connection frame"))
-    }
-    if pool_frame_method(frame, CHANNEL_CLASS, CHANNEL_FLOW) {
-        let mut fields = PoolFields { data: frame.payload, pos: 4 }
-        let enabled = try fields.number(1)
-        try fields.done()
-        if enabled > 1 { return Err(AmqpPoolError.Protocol("invalid AMQP Channel.Flow flag")) }
-        let connection = state.conns.index_get(connection_slot)
-        if let Some(reference) = connection.runtime {
-            let mut runtime = conn_runtime_load(reference)
-            for index in 0..runtime.channels.len() {
-                let entry = runtime.channels.index_get(index)
-                if entry.id == frame.channel {
-                    let mut channel = channel_runtime_load(entry.runtime)
-                    channel.active = enabled == 1
-                    channel_runtime_store(entry.runtime, channel)
-                    break
-                }
-            }
-            conn_runtime_store(reference, runtime)
-        }
-        let reply = try pool_buffer(1)
-        defer reply.destroy()
-        try pool_write(reply, enabled, 1)
-        let connection = state.conns.index_get(connection_slot)
-        let reference = connection.runtime orelse { return Err(AmqpPoolError.Closed) }
-        try conn_runtime_send(reference, 1, frame.channel, reply, deadline_ns)
-        return Ok(state)
-    }
-    if pool_frame_method(frame, CHANNEL_CLASS, CHANNEL_CLOSE) {
-        let error = try pool_decode_broker_close(frame)
-        pool_send_empty_method(state, connection_slot, frame.channel, CHANNEL_CLASS,
-            CHANNEL_CLOSE_OK, deadline_ns) catch |_| {}
-        state = pool_retire_channel_without_close(state, connection_slot, frame.channel)
-        return Err(error)
-    }
-    return Err(AmqpPoolError.Protocol("unexpected AMQP channel frame"))
-}
-
-fn pool_read_await(mut state: AmqpPoolState, connection_slot: i64, channel: u16,
+fn pool_read_await(pool: AmqpPool, mut state: AmqpPoolState, connection_slot: i64, channel: u16,
     class_id: u16, method_id: u16, deadline_ns: i64,
 ) -> Result[PoolAwaitOutcome, AmqpPoolError] {
     while true {
@@ -1587,15 +1536,16 @@ fn pool_read_await(mut state: AmqpPoolState, connection_slot: i64, channel: u16,
         let frame = conn_runtime_read(reference, deadline_ns, state.config.operation_timeout_ms) catch |error| {
             return Err(error)
         }
-        if frame.kind == 8 {
-            frame.destroy()
-            continue
-        }
         if frame.channel == channel && pool_frame_method(frame, class_id, method_id) {
             return Ok(PoolAwaitOutcome { state: state, frame: frame })
         }
-        state = pool_route_frame(state, connection_slot, move frame, deadline_ns) catch |error| {
-            return Err(error)
+        let sibling_close = frame.channel != channel &&
+            pool_frame_method(frame, CHANNEL_CLASS, CHANNEL_CLOSE)
+        let outcome = pool_dispatch_frame(state, connection_slot, move frame, deadline_ns)
+        state = outcome.state
+        pool_state_store(pool.state, state)
+        if let Some(error) = outcome.error {
+            if !sibling_close { return Err(error) }
         }
     }
     return Err(AmqpPoolError.Closed)
@@ -1607,7 +1557,7 @@ struct PoolChannelOpenOutcome {
     generation: u64,
 }
 
-fn pool_open_reserved_channel(mut state: AmqpPoolState, connection_slot: i64,
+fn pool_open_reserved_channel(pool: AmqpPool, mut state: AmqpPoolState, connection_slot: i64,
     channel_slot: i64, confirms: bool, deadline_ns: i64,
 ) -> Result[PoolChannelOpenOutcome, AmqpPoolError] {
     let connection = state.conns.index_get(connection_slot)
@@ -1629,7 +1579,7 @@ fn pool_open_reserved_channel(mut state: AmqpPoolState, connection_slot: i64,
         state = pool_evict_connection(state, connection_slot)
         return Err(error)
     }
-    let awaited = pool_read_await(state, connection_slot, channel_id, CHANNEL_CLASS,
+    let awaited = pool_read_await(pool, state, connection_slot, channel_id, CHANNEL_CLASS,
         CHANNEL_OPEN_OK, deadline_ns) catch |error| {
         let connection = state.conns.index_get(connection_slot)
         if connection.phase == ConnPhase.Active {
@@ -1657,7 +1607,7 @@ fn pool_open_reserved_channel(mut state: AmqpPoolState, connection_slot: i64,
             state = pool_evict_connection(state, connection_slot)
             return Err(error)
         }
-        let confirmed = pool_read_await(state, connection_slot, channel_id, CONFIRM_CLASS,
+        let confirmed = pool_read_await(pool, state, connection_slot, channel_id, CONFIRM_CLASS,
             CONFIRM_SELECT_OK, deadline_ns) catch |error| {
             return Err(error)
         }
@@ -2200,7 +2150,7 @@ fn pool_find_opening_channel(runtime: ConnRuntime) -> i64 {
     return NO_INDEX
 }
 
-fn pool_open_channel_on_connection(mut state: AmqpPoolState, connection_slot: i64,
+fn pool_open_channel_on_connection(pool: AmqpPool, mut state: AmqpPoolState, connection_slot: i64,
     confirms: bool, deadline_ns: i64,
 ) -> Result[PoolChannelOpenOutcome, AmqpPoolError] {
     state = pool_reserve_channel(state, connection_slot, confirms, deadline_ns) catch |error| {
@@ -2211,7 +2161,7 @@ fn pool_open_channel_on_connection(mut state: AmqpPoolState, connection_slot: i6
     let runtime = conn_runtime_load(reference)
     let channel_slot = pool_find_opening_channel(runtime)
     if channel_slot == NO_INDEX { return Err(AmqpPoolError.InvalidLease) }
-    return pool_open_reserved_channel(state, connection_slot, channel_slot, confirms,
+    return pool_open_reserved_channel(pool, state, connection_slot, channel_slot, confirms,
         deadline_ns)
 }
 
@@ -2325,7 +2275,7 @@ impl AmqpPool {
             }
             if room_connection != NO_INDEX {
                 pool_state_store(self.state, state)
-                let outcome = pool_open_channel_on_connection(state, room_connection, confirms,
+                let outcome = pool_open_channel_on_connection(self, state, room_connection, confirms,
                     deadline)
                 match outcome {
                     Ok(opened) => {
@@ -2348,7 +2298,9 @@ impl AmqpPool {
                     },
                     Err(error) => {
                         let mut failed_state = pool_state_load(self.state)
-                        failed_state = pool_evict_connection(failed_state, room_connection)
+                        if failed_state.conns.index_get(room_connection).phase == ConnPhase.Active {
+                            failed_state = pool_evict_connection(failed_state, room_connection)
+                        }
                         failed_state = pool_channel_handoff(failed_state)
                         failed_state = pool_conn_handoff(failed_state)
                         pool_state_store(self.state, failed_state)
@@ -2438,7 +2390,7 @@ impl AmqpPool {
                 entry.next_attempt_ns = 0
                 state.conns.set(opening, entry)
                 pool_state_store(self.state, state)
-                let opened = pool_open_channel_on_connection(state, opening, confirms, deadline)
+                let opened = pool_open_channel_on_connection(self, state, opening, confirms, deadline)
                 match opened {
                     Ok(outcome) => {
                         let mut opened_state = outcome.state
@@ -2460,7 +2412,9 @@ impl AmqpPool {
                     },
                     Err(error) => {
                         let mut failed_state = pool_state_load(self.state)
-                        failed_state = pool_evict_connection(failed_state, opening)
+                        if failed_state.conns.index_get(opening).phase == ConnPhase.Active {
+                            failed_state = pool_evict_connection(failed_state, opening)
+                        }
                         failed_state = pool_channel_handoff(failed_state)
                         failed_state = pool_conn_handoff(failed_state)
                         pool_state_store(self.state, failed_state)
@@ -2512,7 +2466,7 @@ fn pool_last_leased_channel(state: AmqpPoolState, connection_slot: i64,
     return NO_INDEX
 }
 
-fn pool_retire_channel_now(mut state: AmqpPoolState, connection_slot: i64,
+fn pool_retire_channel_now(pool: AmqpPool, mut state: AmqpPoolState, connection_slot: i64,
     channel_slot: i64, deadline_ns: i64,
 ) -> AmqpPoolState {
     let connection = state.conns.index_get(connection_slot)
@@ -2535,50 +2489,16 @@ fn pool_retire_channel_now(mut state: AmqpPoolState, connection_slot: i64,
     conn_runtime_send(reference, 1, physical_id, close, deadline_ns) catch |_| {
         return pool_evict_connection(state, connection_slot)
     }
-    let mut closed = false
-    while !closed {
-        if pool_expired(deadline_ns) {
-            return pool_evict_connection(state, connection_slot)
-        }
-        let connection = state.conns.index_get(connection_slot)
-        let runtime_ref = connection.runtime orelse {
-            return pool_evict_connection(state, connection_slot)
-        }
-        let frame = conn_runtime_read(runtime_ref, deadline_ns,
-            state.config.operation_timeout_ms) catch |_| {
-            return pool_evict_connection(state, connection_slot)
-        }
-        if frame.kind == 8 {
-            frame.destroy()
-            continue
-        }
-        if frame.channel == 0 {
-            if pool_frame_method(frame, CONNECTION_CLASS, CONNECTION_CLOSE) {
-                pool_send_empty_method(state, connection_slot, 0, CONNECTION_CLASS,
-                    CONNECTION_CLOSE_OK, deadline_ns) catch |_| {}
-            }
-            frame.destroy()
-            return pool_evict_connection(state, connection_slot)
-        }
-        if frame.channel != physical_id {
-            frame.destroy()
-            continue
-        }
-        if pool_frame_method(frame, CHANNEL_CLASS, CHANNEL_CLOSE_OK) {
-            frame.destroy()
-            closed = true
-            continue
-        }
-        if pool_frame_method(frame, CHANNEL_CLASS, CHANNEL_CLOSE) {
-            pool_send_empty_method(state, connection_slot, physical_id, CHANNEL_CLASS,
-                CHANNEL_CLOSE_OK, deadline_ns) catch |_| {}
-            frame.destroy()
-            closed = true
-            continue
-        }
-        frame.destroy()
-        continue
+    let awaited = pool_read_await(pool, state, connection_slot, physical_id, CHANNEL_CLASS,
+        CHANNEL_CLOSE_OK, deadline_ns) catch |_| {
+        let current = pool_state_load(pool.state)
+        if current.conns.index_get(connection_slot).phase != ConnPhase.Active { return current }
+        let runtime = conn_runtime_load(reference)
+        if runtime.channels.index_get(channel_slot).phase == ChannelPhase.Vacant { return current }
+        return pool_evict_connection(current, connection_slot)
     }
+    deferred_frame_destroy(awaited.frame)
+    state = awaited.state
     return pool_retire_channel_without_close(state, connection_slot, physical_id)
 }
 
@@ -2654,6 +2574,16 @@ fn pool_poll_frame(mut state: AmqpPoolState, connection_slot: i64,
             }
         },
     }
+    return pool_dispatch_frame(state, connection_slot, move frame, deadline_ns)
+}
+
+fn pool_dispatch_frame(mut state: AmqpPoolState, connection_slot: i64, frame: AmqpTlsFrame,
+    deadline_ns: i64,
+) -> PoolPollOutcome {
+    let reference = state.conns.index_get(connection_slot).runtime orelse {
+        frame.destroy()
+        return PoolPollOutcome { state: state, skipped: false, error: Some(AmqpPoolError.Closed) }
+    }
     defer frame.destroy()
     if frame.kind == 8 {
         return PoolPollOutcome { state: state, skipped: true, error: None }
@@ -2725,7 +2655,7 @@ fn pool_poll_frame(mut state: AmqpPoolState, connection_slot: i64,
         let mut channel = channel_runtime_load(entry.runtime)
         channel.active = enabled == 1
         channel_runtime_store(entry.runtime, channel)
-        let reply = pool_buffer(1) catch |_| {
+        let reply = pool_method(CHANNEL_CLASS, CHANNEL_FLOW_OK) catch |_| {
             state = pool_evict_connection(state, connection_slot)
             return PoolPollOutcome {
                 state: state, skipped: false, error: Some(AmqpPoolError.OutOfMemory),
@@ -2881,7 +2811,7 @@ fn pool_release_channel_lease(pool: AmqpPool, connection_slot: i64,
         }
         if retire {
             let deadline = pool_deadline_after(state.config.operation_timeout_ms)
-            state = pool_retire_channel_now(state, connection_slot, channel_slot, deadline)
+            state = pool_retire_channel_now(pool, state, connection_slot, channel_slot, deadline)
         } else {
             let mut current = entry
             current.phase = ChannelPhase.Open
@@ -3289,7 +3219,7 @@ impl AmqpPool {
         while true {
             let mut state = self.lock()
             if state.phase == PoolPhase.Open { state.phase = PoolPhase.Closing }
-            state = pool_drain_idle(state, deadline_ns)
+            state = pool_drain_idle(self, state, deadline_ns)
             let openers = pool_count_openers(state)
             let done = state.active_connections == 0 && state.active_channels == 0 &&
                 openers == 0 && state.conn_waiters.len() == 0 &&

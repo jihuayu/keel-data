@@ -104,6 +104,38 @@ fn test_clean_reuse(mgr: TaskMgr) -> void {
     second.release() catch |_| { fail[void]("release reused confirm channel") }
 }
 
+fn test_sibling_channel_rpc(mgr: TaskMgr) -> void {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| {
+        return fail[void]("bind sibling RPC broker")
+    }
+    defer listener.close()
+    let brokers = launch(listener, SCENARIO_CONFIRMS, 1, mgr)
+    defer brokers.destroy()
+    let pool = open_pool(listener)
+    defer { pool.destroy() catch |_| { fail[void]("destroy sibling RPC pool") } }
+    let payload = body()
+    defer payload.destroy()
+
+    let publisher = pool.acquire_channel_with_confirms(deadline()) catch |_| {
+        return fail[void]("acquire publisher for sibling RPC")
+    }
+    defer { publisher.release() catch |_| {} }
+    let during_open = publish(publisher, payload)
+    let sibling = pool.acquire_channel(deadline()) catch |_| {
+        return fail[void]("open sibling with a pending confirm")
+    }
+    assert_msg(sibling.connection_id() == publisher.connection_id(), "both channels share a socket")
+    assert_eq(publisher.inflight(), 0)
+    assert_msg(confirmed(publisher, during_open).outcome == ConfirmOutcome.Ack,
+        "Channel.Open dispatches the sibling Ack")
+
+    let during_close = publish(publisher, payload)
+    sibling.mark_broken() catch |_| { fail[void]("close sibling with a pending confirm") }
+    assert_eq(publisher.inflight(), 0)
+    assert_msg(confirmed(publisher, during_close).outcome == ConfirmOutcome.Ack,
+        "Channel.Close dispatches the sibling Ack")
+}
+
 fn test_cumulative_ack(mgr: TaskMgr) -> void {
     let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| {
         return fail[void]("bind cumulative confirm broker")
@@ -226,6 +258,7 @@ fn main() -> void {
     let mgr = TaskMgr.isolated(4, 0)
     defer mgr.destroy()
     test_clean_reuse(mgr)
+    test_sibling_channel_rpc(mgr)
     test_cumulative_ack(mgr)
     test_channel_only_eviction(mgr)
     test_mark_broken_channel(mgr)
