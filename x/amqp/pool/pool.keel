@@ -48,6 +48,16 @@ struct PoolCancelState {
     wait_count: usize,
 }
 
+extern "c" fn poll(fds: *mut PoolPollFd, count: u32, timeout_ms: i32) -> i32
+extern "c" fn recv(fd: i32, buffer: *mut u8, count: usize, flags: i32) -> i64
+
+@repr(.c)
+struct PoolPollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
 const POOL_ACQ_REL_ORDER: i32 = 3
 const NO_INDEX: i64 = -1
 const WAIT_PENDING: i64 = -1
@@ -866,6 +876,32 @@ fn conn_runtime_is_open(runtime: ConnRuntime) -> bool {
     return !runtime.broken && runtime.session != None
 }
 
+// Socket flags from poll(2). A readable descriptor may represent EOF.
+const POOL_POLLIN: i16 = 1
+const POOL_POLL_FAILURE: i16 = 8 | 16 | 32
+const POOL_MSG_PEEK: i32 = 2
+
+fn pool_peer_closed(stream: TcpStream) -> bool {
+    let scratch = pool_buffer(sizeof[PoolPollFd]()) catch |_| { return false }
+    defer scratch.destroy()
+    let descriptor = unsafe { scratch.as_mut_ptr() as *mut PoolPollFd }
+    unsafe { *descriptor = PoolPollFd { fd: stream.fd as i32, events: POOL_POLLIN, revents: 0 } }
+    if unsafe { poll(descriptor, 1, 0) } <= 0 { return false }
+    let events = unsafe { (*descriptor).revents }
+    if (events & POOL_POLL_FAILURE) != 0 { return true }
+    if (events & POOL_POLLIN) == 0 { return false }
+    return unsafe { recv(stream.fd as i32, scratch.as_mut_ptr(), 1, POOL_MSG_PEEK) } == 0
+}
+
+fn pool_connection_healthy(config: AmqpPoolConfig, runtime: ConnRuntime) -> bool {
+    if runtime.broken { return false }
+    let session = runtime.session orelse { return false }
+    if !config.health_check_on_acquire { return true }
+    if pool_peer_closed(session.stream) { return false }
+    return runtime.heartbeat_secs == 0 ||
+        monotonic_now_ns() - runtime.last_read_ns < (runtime.heartbeat_secs as i64) * 2000000000
+}
+
 struct PoolIoOutcome[T] {
     result: Result[T, AmqpPoolError],
     invalidated: bool,
@@ -1247,12 +1283,10 @@ fn pool_conn_handoff(mut state: AmqpPoolState) -> AmqpPoolState {
             if entry.phase != ConnPhase.Active || entry.has_io() { continue }
             if let Some(reference) = entry.runtime {
                 let runtime = conn_runtime_load(reference)
-                if state.config.health_check_on_acquire &&
-                    !conn_runtime_is_open(runtime) {
+                if !pool_connection_healthy(state.config, runtime) {
                     state = pool_evict_connection(state, slot)
                     continue
                 }
-                if runtime.broken { continue }
                 if pool_conn_leased_channels(runtime) == 0 {
                     selected = slot
                     break
@@ -1298,7 +1332,10 @@ fn pool_channel_handoff(mut state: AmqpPoolState) -> AmqpPoolState {
             if connection.phase != ConnPhase.Active || connection.has_io() { continue }
             if let Some(reference) = connection.runtime {
                 let mut runtime = conn_runtime_load(reference)
-                if runtime.broken { continue }
+                if !pool_connection_healthy(state.config, runtime) {
+                    state = pool_evict_connection(state, connection_slot)
+                    continue
+                }
                 for channel_slot in 0..runtime.channels.len() {
                     let channel = runtime.channels.index_get(channel_slot)
                     if channel.phase == ChannelPhase.Open {
@@ -1782,12 +1819,7 @@ impl AmqpPool {
                 if entry.phase != ConnPhase.Active || entry.has_io() { continue }
                 let reference = entry.runtime orelse { continue }
                 let runtime = conn_runtime_load(reference)
-                if runtime.broken {
-                    state = pool_evict_connection(state, slot)
-                    continue
-                }
-                if state.config.health_check_on_acquire &&
-                    !conn_runtime_is_open(runtime) {
+                if !pool_connection_healthy(state.config, runtime) {
                     state = pool_evict_connection(state, slot)
                     continue
                 }
@@ -2229,7 +2261,7 @@ impl AmqpPool {
                 if connection.phase != ConnPhase.Active || connection.has_io() { continue }
                 let reference = connection.runtime orelse { continue }
                 let mut runtime = conn_runtime_load(reference)
-                if runtime.broken {
+                if !pool_connection_healthy(state.config, runtime) {
                     state = pool_evict_connection(state, connection_slot)
                     continue
                 }
