@@ -55,13 +55,13 @@ fn with_egress(rule: String, run: fn() -> void) -> void {
     defer __free_state(entries)
     unsafe { ptr_store[*mut u8](entries, 0, entry.as_mut_ptr()) }
     require(unsafe { keel_net_egress_push_allowlist(policy, entries, 1) }, "push test egress policy")
-    defer { unsafe { keel_net_egress_pop(policy) } }
     run()
+    unsafe { keel_net_egress_pop(policy) }
 }
 
 fn read_request(stream: TlsStream) -> Result[String, TlsErr] {
-    let request = Bytes.owned_with_capacity(0) catch |_| { return Err(TlsErr.OutOfMemory) }
-    defer request.destroy()
+    // Exercise native unwind lowering for the transport and the fixture.
+    using let request = Bytes.owned_with_capacity(0) catch |_| { return Err(TlsErr.OutOfMemory) }
     while request.len() < 8192 {
         let chunk = try stream.recv_owned_bytes(1024)
         defer chunk.destroy()
@@ -161,9 +161,9 @@ fn test_egress_denied(client: S3Client, token: CancelToken) -> void {
     })
 }
 
-fn run_client(client: S3Client, mode: i64, token: CancelToken) -> void {
-    with_egress("127.0.0.1", move || {
-        if mode == GET_DELAYED { test_egress_denied(client, token) }
+fn run_client(client: S3Client, mode: i64, token: CancelToken, scoped_egress: bool) -> void {
+    let run = move || {
+        if scoped_egress && mode == GET_DELAYED { test_egress_denied(client, token) }
         if mode == HEAD_CANCEL {
             match fetch_head(client, "bucket", "object", 300, None, Some(token)) {
                 Err(RangeError.Canceled) => {},
@@ -172,10 +172,15 @@ fn run_client(client: S3Client, mode: i64, token: CancelToken) -> void {
         } else {
             get(client, mode, token)
         }
-    })
+    }
+    if scoped_egress {
+        with_egress("127.0.0.1", run)
+    } else {
+        run()
+    }
 }
 
-fn run_case(mode: i64) -> void {
+fn run_case(mode: i64, scoped_egress: bool) -> void {
     let token = CancelToken.create()
     defer token.destroy()
     let finished = Completion.create()
@@ -205,12 +210,12 @@ fn run_case(mode: i64) -> void {
         let scope = TaskScope.create(manager, started + 500000000)
         defer scope.destroy()
         scope.spawn(move || {
-            run_client(client, mode, token)
+            run_client(client, mode, token, scoped_egress)
             finished.complete()
         }) catch |_| { assert(false); return }
         require(finished.wait_until(started + 1500000000).is_ok(), "HTTPS GET obeyed its operation deadline")
     } else {
-        run_client(client, mode, token)
+        run_client(client, mode, token, scoped_egress)
     }
     finished.complete()
     require(monotonic_now_ns() - started < 1500000000, "HTTPS call returned while the peer was open")
@@ -219,8 +224,9 @@ fn run_case(mode: i64) -> void {
 
 fn main() -> i64 {
     require(backend_available(), "DWU 084 requires the TLS backend")
+    run_case(GET_DELAYED, false)
     for mode in 0..4 {
-        run_case(mode)
+        run_case(mode, true)
     }
     println("DWU 084 HTTPS range PASS")
     return 0
