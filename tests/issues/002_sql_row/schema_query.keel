@@ -104,3 +104,30 @@ test "checks queries against local migration metadata" {
     defer fs.destroy()
     offline(fs) catch |_| { assert(false) }
 }
+
+fn sqlite_aggregates(fs: OsFs) -> Result[void, SqlSchemaErr] {
+    let paths = ["sqlite_schema.sql"]
+    let schema = try build_sql_schema(fs, paths[0..1], 8192, MigrateDialect.Sqlite)
+    defer schema.destroy()
+    let projection = " AS account_id, NULL AS note, '{}' AS required, NULL AS detail, NULL AS metadata, "
+    for statement in [
+        "SELECT id" ++ projection ++ "count(*) AS rank FROM rowids WHERE 0",
+        "SELECT +id" ++ projection ++ "abs(count(*)) AS rank FROM rowids WHERE 0",
+        "SELECT id" ++ projection ++ "NULL AS rank FROM rowids WHERE 0 HAVING count(*) = 0",
+    ] {
+        match schema.verify_row_sql[Model](statement, 0) {
+            Err(SqlSchemaErr.NullableColumn(name)) => assert_eq(name, "account_id"),
+            _ => assert(false),
+        }
+    }
+    try schema.verify_row_sql[Model]("SELECT 1" ++ projection ++ "count(*) AS rank FROM rowids WHERE 0", 0)
+    try schema.verify_row_sql[Model]("SELECT id" ++ projection ++ "count(*) AS rank FROM rowids GROUP BY id", 0)
+    try schema.verify_row_sql[Model]("SELECT id" ++ projection ++ "max(id, 0) AS rank FROM rowids", 0)
+    return Ok(void)
+}
+
+test "checks bare column nullability in SQLite aggregate queries" {
+    let fs = OsFs.open("tests/issues/002_sql_row") catch |_| { assert(false); return }
+    defer fs.destroy()
+    sqlite_aggregates(fs) catch |_| { assert(false) }
+}

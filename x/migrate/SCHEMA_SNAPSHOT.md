@@ -42,8 +42,10 @@ schema-qualified names, aliases, star projections, explicit joins and common
 expressions. It counts `?` placeholders or checks contiguous `$1` through
 `$N` markers, including repeated and reordered markers. It ignores markers
 inside quoted strings and supported comments. An outer join makes projected
-columns from the unmatched side nullable. Computed expressions are generally
+columns from the unmatched side nullable. An ungrouped SQLite query using a
+built-in aggregate also makes source columns nullable on empty input.
+Computed expressions are generally
 treated as nullable, and a WHERE filter does not narrow a nullable column's
 type. Give computed result fields explicit aliases. CTEs, subqueries, set
-operations and dialect-specific statement forms are outside the supported
-grammar.
+operations, application-defined aggregates and dialect-specific statement
+forms are outside the supported grammar.
