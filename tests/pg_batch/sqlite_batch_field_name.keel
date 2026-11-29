@@ -19,22 +19,34 @@ fn run() -> Result[void, SqliteError] {
     let seed = try db.query("SELECT 17")
     defer seed.destroy()
     let suffix = seed.get_i64(0, 0) orelse 0
-    let name = "f" ++ fmt_i64(suffix)
-    let source = try db.prepare("SELECT 7 UNION ALL SELECT 8")
+    let first_name = "f" ++ fmt_i64(suffix)
+    let second_name = "g" ++ fmt_i64(suffix + 1)
+    let source = try db.prepare("SELECT 7, 9 UNION ALL SELECT 8, 10")
     defer { source.close() catch |_| {} }
-    let fields = [FieldSpec { name: name, data_type: ColumnType.Int64, nullable: false }]
+    let fields = [
+        FieldSpec { name: first_name, data_type: ColumnType.Int64, nullable: false },
+        FieldSpec { name: second_name, data_type: ColumnType.Int64, nullable: false },
+    ]
     let seen = UnsafeCell[i64].create(0)
     try source.scan_batches(Schema { fields: fields }, 1, |batch: RecordBatch| {
-        assert(batch.num_columns() == 1)
-        let column = batch.column(0) orelse { assert(false); return Ok(void) }
-        assert(column.field().name == name)
-        match column.value(0) {
+        assert(batch.num_columns() == 2)
+        let first = batch.column(0) orelse { assert(false); return Ok(void) }
+        let second = batch.column(1) orelse { assert(false); return Ok(void) }
+        assert(first.field().name == first_name)
+        assert(second.field().name == second_name)
+        match first.value(0) {
             Some(ColumnValue.Int64(value)) => {
                 assert(value == seen.get() + 7)
-                seen.set(seen.get() + 1)
             },
             _ => { assert(false) },
         }
+        match second.value(0) {
+            Some(ColumnValue.Int64(value)) => {
+                assert(value == seen.get() + 9)
+            },
+            _ => { assert(false) },
+        }
+        seen.set(seen.get() + 1)
         return Ok(void)
     })
     assert(seen.get() == 2)
