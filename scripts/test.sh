@@ -12,6 +12,7 @@ case "$keelc_bin" in
 esac
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+issue_dir=tests/issues/002_sql_row
 scratch=$(mktemp -d "$repo/.keel-test.XXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 
@@ -20,13 +21,18 @@ trap 'rm -rf -- "$scratch"' EXIT
 mkdir "$scratch/project" "$scratch/tmp"
 (
     cd -- "$repo"
-    tar -c --exclude=.keel-cache -f - keel.mod x tests/fixtures tests/issues/002_sql_row
+    tar -c --exclude=.keel-cache -f - keel.mod x tests/fixtures "$issue_dir"
 ) | tar -x -f - -C "$scratch/project"
 cd -- "$scratch/project"
 export TMPDIR="$scratch/tmp"
 export KEEL_CACHE_DIR="$scratch/cache"
 export KEEL_LOCAL_CACHE_DIR="$scratch/local-cache"
 export KEEL_GLOBAL_CACHE_DIR="$scratch/global-cache"
+
+for model_source in "$issue_dir"/*.keel.in; do
+    printf 'Deriving SQL row models from %s\n' "$model_source"
+    python3 x/sql/derive_sql_row.py "$model_source" "${model_source%.in}" --keelc "$keelc_bin"
+done
 
 printf 'Building x/sql with build.keel\n'
 "$keelc_bin" build x/sql -o "$scratch/libsql.a"
@@ -64,7 +70,6 @@ run_fixture x_mysql_protocol_demo
 run_fixture x_s3_demo
 run_fixture x_nats_amqp_demo
 
-issue_dir=tests/issues/002_sql_row
 issue_tests=0
 for fixture in "$issue_dir"/*.keel; do
     if ! grep -qE '^[[:space:]]*test[[:space:]]' "$fixture"; then

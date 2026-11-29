@@ -1,8 +1,13 @@
 # SQL row mapping
 
 Put model declarations in a file such as `models.keel.in`. Import
-`x.sql.{sql}` for field annotations. Run the generator from the project root
-and compile the resulting `.keel` file with the rest of the package.
+`x.sql.{sql}` for field annotations. This repository's `scripts/test.sh`
+uses Python 3 to generate the issue 002 models from their annotated sources
+in a scratch workspace, then compiles and tests those models in both modes.
+Edit the `.keel.in` source when changing a fixture model.
+
+For a consuming project, add this command to the build before invoking
+`keelc` on sources that import the generated module.
 
 ```sh
 python3 x/sql/derive_sql_row.py src/models.keel.in src/models.keel --keelc keelc
