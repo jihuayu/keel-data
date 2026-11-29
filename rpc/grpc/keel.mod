@@ -7,7 +7,10 @@
         "README.md",
         "status.keel",
         "frame.keel",
+        "hpack.keel",
+        "http2.keel",
         "metadata.keel",
+        "runtime.keel",
         "grpc.keel",
     ],
 }

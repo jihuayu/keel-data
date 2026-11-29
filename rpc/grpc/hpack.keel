@@ -1,0 +1,368 @@
+//! Minimal HPACK codec used by the gRPC HTTP/2 transport.
+//!
+//! Encoding deliberately uses static-table indices and literal
+//! representations without Huffman coding. Decoding also accepts dynamic-table
+//! insertions so standards-compliant peers can use incremental indexing.
+
+package rpc.grpc
+
+import metadata.{Metadata}
+
+import std.bytes.{ByteBuffer, Bytes}
+import std.collections.{Vec}
+import std.text.scan.{byte_slice}
+
+pub enum HpackError {
+    InvalidIndex,
+    InvalidInteger,
+    InvalidString,
+    UnsupportedHuffman,
+    HeaderTooLarge,
+    OutOfMemory,
+}
+
+fn hpack_static_entry(index: i64) -> Result[Metadata, HpackError] {
+    let name = match index {
+        1 => ":authority",
+        2 => ":method",
+        3 => ":method",
+        4 => ":path",
+        5 => ":path",
+        6 => ":scheme",
+        7 => ":scheme",
+        8 => ":status",
+        9 => ":status",
+        10 => ":status",
+        11 => ":status",
+        12 => ":status",
+        13 => ":status",
+        14 => ":status",
+        15 => "accept-charset",
+        16 => "accept-encoding",
+        17 => "accept-language",
+        18 => "accept-ranges",
+        19 => "accept",
+        20 => "access-control-allow-origin",
+        21 => "age",
+        22 => "allow",
+        23 => "authorization",
+        24 => "cache-control",
+        25 => "content-disposition",
+        26 => "content-encoding",
+        27 => "content-language",
+        28 => "content-length",
+        29 => "content-location",
+        30 => "content-range",
+        31 => "content-type",
+        32 => "cookie",
+        33 => "date",
+        34 => "etag",
+        35 => "expect",
+        36 => "expires",
+        37 => "from",
+        38 => "host",
+        39 => "if-match",
+        40 => "if-modified-since",
+        41 => "if-none-match",
+        42 => "if-range",
+        43 => "if-unmodified-since",
+        44 => "last-modified",
+        45 => "link",
+        46 => "location",
+        47 => "max-forwards",
+        48 => "proxy-authenticate",
+        49 => "proxy-authorization",
+        50 => "range",
+        51 => "referer",
+        52 => "refresh",
+        53 => "retry-after",
+        54 => "server",
+        55 => "set-cookie",
+        56 => "strict-transport-security",
+        57 => "transfer-encoding",
+        58 => "user-agent",
+        59 => "vary",
+        60 => "via",
+        61 => "www-authenticate",
+        _ => { return Err(HpackError.InvalidIndex) },
+    }
+    let value = match index {
+        2 => "GET",
+        3 => "POST",
+        4 => "/",
+        5 => "/index.html",
+        6 => "http",
+        7 => "https",
+        8 => "200",
+        9 => "204",
+        10 => "206",
+        11 => "304",
+        12 => "400",
+        13 => "404",
+        14 => "500",
+        16 => "gzip, deflate",
+        _ => "",
+    }
+    return Ok(Metadata { name: name, value: value })
+}
+
+fn hpack_static_name(index: i64) -> String {
+    let entry = hpack_static_entry(index) catch |_| { return "" }
+    return entry.name
+}
+
+fn hpack_exact_index(name: String, value: String) -> i64 {
+    let mut index = 1
+    while index <= 61 {
+        let entry = hpack_static_entry(index) catch |_| { return 0 }
+        if entry.name == name && entry.value == value { return index }
+        index += 1
+    }
+    return 0
+}
+
+fn hpack_name_index(name: String) -> i64 {
+    let mut index = 1
+    while index <= 61 {
+        if hpack_static_name(index) == name { return index }
+        index += 1
+    }
+    return 0
+}
+
+fn hpack_push(out: ByteBuffer, byte: u8) -> Result[void, HpackError] {
+    out.push_byte(byte) catch |_| { return Err(HpackError.OutOfMemory) }
+    return Ok(void)
+}
+
+fn hpack_integer(
+    out: ByteBuffer,
+    first: u8,
+    prefix_bits: i64,
+    value: i64,
+) -> Result[void, HpackError] {
+    let mask = (1 << prefix_bits) - 1
+    if value < mask {
+        try hpack_push(out, first | (value as u8))
+        return Ok(void)
+    }
+    try hpack_push(out, first | (mask as u8))
+    let mut remaining = value - mask
+    while remaining >= 128 {
+        try hpack_push(out, ((remaining & 127) | 128) as u8)
+        remaining >>= 7
+    }
+    try hpack_push(out, remaining as u8)
+    return Ok(void)
+}
+
+fn hpack_string(out: ByteBuffer, value: String) -> Result[void, HpackError] {
+    if value.len > 2147483647 { return Err(HpackError.HeaderTooLarge) }
+    try hpack_integer(out, 0, 7, value.len)
+    out.append_str(value) catch |_| { return Err(HpackError.OutOfMemory) }
+    return Ok(void)
+}
+
+pub fn hpack_encode(headers: Vec[Metadata], max_bytes: i64) -> Result[ByteBuffer, HpackError] {
+    let out = Bytes.owned_with_capacity(64) catch |_| { return Err(HpackError.OutOfMemory) }
+    let mut index = 0
+    while index < headers.len() {
+        let header = headers.index_get(index)
+        let exact = hpack_exact_index(header.name, header.value)
+        if exact > 0 {
+            try hpack_integer(out, 128, 7, exact)
+        } else {
+            let name_index = hpack_name_index(header.name)
+            if name_index > 0 {
+                try hpack_integer(out, 0, 4, name_index)
+            } else {
+                try hpack_push(out, 0)
+                try hpack_string(out, header.name)
+            }
+            try hpack_string(out, header.value)
+        }
+        if out.len() > max_bytes {
+            out.destroy()
+            return Err(HpackError.HeaderTooLarge)
+        }
+        index += 1
+    }
+    return Ok(out)
+}
+
+struct HpackCursor {
+    data: ByteBuffer,
+    position: i64,
+}
+
+impl HpackCursor {
+    fn read_byte(mut self) -> Result[u8, HpackError] {
+        if self.position >= self.data.len() { return Err(HpackError.InvalidString) }
+        let byte = self.data.at(self.position) orelse { return Err(HpackError.InvalidString) }
+        self.position += 1
+        return Ok(byte)
+    }
+
+    fn read_integer(mut self, first: u8, prefix_bits: i64) -> Result[i64, HpackError] {
+        let mask = (1 << prefix_bits) - 1
+        let mut value = (first as i64) & mask
+        if value < mask { return Ok(value) }
+        let mut shift = 0
+        while shift < 63 {
+            let byte = try self.read_byte()
+            value += ((byte & 127) as i64) << shift
+            if (byte & 128) == 0 { return Ok(value) }
+            shift += 7
+        }
+        return Err(HpackError.InvalidInteger)
+    }
+
+    fn read_string(mut self) -> Result[String, HpackError] {
+        let first = try self.read_byte()
+        let huffman = (first & 128) != 0
+        let size = try self.read_integer(first, 7)
+        if size < 0 || size > self.data.len() - self.position { return Err(HpackError.InvalidString) }
+        let raw = self.data.slice(self.position, self.position + size) catch |_| {
+            return Err(HpackError.OutOfMemory)
+        }
+        defer raw.destroy()
+        self.position += size
+        if huffman { return Err(HpackError.UnsupportedHuffman) }
+        let text = raw.to_str() catch |_| { return Err(HpackError.InvalidString) }
+        return Ok(text)
+    }
+}
+
+pub struct HpackState {
+    dynamic: Vec[Metadata],
+    size: i64,
+    max_size: i64,
+    allowed_size: i64,
+}
+
+impl HpackState {
+    pub fn create(max_size: i64) -> Result[HpackState, HpackError] {
+        if max_size < 0 || max_size > 65536 { return Err(HpackError.HeaderTooLarge) }
+        let dynamic = Vec[Metadata].create()
+        return Ok(HpackState { dynamic: dynamic, size: 0, max_size: max_size,
+            allowed_size: max_size,
+        })
+    }
+
+    fn evict(mut self) -> void {
+        while self.size > self.max_size && self.dynamic.len() > 0 {
+            let entry = self.dynamic.pop() orelse { return }
+            self.size -= entry.name.len + entry.value.len + 32
+        }
+    }
+
+    fn insert(mut self, name: String, value: String) -> void {
+        let cost = name.len + value.len + 32
+        if cost > self.max_size {
+            while self.dynamic.len() > 0 { let _ = self.dynamic.pop() }
+            self.size = 0
+            return
+        }
+        self.evict()
+        self.dynamic.push(Metadata { name: name, value: value })
+        let mut index = self.dynamic.len() - 1
+        while index > 0 {
+            let previous = self.dynamic.get(index - 1) orelse { break }
+            let _ = self.dynamic.set(index, previous)
+            index -= 1
+        }
+        let _ = self.dynamic.set(0, Metadata { name: name, value: value })
+        self.size += cost
+        self.evict()
+    }
+
+    fn resize(mut self, max_size: i64) -> Result[void, HpackError] {
+        if max_size < 0 || max_size > self.allowed_size { return Err(HpackError.HeaderTooLarge) }
+        self.max_size = max_size
+        self.evict()
+        return Ok(void)
+    }
+
+    fn lookup(self, index: i64) -> Result[Metadata, HpackError] {
+        if index <= 0 { return Err(HpackError.InvalidIndex) }
+        if index <= 61 { return hpack_static_entry(index) }
+        let dynamic_index = index - 62
+        if dynamic_index < 0 || dynamic_index >= self.dynamic.len() {
+            return Err(HpackError.InvalidIndex)
+        }
+        return Ok(self.dynamic.index_get(dynamic_index))
+    }
+
+    pub fn decode(
+        mut self,
+        block: ByteBuffer,
+        max_bytes: i64,
+    ) -> Result[Vec[Metadata], HpackError] {
+        if block.len() > max_bytes { return Err(HpackError.HeaderTooLarge) }
+        let headers = Vec[Metadata].create()
+        let mut cursor = HpackCursor { data: block, position: 0 }
+        let mut decoded_bytes = 0
+        while cursor.position < block.len() {
+            let first = cursor.read_byte() catch |error| {
+                headers.destroy()
+                return Err(error)
+            }
+            if (first & 128) != 0 {
+                let index = cursor.read_integer(first, 7) catch |error| {
+                    headers.destroy()
+                    return Err(error)
+                }
+                let entry = self.lookup(index) catch |error| {
+                    headers.destroy()
+                    return Err(error)
+                }
+                headers.push(entry)
+                decoded_bytes += entry.name.len + entry.value.len + 32
+            } else if (first & 32) != 0 {
+                let size = cursor.read_integer(first, 5) catch |error| {
+                    headers.destroy()
+                    return Err(error)
+                }
+                self.resize(size) catch |error| {
+                    headers.destroy()
+                    return Err(error)
+                }
+            } else {
+                let incremental = (first & 64) != 0
+                let prefix = if incremental { 6 } else { 4 }
+                let name_index = cursor.read_integer(first, prefix) catch |error| {
+                    headers.destroy()
+                    return Err(error)
+                }
+                let name = if name_index == 0 {
+                    cursor.read_string() catch |error| {
+                        headers.destroy()
+                        return Err(error)
+                    }
+                } else {
+                    let entry = self.lookup(name_index) catch |error| {
+                        headers.destroy()
+                        return Err(error)
+                    }
+                    entry.name
+                }
+                let value = cursor.read_string() catch |error| {
+                    headers.destroy()
+                    return Err(error)
+                }
+                decoded_bytes += name.len + value.len + 32
+                if incremental { self.insert(name, value) }
+                headers.push(Metadata { name: name, value: value })
+            }
+            if decoded_bytes > max_bytes {
+                headers.destroy()
+                return Err(HpackError.HeaderTooLarge)
+            }
+        }
+        return Ok(headers)
+    }
+
+    pub fn destroy(self) -> void {
+        self.dynamic.destroy()
+    }
+}
