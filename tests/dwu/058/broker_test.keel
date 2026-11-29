@@ -210,8 +210,13 @@ fn broker(mut listener: TcpListener, cert: String, key: String,
         require(false, "rejected certificate unexpectedly completed TLS")
         return Ok(void)
     }
-    errdefer tls.abort()
-    try broker_exchange(tls, mode)
+    match broker_exchange(tls, mode) {
+        Ok(_) => {},
+        Err(error) => {
+            tls.abort()
+            return Err(error)
+        },
+    }
     return Ok(void)
 }
 
