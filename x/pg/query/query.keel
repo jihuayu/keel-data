@@ -1,0 +1,5 @@
+//! PostgreSQL SQL construction in a caller-owned request arena.
+
+package x.pg.query
+
+import arena
