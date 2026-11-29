@@ -148,6 +148,10 @@ fn serve(mode: i64, port: Channel) -> Result[void, NetErr] {
         require(field(headers, "range") == "bytes=5-20", "EOF-clipped Range header")
         try respond(tcp, "206 Partial Content",
             "Content-Range: bytes 5-9/10\r\nETag: \"pin\"\r\n", "fghij")
+    } else if mode == 18 {
+        require(field(headers, "range") == "bytes=0-3", "contradictory 416 Range header")
+        try respond(tcp, "416 Range Not Satisfiable",
+            "Content-Range: bytes */10\r\nETag: \"pin\"\r\n", "")
     }
     return Ok(void)
 }
@@ -282,6 +286,20 @@ fn test_malformed_416(port: i64) -> Result[void, RangeError] {
     return Ok(void)
 }
 
+fn test_contradictory_416(port: i64) -> Result[void, RangeError] {
+    let client = try client_for(port)
+    let request = request_for(RangeSpec.Bounded(0, 3), 10)
+    match fetch_range(client, request, None) {
+        Ok(fetched) => {
+            fetched.destroy()
+            return Err(RangeError.Invalid("contradictory 416 accepted"))
+        },
+        Err(RangeError.Protocol(_)) => {},
+        Err(e) => { return Err(e) },
+    }
+    return Ok(void)
+}
+
 fn expect_mutation(port: i64, mode: i64) -> Result[void, RangeError] {
     let client = try client_for(port)
     let request = request_for(RangeSpec.Bounded(0, 3), 10)
@@ -380,8 +398,10 @@ fn run_case(manager: TaskMgr, mode: i64) -> Result[void, RangeError] {
         try test_chunked(ready)
     } else if mode == 15 {
         try test_open_ended(ready)
-    } else {
+    } else if mode == 17 {
         try test_eof_clipped(ready)
+    } else {
+        try test_contradictory_416(ready)
     }
     if !manager.join(monotonic_now_ns() + 5000000000) {
         return Err(RangeError.Invalid("join range fetch mock"))
@@ -392,7 +412,7 @@ fn run_case(manager: TaskMgr, mode: i64) -> Result[void, RangeError] {
 fn main() -> i64 {
     let manager = TaskMgr.isolated(1, 2)
     defer manager.destroy()
-    for mode in 0..18 {
+    for mode in 0..19 {
         run_case(manager, mode) catch |_| { return mode + 1 }
     }
     println("DWU 084 range fetch PASS")

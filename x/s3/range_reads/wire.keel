@@ -790,6 +790,10 @@ fn wire_validate_unsatisfiable(request: RangeRequest,
         body.destroy()
         return Err(RangeError.Mutation("object total length changed before 416 response"))
     }
+    if wire_request_overlaps(request.spec, parsed.total) {
+        body.destroy()
+        return Err(RangeError.Protocol("416 response contradicts the requested range"))
+    }
     let response_etag = wire_header_value(headers, "etag") orelse ""
     if request.etag != "" && response_etag != "" && response_etag != request.etag {
         body.destroy()
@@ -797,6 +801,17 @@ fn wire_validate_unsatisfiable(request: RangeRequest,
     }
     body.destroy()
     return Err(RangeError.Unsatisfiable(parsed.total))
+}
+
+fn wire_request_overlaps(spec: RangeSpec, total: i64) -> bool {
+    if total <= 0 {
+        return false
+    }
+    return match spec {
+        RangeSpec.Bounded(start, _) => start < total,
+        RangeSpec.OpenEnded(start) => start < total,
+        RangeSpec.Suffix(_) => true,
+    }
 }
 
 fn wire_bytes(capacity: i64) -> Result[ByteBuffer, RangeError] {
