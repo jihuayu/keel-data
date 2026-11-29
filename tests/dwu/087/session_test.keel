@@ -23,6 +23,7 @@ const STALL_DECLARE: i64 = 7
 const STALL_CLOSE: i64 = 8
 const STALL_CLIENT_DECLARE: i64 = 9
 const STALL_CLIENT_CLOSE: i64 = 10
+const DESTROY_SESSION: i64 = 11
 
 const HEARTBEAT: String = "08000000000000ce"
 const CHANNEL_CLOSE: String = "0100070000000b0014002800c80000000000ce"
@@ -188,6 +189,18 @@ fn broker_stall(stream: TlsStream, closing: bool) -> void {
     stream.abort()
 }
 
+fn broker_destroy(stream: TlsStream) -> void {
+    match stream.recv_owned_bytes(1) {
+        Ok(data) => {
+            defer data.destroy()
+            assert_msg(data.is_empty(), "destroyed client closed its TLS stream")
+        },
+        Err(TlsErr.IoFailed) => {},
+        Err(_) => { fail[void]("destroyed client closed with an unexpected TLS error") },
+    }
+    stream.abort()
+}
+
 fn stall_client(mode: i64, ready: Channel) -> void {
     let mut session = dial_with_timeout(ready, 500)
     defer session.destroy()
@@ -229,10 +242,12 @@ fn keel_vthread_entry(mode: i64, arg: i64) -> void {
         return fail[void]("accept AMQPS connection")
     }
     broker_handshake(stream)
-    broker_open_channel(stream)
+    if mode != DESTROY_SESSION { broker_open_channel(stream) }
     if mode == ADMIN {
         broker_admin(stream)
         stream.close() catch |_| { fail[void]("broker TLS shutdown") }
+    } else if mode == DESTROY_SESSION {
+        broker_destroy(stream)
     } else if mode == STALL_DECLARE || mode == STALL_CLOSE {
         broker_stall(stream, mode == STALL_CLOSE)
     } else {
@@ -421,6 +436,16 @@ fn exercise_stall_without_task(mgr: TaskMgr, ready: Channel, mode: i64) -> void 
     assert_msg(broker.join() == 0, "stalled broker observed synchronous client cleanup")
 }
 
+fn exercise_double_destroy(mgr: TaskMgr, ready: Channel) -> void {
+    let broker = launch(mgr, ready, DESTROY_SESSION)
+    defer broker.destroy()
+    let session = dial(ready)
+    let alias = session
+    session.destroy()
+    alias.destroy()
+    assert_msg(broker.join() == 0, "broker observed the first destroy")
+}
+
 fn main() -> i64 {
     assert_msg(backend_available(), "OpenSSL 3 backend available for the mock broker")
     let ready = Channel.create(1)
@@ -432,6 +457,7 @@ fn main() -> i64 {
     exercise_stall(mgr, ready, STALL_CLOSE)
     exercise_stall_without_task(mgr, ready, STALL_DECLARE)
     exercise_stall_without_task(mgr, ready, STALL_CLOSE)
+    exercise_double_destroy(mgr, ready)
     for mode in MALFORMED_OK..(DISCONNECT + 1) { exercise_failure(mgr, ready, mode) }
     println("AMQP exchange session PASS")
     return 0

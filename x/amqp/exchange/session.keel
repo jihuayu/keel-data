@@ -3,6 +3,7 @@
 package x.amqp.exchange
 
 import std.bytes.{ByteBuffer}
+import std.mem.{UnsafeCell}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns, with_cancel_shield, worker_index}
 import std.tls.{TlsErr}
 import x.amqp.tls.{AmqpTlsConfig, AmqpTlsError, AmqpTlsFrame, AmqpTlsSession}
@@ -47,6 +48,7 @@ impl[T] ExchangeSlot[T] {
 // the session and leave the caller's channel state stale.
 pub struct ExchangeSession {
     state: ByteBuffer,
+    destroyed: UnsafeCell[bool],
     operation_timeout_ms: i64,
 }
 
@@ -68,7 +70,9 @@ impl ExchangeSession {
             return Err(e)
         }
         exchange_state_store(state, ExchangeSessionState { tls: tls, channel: None })
-        return Ok(ExchangeSession { state: state, operation_timeout_ms: timeout_ms })
+        return Ok(ExchangeSession {
+            state: state, destroyed: UnsafeCell[bool].create(false), operation_timeout_ms: timeout_ms,
+        })
     }
 
     pub fn is_open(self) -> bool {
@@ -114,6 +118,8 @@ impl ExchangeSession {
     }
 
     pub fn destroy(self) -> void {
+        if self.destroyed.get() { return }
+        self.destroyed.set(true)
         let mut state = exchange_state_load(self.state)
         state.destroy()
         self.state.destroy()
