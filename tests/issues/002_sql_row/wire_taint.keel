@@ -178,6 +178,8 @@ test "pool discards a canceled partial exchange and keeps a synchronized exchang
         }
     }) catch |_| { assert_msg(false, "spawn synchronized query") }
     let _joined = ready.join()
+    pool.with_conn[void](replacement, |conn| { assert_eq(conn.serial, 2) })
+        catch |_| { assert_msg(false, "use a void lease callback") }
     pool.release(replacement) catch |_| { assert_msg(false, "release synchronized lease") }
     assert_eq(opened.get(), 2)
     assert_eq(closed.get(), 1)

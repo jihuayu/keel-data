@@ -375,22 +375,22 @@ impl[C, E] SqlConnPool[C, E] {
 // The lease cannot be released, discarded, or used concurrently during the call.
 pub fn sql_pool_with_conn[C, E, R](pool: SqlConnPool[C, E], lease: Pooled[C, E],
                                   use_conn: fn(C) -> R) -> Result[R, PoolErr[E]] {
-    return sql_pool_with_wire[C, E, R](pool, lease, |conn: C| {
-        let value = use_conn(conn)
-        return if is_canceled() { SqlWireResult[R].Incomplete(move value) } else { SqlWireResult[R].Synchronized(move value) }
-    })
+    let state = try pool.enter()
+    defer state.leave()
+    let conn = try state.checkout_wire(lease)
+    defer state.checkin(lease.slot_index)
+    // Keep the enclosing Result so R can be void.
+    let result: Result[R, PoolErr[E]] = Ok(use_conn(conn))
+    if !is_canceled() { state.set_wire(lease.slot_index, false) }
+    return move result
 }
 
 fn sql_pool_with_wire[C, E, R](pool: SqlConnPool[C, E], lease: Pooled[C, E],
                               exchange: fn(C) -> SqlWireResult[R]) -> Result[R, PoolErr[E]] {
     let state = try pool.enter()
     defer state.leave()
-    let slot = try state.checkout(lease)
+    let conn = try state.checkout_wire(lease)
     defer state.checkin(lease.slot_index)
-    if slot.in_flight_wire { return Err(PoolErr[E].InvalidLease) }
-    if is_canceled() { return Err(PoolErr[E].Canceled) }
-    let conn = slot.conn orelse { return Err(PoolErr[E].InvalidLease) }
-    state.set_wire(lease.slot_index, true)
     match exchange(conn) {
         SqlWireResult.Synchronized(value) => {
             state.set_wire(lease.slot_index, false)

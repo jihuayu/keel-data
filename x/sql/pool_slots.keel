@@ -98,6 +98,20 @@ impl[C, E] SqlPoolState[C, E] {
         return Ok(slot)
     }
 
+    fn checkout_wire(self, lease: Pooled[C, E]) -> Result[C, PoolErr[E]] {
+        let slot = try self.checkout(lease)
+        if slot.in_flight_wire || is_canceled() {
+            self.checkin(lease.slot_index)
+            return Err(if slot.in_flight_wire { PoolErr[E].InvalidLease } else { PoolErr[E].Canceled })
+        }
+        let conn = slot.conn orelse {
+            self.checkin(lease.slot_index)
+            return Err(PoolErr[E].InvalidLease)
+        }
+        self.set_wire(lease.slot_index, true)
+        return Ok(conn)
+    }
+
     fn checkin(self, index: i64) -> void {
         self.lock()
         defer self.unlock()
