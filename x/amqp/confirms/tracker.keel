@@ -48,12 +48,17 @@ struct ConfirmEntry {
     mandatory: bool,
     outcome: Option[ConfirmOutcome],
     returned: Option[ReturnedPublish],
+    owned_return: Option[OwnedReturn],
 }
 
 impl ConfirmEntry {
     fn confirmation(self) -> Option[PublishConfirmation] {
         let outcome = self.outcome orelse { return None }
-        return Some(PublishConfirmation { seqno: self.seqno, outcome: outcome, returned: self.returned })
+        let returned = match self.owned_return {
+            Some(value) => Some(value.materialize()),
+            None => self.returned,
+        }
+        return Some(PublishConfirmation { seqno: self.seqno, outcome: outcome, returned: returned })
     }
 }
 
@@ -82,7 +87,12 @@ impl ConfirmTracker {
         })
     }
 
-    pub fn destroy(self) -> void { self.entries.destroy() }
+    pub fn destroy(self) -> void {
+        for index in 0..self.entries.len() {
+            if let Some(returned) = self.entries.iter_get(index).owned_return { returned.destroy() }
+        }
+        self.entries.destroy()
+    }
     pub fn next_publish_seqno(self) -> u64 { return self.next_seqno }
     pub fn inflight(self) -> i64 { return self.pending }
 
@@ -105,7 +115,7 @@ impl ConfirmTracker {
             return Err(ConfirmError.OutOfMemory)
         }
         self.entries.push(ConfirmEntry {
-            seqno: seqno, mandatory: mandatory, outcome: None, returned: None,
+            seqno: seqno, mandatory: mandatory, outcome: None, returned: None, owned_return: None,
         })
         self.next_seqno += 1
         self.pending += 1
@@ -157,8 +167,25 @@ impl ConfirmTracker {
     pub fn record_return(self, seqno: u64, returned: ReturnedPublish) -> bool {
         let index = self.index_of(seqno) orelse { return false }
         let mut entry = self.entries.iter_get(index)
-        if !entry.mandatory || entry.outcome != None || entry.returned != None { return false }
+        if !entry.mandatory || entry.outcome != None || entry.returned != None || entry.owned_return != None {
+            return false
+        }
         entry.returned = Some(returned)
+        self.entries.set(index, entry)
+        return true
+    }
+
+    fn record_owned_return(self, seqno: u64, returned: OwnedReturn) -> bool {
+        let index = self.index_of(seqno) orelse {
+            returned.destroy()
+            return false
+        }
+        let mut entry = self.entries.iter_get(index)
+        if !entry.mandatory || entry.outcome != None || entry.returned != None || entry.owned_return != None {
+            returned.destroy()
+            return false
+        }
+        entry.owned_return = Some(returned)
         self.entries.set(index, entry)
         return true
     }
@@ -197,14 +224,18 @@ impl ConfirmTracker {
         let results = Vec[PublishConfirmation].try_owned_with_capacity(self.entries.len()) orelse {
             return Err(ConfirmError.OutOfMemory)
         }
-        for index in 0..self.entries.len() {
-            let result = self.entries.iter_get(index).confirmation() orelse {
+        let count = self.entries.len()
+        for _index in 0..count {
+            let entry = self.entries.remove(0) orelse {
+                results.destroy()
+                return Err(ConfirmError.Protocol("publisher confirms still pending"))
+            }
+            let result = entry.confirmation() orelse {
                 results.destroy()
                 return Err(ConfirmError.Protocol("publisher confirms still pending"))
             }
             results.push(result)
         }
-        self.entries.clear()
         return Ok(results)
     }
 }

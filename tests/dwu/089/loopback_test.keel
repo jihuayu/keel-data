@@ -5,6 +5,7 @@ import x.amqp.tls.{AmqpTlsConfig, AmqpTlsError, AmqpTlsSession}
 import std.bytes.{ByteBuffer, Bytes}
 import std.encoding.{hex_decode}
 import std.fmt.{fmt_i64}
+import std.mem.{ArenaMgr}
 import std.net.{TcpListener}
 import std.sync.{Channel}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
@@ -19,6 +20,7 @@ const DISCONNECT: i64 = 5
 const RESET: i64 = 6
 const BAD_RETURN: i64 = 7
 const CONNECTION_CLOSE: i64 = 8
+const OWNED_RETURN: i64 = 9
 const HEARTBEAT: String = "08000000000000ce"
 const ACK_ONE: String = "0100070000000d003c0050000000000000000100ce"
 const RETURN: String = "01000700000014003c00320138084e4f5f524f55544500036b6579ce"
@@ -175,6 +177,14 @@ fn broker_fault(stream: TlsStream, mode: i64) -> void {
     stream.abort()
 }
 
+fn broker_owned_return(stream: TlsStream) -> void {
+    let header = "02000700000010003c0000000000000000000200800131ce"
+    let body = "030007000000027879ce"
+    expect_mandatory(stream, header, body)
+    send_hex(stream, RETURN ++ header ++ body ++ ACK_ONE)
+    broker_close(stream)
+}
+
 fn keel_vthread_entry(mode: i64, arg: i64) -> void {
     let ready = Channel.from_task_arg(arg) orelse { return fail[void]("borrow broker port channel") }
     let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| { return fail[void]("bind local broker") }
@@ -202,6 +212,8 @@ fn keel_vthread_entry(mode: i64, arg: i64) -> void {
         expect_publish(stream)
         send_hex(stream, ACK_ONE)
         broker_close(stream)
+    } else if mode == OWNED_RETURN {
+        broker_owned_return(stream)
     } else { broker_fault(stream, mode) }
 }
 
@@ -320,6 +332,33 @@ fn test_timeout(mgr: TaskMgr, ready: Channel) -> void {
     assert_msg(scope.join() == 0, "broker observed timeout closure")
 }
 
+fn test_owned_return(mgr: TaskMgr, ready: Channel) -> void {
+    let scope = launch(mgr, ready, OWNED_RETURN)
+    defer scope.destroy()
+    let mut channel = open_channel(ready, 2, false)
+    defer channel.destroy()
+    let body = from_hex("7879")
+    defer body.destroy()
+    let seqno = sequence(channel.publish("", "key", body, "", true))
+
+    // The return method must not retain text in the caller's temporary arena.
+    let arena = ArenaMgr.create(4096)
+    with (mem: arena) {
+        channel.poll(deadline()) catch |_| { return fail[void]("poll Basic.Return in temporary arena") }
+    }
+    arena.destroy()
+
+    // Consume the content header, body and settlement after the arena is gone.
+    for _index in 0..3 {
+        channel.poll(deadline()) catch |_| { return fail[void]("poll Basic.Return content after arena teardown") }
+    }
+    let result = confirmation(channel.wait_for_seqno(seqno, deadline()))
+    assert_msg(result.seqno == seqno && result.outcome == ConfirmOutcome.Ack && result.returned == returned(2),
+        "return metadata survives the temporary arena")
+    channel.close() catch |_| { return fail[void]("close owned-return connection") }
+    assert_msg(scope.join() == 0, "broker completed owned-return exchange")
+}
+
 fn test_failure(mgr: TaskMgr, ready: Channel, mode: i64, expected: ConfirmError) -> void {
     let scope = launch(mgr, ready, mode)
     defer scope.destroy()
@@ -352,6 +391,7 @@ fn main() -> void {
     defer ready.destroy()
     test_ack(mgr, ready)
     test_batch(mgr, ready)
+    test_owned_return(mgr, ready)
     test_timeout(mgr, ready)
     test_failure(mgr, ready, CHANNEL_CLOSE, ConfirmError.Transport(AmqpTlsError.Broker(7, 404, "NOT_FOUND", 60, 40)))
     test_failure(mgr, ready, CONNECTION_CLOSE, ConfirmError.Transport(AmqpTlsError.Broker(0, 320, "SHUTDOWN", 0, 0)))

@@ -7,6 +7,9 @@ import std.fmt.{fmt_u64}
 import std.text.scan.{byte_at, byte_len}
 import x.amqp.tls.{AmqpTlsError, AmqpTlsFrame}
 
+extern "c" fn keel_bytes_valid_text(handle: i64) -> i32
+extern "c" fn keel_bytes_borrow_cstr(handle: i64, start: i64) -> String
+
 fn confirm_buffer(capacity: i64) -> Result[ByteBuffer, ConfirmError] {
     return Ok(Bytes.owned_with_capacity(capacity) catch |e| { return Err(ConfirmError.Bytes(e)) })
 }
@@ -86,6 +89,23 @@ impl ConfirmFields {
         return Ok(data.to_str() catch |e| { return Err(ConfirmError.Bytes(e)) })
     }
 
+    // Copy one short string into caller-owned storage so it survives the
+    // active arena. The returned String borrows storage until materialized.
+    fn owned_string(mut self, storage: ByteBuffer) -> Result[String, ConfirmError] {
+        let size = (try self.number(1)) as i64
+        let start = self.pos
+        try self.skip(size)
+        let data = self.data.slice_owned(start, self.pos) catch |e| { return Err(ConfirmError.Bytes(e)) }
+        defer data.destroy()
+        if unsafe { keel_bytes_valid_text(data.runtime_handle()) } == 0 {
+            return Err(ConfirmError.Protocol("invalid AMQP text field"))
+        }
+        let offset = storage.len()
+        storage.append_bytes(data) catch |e| { return Err(ConfirmError.Bytes(e)) }
+        storage.push_byte(0) catch |e| { return Err(ConfirmError.Bytes(e)) }
+        return Ok(unsafe { keel_bytes_borrow_cstr(storage.runtime_handle(), offset) })
+    }
+
     fn skip_string(mut self, width: i64) -> Result[void, ConfirmError] {
         let size = (try self.number(width)) as i64
         return self.skip(size)
@@ -112,25 +132,73 @@ fn return_seqno(message_id: String) -> Result[u64, ConfirmError] {
     return Ok(value)
 }
 
+// Return metadata retained across polls. Text views point into storage, which
+// is destroyed only after materialize copies them into the caller's scope.
+struct OwnedReturn {
+    storage: ByteBuffer,
+    reply_code: u16,
+    reply_text: String,
+    exchange: String,
+    routing_key: String,
+    body_size: u64,
+}
+
+impl OwnedReturn {
+    fn parse(frame: AmqpTlsFrame) -> Result[OwnedReturn, ConfirmError] {
+        let storage = try confirm_buffer(32)
+        let mut fields = ConfirmFields { data: frame.payload, pos: 4 }
+        let code = (try fields.number(2)) as u16
+        let message = fields.owned_string(storage) catch |e| {
+            storage.destroy()
+            return Err(e)
+        }
+        let exchange = fields.owned_string(storage) catch |e| {
+            storage.destroy()
+            return Err(e)
+        }
+        let routing_key = fields.owned_string(storage) catch |e| {
+            storage.destroy()
+            return Err(e)
+        }
+        fields.done() catch |e| {
+            storage.destroy()
+            return Err(e)
+        }
+        return Ok(OwnedReturn {
+            storage: storage, reply_code: code, reply_text: message, exchange: exchange,
+            routing_key: routing_key, body_size: 0,
+        })
+    }
+
+    fn destroy(self) -> void {
+        let storage = self.storage
+        storage.destroy()
+    }
+
+    fn materialize(self) -> ReturnedPublish {
+        let reply_text = self.reply_text ++ ""
+        let exchange = self.exchange ++ ""
+        let routing_key = self.routing_key ++ ""
+        let body_size = self.body_size
+        let storage = self.storage
+        storage.destroy()
+        return ReturnedPublish {
+            reply_code: self.reply_code, reply_text: reply_text, exchange: exchange,
+            routing_key: routing_key, body_size: body_size,
+        }
+    }
+}
+
 struct PendingReturn {
-    metadata: ReturnedPublish,
+    metadata: OwnedReturn,
     seqno: u64,
     remaining: Option[u64],
 }
 
 impl PendingReturn {
     fn parse(frame: AmqpTlsFrame) -> Result[PendingReturn, ConfirmError] {
-        let mut fields = ConfirmFields { data: frame.payload, pos: 4 }
-        let code = (try fields.number(2)) as u16
-        let message = try fields.string()
-        let exchange = try fields.string()
-        let routing_key = try fields.string()
-        try fields.done()
         return Ok(PendingReturn {
-            metadata: ReturnedPublish {
-                reply_code: code, reply_text: message, exchange: exchange, routing_key: routing_key, body_size: 0,
-            },
-            seqno: 0, remaining: None,
+            metadata: try OwnedReturn.parse(frame), seqno: 0, remaining: None,
         })
     }
 

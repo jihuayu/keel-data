@@ -215,7 +215,7 @@ impl AmqpConfirmChannel {
         if let Some(mut returning) = self.returning {
             let remaining = try returning.content(frame)
             if remaining == 0 {
-                if !self.tracker.record_return(returning.seqno, returning.metadata) {
+                if !self.tracker.record_owned_return(returning.seqno, returning.metadata) {
                     return Err(ConfirmError.Protocol("Basic.Return has no matching mandatory publish"))
                 }
                 self.returning = None
