@@ -35,6 +35,8 @@ fn test_window() -> void {
     assert_msg(state.settle(2, false, false) == 0, "duplicate Nack is ignored")
     assert_msg(state.settle(2, true, false) == 1, "bulk settlement covers older pending tags")
     assert_msg(reserved(state.reserve(false)) == 4, "bulk settlement releases a slot")
+    assert_msg(state.inflight() == 2 && state.reserve(false) == Err(ConfirmError.ResultsFull),
+        "a full result buffer can be drained before waiting for another settlement")
     assert_msg(state.settle(5, true, true) == 0 && state.settle(0, false, true) == 0, "invalid tags are ignored")
     assert_msg(state.settle(0, true, true) == 2 && state.inflight() == 0, "zero bulk tag settles all")
     assert_msg(state.reserve(false) == Err(ConfirmError.ResultsFull), "unread result storage is bounded")

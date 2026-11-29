@@ -89,8 +89,9 @@ impl ConfirmTracker {
     pub fn check_capacity(self) -> Result[void, ConfirmError] {
         if let Some(error) = self.failure { return Err(error) }
         if self.next_seqno == 18446744073709551615 { return Err(ConfirmError.SequenceExhausted) }
-        if self.pending == self.window { return Err(ConfirmError.WindowFull) }
+        // At least one completed result can be drained when storage is full.
         if self.entries.len() == self.window * 2 { return Err(ConfirmError.ResultsFull) }
+        if self.pending == self.window { return Err(ConfirmError.WindowFull) }
         return Ok(void)
     }
 
