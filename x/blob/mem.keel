@@ -1,0 +1,259 @@
+//! Deterministic in-memory blob storage with atomic conditional publication.
+
+package x.blob
+
+import operator
+
+import std.bytes.{Bytes}
+import std.collections.{HashMap, Vec}
+import std.mem.{__alloc_state, __free_state}
+import std.sync.{CoMutex}
+import std.text.{starts_with}
+
+struct MemObject {
+    data: Bytes,
+    etag: String,
+    content_type: String,
+}
+
+struct MemState {
+    gate: CoMutex,
+    objects: HashMap[String, MemObject],
+}
+
+fn mem_state(address: i64) -> MemState {
+    return unsafe { ptr_load[MemState](address, 0) }
+}
+
+fn mem_store(address: i64, state: MemState) -> void {
+    unsafe { ptr_store[MemState](address, 0, state) }
+}
+
+fn mem_capability() -> BlobCapability {
+    return BlobCapability.full(1)
+}
+
+fn mem_put(self: MemBlob, key: String, data: Bytes, opts: PutOpts) -> Result[String, BlobErr] {
+    if !blob_valid_key(key) { return Err(BlobErr.PermissionDenied) }
+    let copy = try blob_copy_bytes(data)
+    let etag = blob_etag(data)
+    let content_type = blob_copy_text(opts.content_type)
+    let object = MemObject { data: copy, etag: etag, content_type: content_type }
+    let state = mem_state(self.state)
+    state.gate.lock()
+    defer state.gate.unlock()
+    let current = state.objects.get(key)
+    if opts.if_none_match_star && current != None {
+        object.data.destroy()
+        return Err(BlobErr.PreconditionFailed)
+    }
+    if let Some(expected) = opts.if_match_etag {
+        match current {
+            Some(existing) => {
+                if existing.etag != expected {
+                    object.data.destroy()
+                    return Err(BlobErr.PreconditionFailed)
+                }
+            },
+            None => {
+                object.data.destroy()
+                return Err(BlobErr.PreconditionFailed)
+            },
+        }
+    }
+    let previous = state.objects.insert(blob_copy_text(key), object)
+    if let Some(old) = previous { old.data.destroy() }
+    return Ok(etag)
+}
+
+fn mem_read_range_into(self: MemBlob, key: String, offset: i64,
+                       dst: []mut u8) -> Result[usize, BlobErr] {
+    if !blob_valid_key(key) { return Err(BlobErr.PermissionDenied) }
+    if offset < 0 { return Err(BlobErr.Corrupt) }
+    let state = mem_state(self.state)
+    state.gate.lock()
+    defer state.gate.unlock()
+    let object = state.objects.get(key) orelse { return Err(BlobErr.NotFound) }
+    if dst.len == 0 || offset >= object.data.len() { return Ok(0) }
+    let available = object.data.len() - offset
+    let count = if dst.len < available { dst.len } else { available }
+    let mut i = 0
+    while i < count {
+        dst[i] = object.data.at(offset + i) orelse { return Err(BlobErr.Corrupt) }
+        i += 1
+    }
+    return Ok(count as usize)
+}
+
+fn mem_read_range(self: MemBlob, key: String, offset: i64,
+                  max_bytes: i64) -> Result[Bytes, BlobErr] {
+    if !blob_valid_key(key) { return Err(BlobErr.PermissionDenied) }
+    if offset < 0 || max_bytes < 0 { return Err(BlobErr.Corrupt) }
+    let state = mem_state(self.state)
+    state.gate.lock()
+    defer state.gate.unlock()
+    let object = state.objects.get(key) orelse { return Err(BlobErr.NotFound) }
+    return blob_bytes_read_range(object.data, offset, max_bytes)
+}
+
+fn mem_stat(self: MemBlob, key: String) -> Result[BlobStat, BlobErr] {
+    if !blob_valid_key(key) { return Err(BlobErr.PermissionDenied) }
+    let state = mem_state(self.state)
+    state.gate.lock()
+    defer state.gate.unlock()
+    let object = state.objects.get(key) orelse { return Err(BlobErr.NotFound) }
+    return Ok(BlobStat {
+        key: blob_copy_text(key), size: object.data.len(),
+        etag: blob_copy_text(object.etag), content_type: blob_copy_text(object.content_type),
+    })
+}
+
+fn mem_read(self: MemBlob, key: String, max_bytes: i64) -> Result[Bytes, BlobErr] {
+    if max_bytes < 0 { return Err(BlobErr.Corrupt) }
+    let info = try mem_stat(self, key)
+    if info.size > max_bytes { return Err(BlobErr.Corrupt) }
+    return mem_read_range(self, key, 0, info.size)
+}
+
+fn mem_get_reader(self: MemBlob, key: String, max_bytes: i64) -> Result[BlobReader, BlobErr] {
+    let info = try mem_stat(self, key)
+    let data = try mem_read(self, key, max_bytes)
+    return Ok(blob_reader(data, info.key, info.etag))
+}
+
+fn mem_open_writer(self: MemBlob, key: String, content_type: String,
+                   opts: PutOpts) -> Result[MultipartWriter, BlobErr] {
+    return blob_multipart_writer(self, key, content_type, opts, mem_capability().min_part_bytes)
+}
+
+fn mem_delete(self: MemBlob, key: String) -> Result[void, BlobErr] {
+    if !blob_valid_key(key) { return Err(BlobErr.PermissionDenied) }
+    let state = mem_state(self.state)
+    state.gate.lock()
+    defer state.gate.unlock()
+    if let Some(removed) = state.objects.remove(key) { removed.data.destroy() }
+    return Ok(void)
+}
+
+fn mem_list_prefix(self: MemBlob, prefix: String) -> Result[Vec[BlobEntry], BlobErr] {
+    let state = mem_state(self.state)
+    state.gate.lock()
+    defer state.gate.unlock()
+    let entries = Vec[BlobEntry].create()
+    let mut i = 0
+    while i < state.objects.len() {
+        let item = state.objects.iter_get(i)
+        if starts_with(item.key, prefix) {
+            entries.push(BlobEntry {
+                key: blob_copy_text(item.key), size: item.value.data.len(),
+                etag: blob_copy_text(item.value.etag),
+            })
+        }
+        i += 1
+    }
+    blob_sort_entries(entries)
+    return Ok(entries)
+}
+
+// Copies share one state. Register one destroy call after the last use.
+pub struct MemBlob {
+    state: i64,
+}
+
+impl MemBlob {
+    pub fn create() -> MemBlob {
+        let address = __alloc_state(sizeof[MemState]())
+        assert_msg(address != 0, "cannot allocate MemBlob state")
+        let state = MemState { gate: CoMutex.create(), objects: HashMap[String, MemObject].create() }
+        mem_store(address, state)
+        return MemBlob { state: address }
+    }
+
+    pub fn new() -> MemBlob { return MemBlob.create() }
+
+    pub fn capability(self) -> BlobCapability { return mem_capability() }
+
+    pub fn object_count(self) -> i64 {
+        let state = mem_state(self.state)
+        state.gate.lock()
+        defer state.gate.unlock()
+        return state.objects.len()
+    }
+
+    pub fn destroy(self) -> void {
+        let state = mem_state(self.state)
+        let gate = state.gate
+        let objects = state.objects
+        gate.lock()
+        let mut i = 0
+        while i < objects.len() {
+            let item = objects.iter_get(i)
+            item.value.data.destroy()
+            i += 1
+        }
+        objects.destroy()
+        gate.unlock()
+        gate.destroy()
+        __free_state(self.state)
+    }
+}
+
+impl BlobOperator for MemBlob {
+    pub fn capability(self) -> BlobCapability { return mem_capability() }
+
+    pub fn read_range_into(self, key: String, offset: i64,
+                           dst: []mut u8) -> Result[usize, BlobErr] {
+        return mem_read_range_into(self, key, offset, dst)
+    }
+
+    pub fn read_range(self, key: String, offset: i64, max_bytes: i64) -> Result[Bytes, BlobErr] {
+        return mem_read_range(self, key, offset, max_bytes)
+    }
+
+    pub fn stat(self, key: String) -> Result[BlobStat, BlobErr] {
+        return mem_stat(self, key)
+    }
+
+    pub fn get_reader(self, key: String) -> Result[BlobReader, BlobErr] {
+        return mem_get_reader(self, key, 9223372036854775807)
+    }
+
+    pub fn get_reader_bounded(self, key: String, max_bytes: i64) -> Result[BlobReader, BlobErr] {
+        return mem_get_reader(self, key, max_bytes)
+    }
+
+    pub fn read(self, key: String, max_bytes: i64) -> Result[Bytes, BlobErr] {
+        return mem_read(self, key, max_bytes)
+    }
+
+    pub fn put(self, key: String, data: Bytes) -> Result[String, BlobErr] {
+        return mem_put(self, key, data, PutOpts.plain())
+    }
+
+    pub fn put_with(self, key: String, data: Bytes, opts: PutOpts) -> Result[String, BlobErr] {
+        return mem_put(self, key, data, opts)
+    }
+
+    pub fn open_multipart_writer(self, key: String,
+                                 content_type: String) -> Result[MultipartWriter, BlobErr] {
+        return mem_open_writer(self, key, content_type, PutOpts.create(content_type, false, None))
+    }
+
+    pub fn open_multipart_writer_with(self, key: String, content_type: String,
+                                      opts: PutOpts) -> Result[MultipartWriter, BlobErr] {
+        return mem_open_writer(self, key, content_type, opts)
+    }
+
+    pub fn delete(self, key: String) -> Result[void, BlobErr] {
+        return mem_delete(self, key)
+    }
+
+    pub fn list_prefix(self, prefix: String) -> Result[Vec[BlobEntry], BlobErr] {
+        return mem_list_prefix(self, prefix)
+    }
+
+    pub fn presign(self, key: String, ttl_seconds: i64) -> Result[String, BlobErr] {
+        if !blob_valid_key(key) || ttl_seconds < 0 { return Err(BlobErr.UnsupportedCapability) }
+        return Err(BlobErr.UnsupportedCapability)
+    }
+}
