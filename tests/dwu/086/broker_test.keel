@@ -345,6 +345,10 @@ fn mode_url_auth(stream: TcpStream, prefix: String) -> Result[void, NetErr] {
     defer publish.destroy()
     expect_inbox(publish, prefix, 1, "URL auth inbox")
     try mock_send_ack(stream, publish.inbox, "{\"stream\":\"EVENTS\",\"seq\":501}")
+    let sync = try mock_publish(stream)
+    defer sync.destroy()
+    expect_inbox(sync, prefix, 2, "URL auth sync inbox")
+    try mock_send_ack(stream, sync.inbox, "{\"stream\":\"EVENTS\",\"seq\":502}")
     return mock_eof(stream, "URL auth client closed")
 }
 
@@ -628,6 +632,10 @@ fn url_auth_client(port: i64) -> Result[void, PubAckError] {
     let token = try client.publish("events.auth", data, PublishOptions.create())
     let ack = try client.wait_for(token, deadline_ms(5000))
     require(ack.stream == "EVENTS" && ack.seq == 501, "URL credentials publish")
+    let sync = try client.publish_sync("events.auth", data, PublishOptions.create(),
+        deadline_ms(5000),
+    )
+    require(sync.stream == "EVENTS" && sync.seq == 502, "synchronous publish acknowledgement")
     client.close()
     return Ok(void)
 }
