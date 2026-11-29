@@ -129,7 +129,11 @@ fn broker_channel_reject(stream: TlsStream) -> void {
     expect_bytes(stream, NOWAIT_BIND, "second asynchronous Queue.Bind")
     send_hex(stream, REJECT_BIND)
     expect_bytes(stream, CHANNEL_CLOSE, "client close can be in flight before broker close is read")
+    send_hex(stream, CHANNEL_CLOSE_OK)
     expect_bytes(stream, CHANNEL_CLOSE_OK, "client acknowledged queued close during shutdown")
+    broker_channel_open(stream)
+    expect_bytes(stream, CHANNEL_CLOSE, "clean close after reopening the binding channel")
+    send_hex(stream, CHANNEL_CLOSE_OK)
     broker_connection_close(stream)
 }
 
@@ -256,7 +260,11 @@ fn exercise_channel_reject(mut client: BindingClient, headers: FieldTable, empty
     try client.channel_open()
     try client.queue_bind("queue", "headers", "", false, headers)
     try client.queue_bind("queue", "events", "jobs.*", true, empty)
-    expect_binding_rejection(client.close())
+    expect_binding_rejection(client.channel_close())
+    assert_msg(client.is_open() && !client.is_channel_open(), "crossed close drained its own Close-Ok")
+    try client.channel_open()
+    assert_msg(client.is_channel_open(), "binding channel reopened after a crossed close")
+    try client.close()
     assert_msg(!client.is_open() && !client.is_channel_open(), "shutdown surfaced the pending broker error")
     return Ok(void)
 }

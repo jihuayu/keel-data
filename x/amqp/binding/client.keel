@@ -95,8 +95,9 @@ impl BindingClient {
         try binding_write(payload, 200, 2)
         try binding_write(payload, 0, 5) // Empty reply text, class ID and method ID.
         try self.session.send_frame(1, self.channel, payload)
-        try self.await_empty_method(CHANNEL_CLASS, CHANNEL_CLOSE_OK)
+        let broker = self.await_channel_close() catch |e| { self.destroy(); return Err(e) }
         self.active = false
+        if let Some(error) = broker { return Err(error) }
         return Ok(void)
     }
 
@@ -122,6 +123,42 @@ impl BindingClient {
             return Err(e)
         }
         return Ok(void)
+    }
+
+    // A simultaneous broker Channel.Close must be acknowledged without
+    // returning before this client's Channel.Close-Ok drains from the stream.
+    fn await_channel_close(mut self) -> Result[Option[AmqpTlsError], AmqpTlsError] {
+        let channel = self.channel
+        let mut broker: Option[AmqpTlsError] = None
+        while true {
+            let frame = self.session.read_frame() catch |e| { self.active = false; return Err(e) }
+            if frame.kind == 8 {
+                frame.destroy()
+                continue
+            }
+            if frame.channel != channel || frame.kind != 1 {
+                frame.destroy()
+                return Err(AmqpTlsError.Protocol("unexpected frame while closing AMQP binding channel"))
+            }
+            if frame.is_method(CHANNEL_CLASS, CHANNEL_CLOSE_OK) {
+                expect_empty_method(frame, channel, CHANNEL_CLASS, CHANNEL_CLOSE_OK) catch |e| {
+                    frame.destroy()
+                    self.destroy()
+                    return Err(e)
+                }
+                frame.destroy()
+                return Ok(broker)
+            }
+            defer frame.destroy()
+            if frame.is_method(CHANNEL_CLASS, CHANNEL_CLOSE) {
+                let next = self.remote_channel_close(frame) catch |e| { self.destroy(); return Err(e) }
+                if broker == None { broker = Some(next) }
+                continue
+            }
+            // Replies such as Queue.Bind-Ok can arrive before Channel.Close-Ok.
+            continue
+        }
+        return Err(AmqpTlsError.Closed)
     }
 
     fn await_method(mut self, class_id: u16, method: u16) -> Result[AmqpTlsFrame, AmqpTlsError] {
