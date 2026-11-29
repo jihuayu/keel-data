@@ -3,11 +3,12 @@
 import x.amqp.binding.{BindingClient, FieldTable, FieldValue}
 import x.amqp.tls.{AmqpTlsConfig, AmqpTlsError, AmqpTlsSession}
 import std.bytes.{ByteBuffer}
+import std.collections.{Vec}
 import std.encoding.{hex_decode}
 import std.fmt.{fmt_i64}
 import std.fs.{OsFs, ScopedTempFile}
 import std.net.{NetErr, TcpListener}
-import std.os.{env_get}
+import std.os.{env_get, run_process}
 import std.sync.{Channel}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns, with_cancel_shield}
 import std.tls.{TlsErr, TlsServerConfig, TlsStream, backend_available}
@@ -472,8 +473,38 @@ fn verify_tls_shield_deadline(mgr: TaskMgr) -> void {
             Err(_) => { fail[void]("expired TLS shield returned the wrong error") },
         }
     }) catch |_| { return fail[void]("spawn TLS shield test") }
+    let mut peer = listener.accept() catch |_| { return fail[void]("accept stalled TLS client") }
+    defer peer.close()
+    verify_snapshot_cloexec()
     assert_msg(scope.join() == 0, "TLS caller returned after its shield expired")
 }
+
+@cfg(target_os: "linux")
+fn verify_snapshot_cloexec() -> void {
+    // Keep TLS waiting while an unrelated child checks descriptor inheritance.
+    let args = Vec[String].create()
+    defer args.destroy()
+    args.push("-c")
+    args.push("for path in /proc/$PPID/fd/*; do\n" ++
+        "    target=$(/usr/bin/readlink \"$path\") || continue\n" ++
+        "    case $target in\n" ++
+        "        '/memfd:keel-amqp-ca (deleted)')\n" ++
+        "            inherited=$(/usr/bin/readlink \"/proc/$$/fd/${path##*/}\")\n" ++
+        "            [ \"$inherited\" != \"$target\" ] || exit 1\n" ++
+        "            exit 0 ;;\n" ++
+        "    esac\n" ++
+        "done\n" ++
+        "exit 2")
+    let output = run_process("/bin/sh", args, 1024, 1000000000) catch |_| {
+        return fail[void]("spawn snapshot descriptor probe")
+    }
+    defer output.destroy()
+    assert_msg(!output.timed_out && !output.signaled && output.exit_code == 0,
+        "active CA snapshot was present in parent and closed on child exec")
+}
+
+@cfg(target_os: "macos")
+fn verify_snapshot_cloexec() -> void {}
 
 fn verify_blocked_ca_deadline(mgr: TaskMgr) -> void {
     let root = "tests/dwu/088"
