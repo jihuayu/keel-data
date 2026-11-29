@@ -209,6 +209,12 @@ impl Pager {
         return decode_root(data, slot, file_pages)
     }
 
+    fn invalidate_root(self, slot: i64, data: i64) -> Result[void, KvErr] {
+        clear_page(data)
+        try self.write_page(slot, data)
+        return self.sync()
+    }
+
     // The caller first fsyncs all referenced data pages. A failure here leaves
     // publication uncertain and requires a reopen before allocating again.
     fn publish(self, root: Root, data: i64) -> Result[void, KvErr] {

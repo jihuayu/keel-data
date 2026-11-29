@@ -59,6 +59,11 @@ impl Database {
         let second_newer = b.tx_id > a.tx_id
         let current = if second_newer { b } else { a }
         let fallback = if second_newer { a } else { b }
+        if fallback.tx_id < 0 {
+            // Reusing pages could make a rejected root verifiable again.
+            let rejected_slot = if second_newer { 0 } else { 1 }
+            try file.invalidate_root(rejected_slot, scratch.address)
+        }
         let live = if second_newer { second_pages } else { first_pages }
         let prior = if second_newer { first_pages } else { second_pages }
         let limit = if current.page_count > fallback.page_count { current.page_count } else { fallback.page_count }
