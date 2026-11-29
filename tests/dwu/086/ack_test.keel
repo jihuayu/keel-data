@@ -46,6 +46,14 @@ fn test_success_acks() -> void {
         return
     }
     assert_msg(null_error.stream == "S" && null_error.seq == 1, "null error PubAck")
+
+    let null_domain = parse_pub_ack("{\"stream\":\"S\",\"seq\":1,\"domain\":null}") catch |_| {
+        assert_msg(false, "null domain is ignored")
+        return
+    }
+    assert_msg(null_domain.stream == "S" && null_domain.seq == 1 &&
+        null_domain.domain == None, "null domain PubAck",
+    )
 }
 
 fn test_api_errors() -> void {

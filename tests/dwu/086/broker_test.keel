@@ -287,6 +287,12 @@ fn mode_timeout(stream: TcpStream, prefix: String) -> Result[void, NetErr] {
     defer reactor.destroy()
     reactor.sleep_ns(250000000) catch |_| { return Err(NetErr.IoFailed) }
     try mock_send_ack(stream, publish.inbox, "{\"stream\":\"EVENTS\",\"seq\":201}")
+
+    let flush = try mock_publish(stream)
+    defer flush.destroy()
+    expect_inbox(flush, prefix, 2, "flush timeout inbox")
+    reactor.sleep_ns(250000000) catch |_| { return Err(NetErr.IoFailed) }
+    try mock_send_ack(stream, flush.inbox, "{\"stream\":\"EVENTS\",\"seq\":202}")
     return mock_eof(stream, "timeout client closed")
 }
 
@@ -504,6 +510,26 @@ fn timeout_client(port: i64) -> Result[void, PubAckError] {
     require(client.is_open() && client.inflight() == 1, "timeout preserves inflight state")
     let ack = try client.wait_for(token, deadline_ms(5000))
     require(ack.stream == "EVENTS" && ack.seq == 201, "wait resumes after timeout")
+
+    let flush_token = try client.publish("events.timeout", data, PublishOptions.create())
+    require(flush_token.seq == 2, "flush timeout publish sequence")
+    match client.wait_all(deadline_ms(100)) {
+        Ok(results) => {
+            results.destroy()
+            return Err(PubAckError.Protocol("wait_all timeout returned results"))
+        },
+        Err(error) => { require(error == PubAckError.TimedOut, "wait_all timeout") },
+    }
+    require(client.is_open() && client.inflight() == 1, "wait_all timeout preserves state")
+    let all = try client.wait_all(deadline_ms(5000))
+    defer all.destroy()
+    require(all.len() == 1 && all.iter_get(0).seq == 2, "wait_all resumes after timeout")
+    match all.iter_get(0).outcome {
+        PubAckOutcome.Acked(value) => {
+            require(value.stream == "EVENTS" && value.seq == 202, "wait_all resumed ack")
+        },
+        _ => { return Err(PubAckError.Protocol("wait_all resumed publish failed")) },
+    }
     client.close()
     return Ok(void)
 }

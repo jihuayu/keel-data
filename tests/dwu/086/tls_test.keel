@@ -10,6 +10,7 @@ import x.nats.{NatsConfig}
 
 import std.bytes.{Bytes, ByteBuffer}
 import std.fmt.{fmt_i64}
+import std.io.{Reactor}
 import std.net.{NetErr, TcpListener, TcpStream, tcp_listen_loopback}
 import std.sync.{Channel}
 import std.task.{TaskMgr, monotonic_now_ns}
@@ -200,10 +201,13 @@ fn broker(listener: TcpListener) -> Result[void, TlsErr] {
     require(contains(replay.headers, "Nats-Msg-Id: tls-1\r\n"), "TLS replay message id")
     try tls_ack(tls, replay.inbox, "{\"stream\":\"EVENTS\",\"seq\":2,\"duplicate\":true}")
 
-    let eof = tls.recv_owned_bytes(1) catch |_| { return Err(TlsErr.IoFailed) }
-    defer eof.destroy()
-    require(eof.is_empty(), "TLS client close_notify")
-    tls.close() catch |_| {}
+    let stalled = tls_publish(tls) catch |_| { return Err(TlsErr.IoFailed) }
+    defer stalled.destroy()
+    require(contains(stalled.headers, "Nats-Msg-Id: tls-2\r\n"), "TLS stalled publish")
+    let reactor = Reactor.create()
+    defer reactor.destroy()
+    reactor.sleep_ns(300000000) catch |_| { return Err(TlsErr.IoFailed) }
+    tls.abort()
     return Ok(void)
 }
 
@@ -244,7 +248,21 @@ fn client(port: i64) -> Result[void, PubAckError] {
     require(duplicate.stream == "EVENTS" && duplicate.seq == 2 && duplicate.duplicate,
         "TLS duplicate replay ack",
     )
-    publisher.close()
+    let stalled = try publisher.publish("events.tls", payload,
+        PublishOptions.create().with_msg_id("tls-2"),
+    )
+    match publisher.wait_all(monotonic_now_ns() + 100000000) {
+        Ok(results) => {
+            results.destroy()
+            return Err(PubAckError.Protocol("TLS wait_all timeout returned results"))
+        },
+        Err(error) => { require(error == PubAckError.TimedOut, "TLS wait_all timeout") },
+    }
+    require(!publisher.is_open(), "TLS wait_all timeout fails pending publishes")
+    match publisher.wait_for(stalled, monotonic_now_ns() + 5000000000) {
+        Ok(_) => { return Err(PubAckError.Protocol("TLS timed-out publish returned an ack")) },
+        Err(error) => { require(error == PubAckError.TimedOut, "TLS pending timeout outcome") },
+    }
     return Ok(void)
 }
 
