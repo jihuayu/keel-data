@@ -88,7 +88,10 @@ impl LatencyHistogram {
         for weight in self.buckets { stored += weight as u64 }
         let scaled = q * stored as f64
         let mut rank = scaled as u64
-        if (rank as f64) < scaled { rank = rank.saturating_add(1) }
+        // Compare against the rank boundary instead of trusting a product
+        // that may have rounded exactly to an integer. This advances values
+        // just above n/stored while keeping exact integer ranks unchanged.
+        if q > (rank as f64) / (stored as f64) { rank = rank.saturating_add(1) }
         if rank == 0 { rank = 1 }
         if rank > stored { rank = stored }
 

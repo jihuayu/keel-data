@@ -54,6 +54,17 @@ test "quantile endpoints return the exact extrema within one bucket" {
     assert_eq(histogram.quantile(1.0), 1010)
 }
 
+test "quantile rank boundaries do not round across an integer rank" {
+    let mut histogram = LatencyHistogram.create()
+    histogram.observe_us(1)
+    histogram.observe_us(1_000)
+    histogram.observe_us(1_000)
+
+    require_error(histogram.quantile(1.0 / 3.0), 1, "exact one-third rank")
+    require_error(histogram.quantile(0.33333333333333337), 1_000,
+        "rank just above one third")
+}
+
 test "tail quantiles across orders of magnitude" {
     let mut histogram = LatencyHistogram.create()
     // 80% 10 us, 15% 1,000 us, 4.5% 100,000 us, 0.499% 1,000,000 us,
