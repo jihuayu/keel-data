@@ -40,7 +40,9 @@ fn exercise(arena: ArenaMgr) -> Result[void, PgBuildError] {
     return Ok(void)
 }
 
-fn exercise_exhaustion() -> void {
+fn exercise_exhaustion(suffix: String) -> void {
+    // Runtime concatenation keeps this short identifier inline during the budget sweep.
+    let column = "col" ++ suffix
     let mut creation_failed = false
     let mut render_failed = false
     // Sweep across allocation boundaries for builder creation, the traversal
@@ -54,7 +56,7 @@ fn exercise_exhaustion() -> void {
             continue
         }
         let fragment = builder.list([
-            builder.name("column"),
+            builder.name(column),
             builder.literal_text("résumé: 'quoted text' with \\backslashes\\ and enough bytes to grow the output buffer"),
             builder.param(PgParam.Int(7)),
         ])
@@ -76,7 +78,7 @@ fn exercise_exhaustion() -> void {
 fn main() -> void {
     let bytes = unsafe { keel_rt_audit_live_bytes() }
     let handles = unsafe { keel_rt_audit_live_handles() }
-    exercise_exhaustion()
+    exercise_exhaustion("umn")
     for _ in 0..24 {
         let arena = ArenaMgr.create(1024 * 1024)
         defer arena.destroy()
