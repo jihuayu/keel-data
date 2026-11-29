@@ -128,7 +128,6 @@ fn amqp_endpoint_decode(text: String, field: String) -> Result[String, AmqpTlsEr
 pub struct AmqpTlsConfig {
     pub ca_file: String,
     pub server_name: String,
-    // Absolute monotonic deadline for the TLS handshake and all session I/O.
     pub deadline_ns: u64,
 }
 
