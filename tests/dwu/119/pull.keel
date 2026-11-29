@@ -26,6 +26,7 @@ const REQUEST_SUBJECT: String = "$JS.API.CONSUMER.MSG.NEXT.ORDERS.worker"
 const ACK_ONE: String = "$JS.ACK.ORDERS.worker.1.10.1.1700000000000000000.8"
 const ACK_TWO: String = "$JS.ACK.ORDERS.worker.2.11.2.1700000000000000001.7"
 const ACK_THREE: String = "$JS.ACK.ORDERS.worker.3.12.3.1700000000000000002.6"
+const MESSAGE_HEADERS: String = "NATS/1.0\r\nX-Source: pull\r\n\r\n"
 
 fn require(condition: bool, label: String) -> void {
     if !condition { eprintln("FAIL: " ++ label) }
@@ -267,7 +268,10 @@ fn broker_session(stream: TcpStream, mode: PullMode) -> Result[void, NetErr] {
             "{\"batch\":3,\"expires\":5000000000,\"max_bytes\":1024,\"no_wait\":true}",
             "pull batch request JSON",
         )
-        try mock_delivery(stream, request, ACK_ONE, "one")
+        let head = byte_len(MESSAGE_HEADERS)
+        try mock_send(stream, "HMSG " ++ request.inbox ++ " " ++ request.sid ++ " " ++ ACK_ONE ++
+            " " ++ fmt_i64(head) ++ " " ++ fmt_i64(head + 3) ++ "\r\n" ++ MESSAGE_HEADERS ++ "one\r\n",
+        )
         try mock_delivery(stream, request, ACK_TWO, "two")
         try mock_delivery(stream, request, ACK_THREE, "three")
         return mock_expect_unsub(stream, request.sid)

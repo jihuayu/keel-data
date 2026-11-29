@@ -28,6 +28,7 @@ const ACK_TWO: String = "$JS.ACK.ORDERS.worker.2.11.2.1700000000000000001.7"
 const ACK_FOUR: String = "$JS.ACK.ORDERS.worker.4.13.4.1700000000000000003.5"
 const ACK_COUNT_TWO: String = "$JS.ACK.ORDERS.worker.2.21.2.1700000000000000004.6"
 const ACK_COUNT_THREE: String = "$JS.ACK.ORDERS.worker.3.22.3.1700000000000000005.5"
+const MESSAGE_HEADERS: String = "NATS/1.0\r\nX-Source: push\r\n\r\n"
 const CERT: String = "tests/dwu/086/certs/server.pem"
 const KEY: String = "tests/dwu/086/certs/server.key"
 const CA: String = "tests/dwu/086/certs/ca.pem"
@@ -272,12 +273,12 @@ fn mock_delivery(wire: TestWire, subject: String, sid: String, reply: Option[Str
 }
 
 fn mock_header_frame(wire: TestWire, subject: String, sid: String,
-    headers: String,
+    headers: String, payload: String,
 ) -> Result[void, NetErr] {
     let size = byte_len(headers)
     return mock_send(wire,
-        "HMSG " ++ subject ++ " " ++ sid ++ " " ++ fmt_i64(size) ++ " " ++ fmt_i64(size) ++
-        "\r\n" ++ headers ++ "\r\n",
+        "HMSG " ++ subject ++ " " ++ sid ++ " " ++ fmt_i64(size) ++ " " ++
+        fmt_i64(size + byte_len(payload)) ++ "\r\n" ++ headers ++ payload ++ "\r\n",
     )
 }
 
@@ -306,12 +307,12 @@ fn ordered_broker(wire: TestWire) -> Result[void, NetErr] {
     let sid = subscription.1
     let flow_headers = "NATS/1.0 100 FlowControl Request\r\n" ++
         "Nats-Consumer-Stalled: " ++ FC_REPLY ++ "\r\n\r\n"
-    try mock_header_frame(wire, subject, sid, flow_headers)
+    try mock_header_frame(wire, subject, sid, flow_headers, "")
     let flow = try mock_publish(wire)
     require(flow.subject == FC_REPLY && flow.payload == "", "flow-control reply")
     let heartbeat = "NATS/1.0 100 Idle Heartbeat\r\nNats-Last-Consumer: 0\r\n" ++
         "Nats-Last-Stream: 0\r\n\r\n"
-    try mock_header_frame(wire, subject, sid, heartbeat)
+    try mock_header_frame(wire, subject, sid, heartbeat, "")
     try mock_delivery(wire, subject, sid, Some(ACK_ONE), "one")
     try mock_delivery(wire, subject, sid, Some(ACK_TWO), "two")
     try mock_delivery(wire, subject, sid, Some(ACK_FOUR), "four")
@@ -346,7 +347,7 @@ fn close_broker(wire: TestWire) -> Result[void, NetErr] {
 
 fn ackless_broker(wire: TestWire) -> Result[void, NetErr] {
     let subscription = try mock_subscription(wire)
-    try mock_delivery(wire, subscription.0, subscription.1, None, "ackless")
+    try mock_header_frame(wire, subscription.0, subscription.1, MESSAGE_HEADERS, "ackless")
     return mock_drain_no_ack(wire)
 }
 
@@ -369,7 +370,7 @@ fn pending_bytes_broker(wire: TestWire) -> Result[void, NetErr] {
     try mock_expect_unsub(wire, first.1)
     try mock_delivery(wire, second.0, second.1, None, "new")
     try mock_delivery(wire, third.0, third.1, None, "")
-    return mock_header_frame(wire, second.0, second.1, "NATS/1.0\r\n\r\n")
+    return mock_header_frame(wire, second.0, second.1, "NATS/1.0\r\n\r\n", "")
 }
 
 fn broker_session(wire: TestWire, mode: PushModeTest) -> Result[void, NetErr] {

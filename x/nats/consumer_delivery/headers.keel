@@ -24,8 +24,7 @@ pub fn delivery_status(headers: ByteBuffer) -> Result[Option[DeliveryStatus], De
     if records.len() == 0 { return Ok(None) }
     let first = records.iter_get(0)
     if !starts_with(first, "NATS/1.0") { return Ok(None) }
-    if byte_len(first) < 9 { return Err(DeliveryError.Protocol("malformed NATS status line")) }
-    if byte_len(first) == 8 { return Ok(Some(DeliveryStatus { code: 0, description: "" })) }
+    if first == "NATS/1.0" { return Ok(None) }
     if byte_at(first, 8) != 32 {
         return Err(DeliveryError.Protocol("malformed NATS status line"))
     }
