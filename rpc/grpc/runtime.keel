@@ -664,8 +664,14 @@ impl ServerCall {
                 }
                 return Ok(Some(frame.payload))
             }
-            if self.client_closed { return Ok(None) }
-            if self.data_ended { self.client_closed = true; return Ok(None) }
+            if self.client_closed || self.data_ended {
+                self.decoder.finish() catch |error| {
+                    self.client_closed = true
+                    return Err(grpc_frame_error(error))
+                }
+                self.client_closed = true
+                return Ok(None)
+            }
             let event = self.transport.recv_event() catch |error| {
                 return Err(grpc_http2_error(error))
             }

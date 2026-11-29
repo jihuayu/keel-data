@@ -61,7 +61,7 @@ SLOW = "/keel.contracts.data.v1.InteropService/Slow"
 CANCELLABLE = "/keel.contracts.data.v1.InteropService/Cancellable"
 
 RST_CANCEL = 8
-INTEROP_CONNECTIONS = 8
+INTEROP_CONNECTIONS = 9
 
 
 class InteropFailure(Exception):
@@ -965,6 +965,22 @@ def test_client_streaming(port: int, fixtures: dict) -> None:
         client.close()
 
 
+def test_truncated_request(port: int, fixtures: dict) -> None:
+    del fixtures
+    client = Http2Client.connect(port)
+    try:
+        client.send_headers(request_headers(port, CLIENT_STREAM, "5S"))
+        # The prefix declares a five-byte message but only one payload byte
+        # arrives before END_STREAM.
+        client.send_data(b"\x00\x00\x00\x00\x05\xaa", end_stream=True)
+        response = read_grpc_response(client)
+        require(response.trailers_only, "truncated request response is not trailers-only")
+        require(response.messages == [], "truncated request produced a response message")
+        require(response.status == 13, "truncated request did not fail with INTERNAL")
+    finally:
+        client.close()
+
+
 def test_bidi_streaming(port: int, fixtures: dict) -> None:
     del fixtures
     client = Http2Client.connect(port)
@@ -1099,6 +1115,7 @@ SCENARIOS = (
     test_trailers_only,
     test_server_streaming,
     test_client_streaming,
+    test_truncated_request,
     test_bidi_streaming,
     test_deadline_exceeded,
     test_local_cancel,
@@ -1295,7 +1312,7 @@ def main(argv: list[str]) -> int:
     mode = "sanitize=mem" if args.sanitize else "regular"
     print(
         "DWU 172 gRPC Python HTTP/2 interop PASS "
-        f"(8 scenarios, {mode})"
+        f"({len(SCENARIOS)} scenarios, {mode})"
     )
     return 0
 
