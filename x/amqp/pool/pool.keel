@@ -4,17 +4,20 @@ package x.amqp.pool
 
 import std.bytes.{ByteBuffer, Bytes, BytesErr}
 import std.collections.{Vec}
-import std.fmt.{fmt_i64}
+import std.fmt.{fmt_i64, fmt_u64}
 import std.mem.{ArenaMgr, ArenaRef}
 import std.net.{NetErr, TcpStream}
 import std.sync.{CoMutex, Completion, SyncErr}
 import std.task.{is_canceled, monotonic_now_ns}
 import std.text.scan.{byte_at, byte_len}
 import std.tls.{TlsErr}
-import x.amqp.confirms.{ConfirmError, ConfirmOutcome, ConfirmTracker, PublishConfirmation}
+import x.amqp.confirms.{ConfirmError, ConfirmOutcome, ConfirmTracker, PublishConfirmation, ReturnedPublish}
 import x.amqp.tls.{AmqpEndpoint, AmqpTlsConfig, AmqpTlsError, AmqpTlsFrame, AmqpTlsSession, amqp_select_tls}
 
 extern "c" fn keel_atomic_i64_fetch_add(address: usize, delta: i64, order: i32) -> i64
+
+extern "c" fn keel_bytes_valid_text(handle: i64) -> i32
+extern "c" fn keel_bytes_borrow_cstr(handle: i64, start: i64) -> String
 
 const POOL_ACQ_REL_ORDER: i32 = 3
 const NO_INDEX: i64 = -1
@@ -288,6 +291,21 @@ impl PoolFields {
         }
         defer data.destroy()
         return Ok(data.to_str() catch |error| { return Err(pool_bytes(error)) })
+    }
+
+    fn owned_shortstr(mut self, storage: ByteBuffer) -> Result[String, AmqpPoolError] {
+        let size = (try self.number(1)) as i64
+        let start = self.pos
+        try self.advance(size)
+        let text = self.data.slice_owned(start, self.pos) catch |error| { return Err(pool_bytes(error)) }
+        defer text.destroy()
+        if unsafe { keel_bytes_valid_text(text.runtime_handle()) } == 0 {
+            return Err(AmqpPoolError.Protocol("invalid AMQP return text"))
+        }
+        let offset = storage.len()
+        storage.append_bytes(text) catch |error| { return Err(pool_bytes(error)) }
+        try pool_write(storage, 0, 1)
+        return Ok(unsafe { keel_bytes_borrow_cstr(storage.runtime_handle(), offset) })
     }
 
     fn skip_string(mut self, width: i64) -> Result[void, AmqpPoolError] {
@@ -634,8 +652,20 @@ struct ChannelRuntime {
     active: bool,
     confirm: bool,
     tracker: Option[ConfirmTracker],
-    returning: i64,
-    return_remaining: i64,
+    returning: Option[PoolPendingReturn],
+    returned: Option[Vec[PoolRecordedReturn]],
+}
+
+struct PoolPendingReturn {
+    storage: ByteBuffer,
+    metadata: ReturnedPublish,
+    seqno: u64,
+    remaining: Option[u64],
+}
+
+struct PoolRecordedReturn {
+    seqno: u64,
+    storage: ByteBuffer,
 }
 
 struct ChannelEntry {
@@ -943,8 +973,7 @@ fn channel_tracker_destroy(reference: ArenaRef[ChannelRuntime]) -> void {
     runtime.tracker = None
     runtime.confirm = false
     runtime.active = false
-    runtime.returning = 0
-    runtime.return_remaining = 0
+    runtime = pool_clear_returns(runtime)
     channel_runtime_store(reference, runtime)
 }
 
@@ -1423,7 +1452,7 @@ fn pool_reserve_channel(state: AmqpPoolState, connection_slot: i64, confirms: bo
     if pool_conn_open_channels(runtime) >= limit { return Err(AmqpPoolError.Exhausted) }
     let id = pool_next_channel_id(runtime, limit) orelse { return Err(AmqpPoolError.Exhausted) }
     let channel = ChannelRuntime {
-        id: id, active: true, confirm: false, tracker: None, returning: 0, return_remaining: 0,
+        id: id, active: true, confirm: false, tracker: None, returning: None, returned: None,
     }
     for index in 0..runtime.channels.len() {
         let mut entry = runtime.channels.index_get(index)
@@ -2720,46 +2749,11 @@ fn pool_dispatch_frame(mut state: AmqpPoolState, connection_slot: i64, frame: Am
         }
         return PoolPollOutcome { state: state, skipped: false, error: None }
     }
-    if pool_frame_method(frame, BASIC_CLASS, BASIC_RETURN) {
-        let mut channel = channel_runtime_load(entry.runtime)
-        if channel.returning != 0 {
+    if pool_frame_method(frame, BASIC_CLASS, BASIC_RETURN) || frame.kind == 2 || frame.kind == 3 {
+        pool_dispatch_return(entry.runtime, frame) catch |error| {
             state = pool_evict_connection(state, connection_slot)
-            return PoolPollOutcome {
-                state: state, skipped: false,
-                error: Some(AmqpPoolError.Protocol("overlapping AMQP Basic.Return")),
-            }
+            return PoolPollOutcome { state: state, skipped: false, error: Some(error) }
         }
-        channel.returning = 1
-        channel.return_remaining = 0
-        channel_runtime_store(entry.runtime, channel)
-        return PoolPollOutcome { state: state, skipped: false, error: None }
-    }
-    let mut channel = channel_runtime_load(entry.runtime)
-    if channel.returning == 1 && frame.kind == 2 {
-        if frame.payload.len() < 12 {
-            state = pool_evict_connection(state, connection_slot)
-            return PoolPollOutcome {
-                state: state, skipped: false,
-                error: Some(AmqpPoolError.Protocol("truncated AMQP return header")),
-            }
-        }
-        let size = pool_word(frame.payload, 4, 8) as i64
-        channel.return_remaining = size
-        channel.returning = if size == 0 { 0 } else { 2 }
-        channel_runtime_store(entry.runtime, channel)
-        return PoolPollOutcome { state: state, skipped: false, error: None }
-    }
-    if channel.returning == 2 && frame.kind == 3 {
-        if frame.payload.is_empty() || frame.payload.len() > channel.return_remaining {
-            state = pool_evict_connection(state, connection_slot)
-            return PoolPollOutcome {
-                state: state, skipped: false,
-                error: Some(AmqpPoolError.Protocol("unexpected AMQP return body")),
-            }
-        }
-        channel.return_remaining -= frame.payload.len()
-        if channel.return_remaining == 0 { channel.returning = 0 }
-        channel_runtime_store(entry.runtime, channel)
         return PoolPollOutcome { state: state, skipped: false, error: None }
     }
     state = pool_evict_connection(state, connection_slot)
@@ -2767,6 +2761,146 @@ fn pool_dispatch_frame(mut state: AmqpPoolState, connection_slot: i64, frame: Am
         state: state, skipped: false,
         error: Some(AmqpPoolError.Protocol("unexpected AMQP channel method")),
     }
+}
+
+// Basic.Return echoes the decimal message-id used by the confirms channel.
+fn pool_return_seqno(value: String) -> Result[u64, AmqpPoolError] {
+    if byte_len(value) == 0 || byte_len(value) > 20 || byte_at(value, 0) == 48 {
+        return Err(AmqpPoolError.Protocol("invalid publisher confirm message-id"))
+    }
+    let mut seqno: u64 = 0
+    for index in 0..byte_len(value) {
+        let digit = byte_at(value, index) - 48
+        if digit < 0 || digit > 9 || seqno > (18446744073709551615 - digit as u64) / 10 {
+            return Err(AmqpPoolError.Protocol("invalid publisher confirm message-id"))
+        }
+        seqno = seqno * 10 + digit as u64
+    }
+    return Ok(seqno)
+}
+
+fn pool_return_header(mut pending: PoolPendingReturn, data: ByteBuffer) -> Result[PoolPendingReturn, AmqpPoolError] {
+    let mut fields = PoolFields { data: data, pos: 0 }
+    let class_id = try fields.number(2)
+    let weight = try fields.number(2)
+    let size = try fields.number(8)
+    let flags = try fields.number(2)
+    if class_id != BASIC_CLASS as u64 || weight != 0 || (flags & 3) != 0 || (flags & 128) == 0 {
+        return Err(AmqpPoolError.Protocol("invalid Basic.Return content header"))
+    }
+    for index in 0..14 {
+        let bit = 15 - index
+        if (flags & ((1 as u64) << (bit as u64))) == 0 { continue }
+        if bit == 7 { pending.seqno = try pool_return_seqno(try fields.string(1)) }
+        else if bit == 13 { try fields.skip_string(4) }
+        else if bit == 12 || bit == 11 { try fields.advance(1) }
+        else if bit == 6 { try fields.advance(8) }
+        else { try fields.skip_string(1) }
+    }
+    try fields.done()
+    pending.metadata.body_size = size
+    pending.remaining = Some(size)
+    return Ok(pending)
+}
+
+fn pool_dispatch_return(reference: ArenaRef[ChannelRuntime], frame: AmqpTlsFrame) -> Result[void, AmqpPoolError] {
+    let mut channel = channel_runtime_load(reference)
+    if pool_frame_method(frame, BASIC_CLASS, BASIC_RETURN) {
+        if channel.returning != None || channel.tracker == None {
+            return Err(AmqpPoolError.Protocol("unexpected AMQP Basic.Return"))
+        }
+        let storage = try pool_buffer(frame.payload.len())
+        errdefer storage.destroy()
+        let mut fields = PoolFields { data: frame.payload, pos: 4 }
+        let code = (try fields.number(2)) as u16
+        let text = try fields.owned_shortstr(storage)
+        let exchange = try fields.owned_shortstr(storage)
+        let routing_key = try fields.owned_shortstr(storage)
+        try fields.done()
+        channel.returning = Some(PoolPendingReturn {
+            storage: storage, seqno: 0, remaining: None,
+            metadata: ReturnedPublish {
+                reply_code: code, reply_text: text, exchange: exchange, routing_key: routing_key, body_size: 0,
+            },
+        })
+        channel_runtime_store(reference, channel)
+        return Ok(void)
+    }
+
+    let mut pending = channel.returning orelse {
+        return Err(AmqpPoolError.Protocol("unexpected AMQP content frame"))
+    }
+    if let Some(remaining) = pending.remaining {
+        let size = frame.payload.len() as u64
+        if frame.kind != 3 || size == 0 || size > remaining {
+            return Err(AmqpPoolError.Protocol("unexpected Basic.Return body frame"))
+        }
+        pending.remaining = Some(remaining - size)
+    } else {
+        if frame.kind != 2 { return Err(AmqpPoolError.Protocol("expected Basic.Return content header")) }
+        pending = try pool_return_header(pending, frame.payload)
+    }
+    if pending.remaining != Some(0 as u64) {
+        channel.returning = Some(pending)
+        channel_runtime_store(reference, channel)
+        return Ok(void)
+    }
+
+    let tracker = channel.tracker orelse { return Err(AmqpPoolError.ChannelClosed(channel.id)) }
+    let recorded = match channel.returned {
+        Some(value) => value,
+        None => {
+            let value = Vec[PoolRecordedReturn].try_owned_with_capacity(1) orelse {
+                return Err(AmqpPoolError.OutOfMemory)
+            }
+            channel.returned = Some(value)
+            channel_runtime_store(reference, channel)
+            value
+        },
+    }
+    if !recorded.try_reserve(recorded.len() + 1) { return Err(AmqpPoolError.OutOfMemory) }
+    if !tracker.record_return(pending.seqno, pending.metadata) {
+        return Err(AmqpPoolError.Protocol("Basic.Return message-id does not match a pending publish"))
+    }
+    recorded.push(PoolRecordedReturn { seqno: pending.seqno, storage: pending.storage })
+    channel.returning = None
+    channel_runtime_store(reference, channel)
+    return Ok(void)
+}
+
+fn pool_clear_returns(mut channel: ChannelRuntime) -> ChannelRuntime {
+    if let Some(pending) = channel.returning {
+        let storage = pending.storage
+        storage.destroy()
+    }
+    channel.returning = None
+    if let Some(recorded) = channel.returned {
+        for index in 0..recorded.len() {
+            let storage = recorded.index_get(index).storage
+            storage.destroy()
+        }
+        recorded.destroy()
+    }
+    channel.returned = None
+    return channel
+}
+
+fn pool_materialize_return(channel: ChannelRuntime, mut result: PublishConfirmation) -> PublishConfirmation {
+    let mut metadata = result.returned orelse { return result }
+    let recorded = channel.returned orelse { return result }
+    for index in 0..recorded.len() {
+        if recorded.index_get(index).seqno != result.seqno { continue }
+        metadata.reply_text = metadata.reply_text ++ ""
+        metadata.exchange = metadata.exchange ++ ""
+        metadata.routing_key = metadata.routing_key ++ ""
+        result.returned = Some(metadata)
+        if let Some(entry) = recorded.remove(index) {
+            let storage = entry.storage
+            storage.destroy()
+        }
+        break
+    }
+    return result
 }
 
 fn pool_release_channel_lease(pool: AmqpPool, connection_slot: i64,
@@ -2829,7 +2963,7 @@ fn pool_release_channel_lease(pool: AmqpPool, connection_slot: i64,
                     }
                     let mut updated = channel_runtime_load(entry.runtime)
                     updated.tracker = Some(tracker)
-                    channel_runtime_store(entry.runtime, updated)
+                    channel_runtime_store(entry.runtime, pool_clear_returns(updated))
                 }
             }
         }
@@ -2956,6 +3090,7 @@ impl ChannelLease {
             let mut tracker = channel.tracker orelse {
                 return Err(AmqpPoolError.Invalid("confirm tracker is missing"))
             }
+            if mandatory { try pool_shortstr(header, fmt_u64(tracker.next_publish_seqno())) }
             seqno = tracker.reserve(mandatory) catch |error| {
                 channel.tracker = Some(tracker)
                 channel_runtime_store(entry.runtime, channel)
@@ -3057,8 +3192,12 @@ impl ChannelLease {
             }
             channel.tracker = Some(tracker)
             channel_runtime_store(entry.runtime, channel)
+            if let Some(result) = taken {
+                let owned = pool_materialize_return(channel, result)
+                self.pool.unlock()
+                return Ok(owned)
+            }
             self.pool.unlock()
-            if let Some(result) = taken { return Ok(result) }
             self.poll(deadline_ns) catch |error| { return Err(error) }
         }
         return Err(AmqpPoolError.Closed)
@@ -3097,7 +3236,7 @@ impl ChannelLease {
         }
         while true {
             if let Some(result) = tracker.take_next() {
-                results.push(result)
+                results.push(pool_materialize_return(channel, result))
             } else {
                 break
             }

@@ -1,6 +1,8 @@
 //! Loopback AMQP 0-9-1 broker fixtures for the AMQP pool tests.
 
 import std.bytes.{ByteBuffer, Bytes}
+import std.fmt.{fmt_u64}
+import std.text.scan.{byte_at, byte_len}
 import std.net.{NetErr, TcpListener, TcpStream}
 import std.sync.{Completion}
 import std.task.{monotonic_now_ns}
@@ -19,6 +21,7 @@ pub const SCENARIO_CONNECTION_CLOSE: i64 = 6
 pub const SCENARIO_TRANSPORT_CLOSE: i64 = 7
 pub const SCENARIO_DRAIN: i64 = 8
 pub const SCENARIO_TLS_STALL: i64 = 9
+pub const SCENARIO_MANDATORY_RETURN: i64 = 10
 
 pub const ROLE_ACCEPT: i64 = 1
 
@@ -248,6 +251,50 @@ fn mock_consume_publish(stream: MockStream) -> Result[void, MockError] {
     return Ok(void)
 }
 
+fn mock_return_publish(stream: MockStream, channel: u16, tag: u64) -> Result[void, MockError] {
+    let header = try mock_read_frame(stream)
+    defer header.destroy()
+    let data = header.payload
+    let content_type = "text/plain"
+    let id = fmt_u64(tag)
+    let id_offset = 15 + byte_len(content_type)
+    if header.kind != 2 || header.channel != channel || data.len() != id_offset + 1 + byte_len(id) ||
+        mock_word(data, 0, 2) != 60 || mock_word(data, 2, 2) != 0 ||
+        mock_word(data, 12, 2) != 0x8080 || data.at(14) != Some(byte_len(content_type) as u8) ||
+        data.at(id_offset) != Some(byte_len(id) as u8) {
+        return Err(MockError.Protocol)
+    }
+    for index in 0..byte_len(content_type) {
+        if data.at(15 + index) != Some(byte_at(content_type, index) as u8) { return Err(MockError.Protocol) }
+    }
+    for index in 0..byte_len(id) {
+        if data.at(id_offset + 1 + index) != Some(byte_at(id, index) as u8) { return Err(MockError.Protocol) }
+    }
+
+    let returned = try mock_method_payload(60, 50)
+    defer returned.destroy()
+    try mock_write(returned, 312, 2)
+    try mock_write(returned, 8, 1)
+    returned.append_str("NO_ROUTE") catch |_| { return Err(MockError.Io) }
+    try mock_write(returned, 0, 1)
+    try mock_write(returned, 3, 1)
+    returned.append_str("key") catch |_| { return Err(MockError.Io) }
+    try mock_write_frame(stream, 1, channel, returned)
+    try mock_write_frame(stream, 2, channel, data)
+    let mut remaining = mock_word(data, 4, 8)
+    while remaining > 0 {
+        let body = try mock_read_frame(stream)
+        defer body.destroy()
+        let size = body.payload.len() as u64
+        if body.kind != 3 || body.channel != channel || size == 0 || size > remaining {
+            return Err(MockError.Protocol)
+        }
+        try mock_write_frame(stream, 3, channel, body.payload)
+        remaining -= size
+    }
+    return mock_send_ack(stream, channel, tag, false)
+}
+
 fn mock_send_ack(stream: MockStream, channel: u16, delivery_tag: u64,
     multiple: bool,
 ) -> Result[void, MockError] {
@@ -347,10 +394,20 @@ fn mock_serve(stream: MockStream, scenario: i64) -> Result[void, MockError] {
         }
         if frame.is_method(60, 40) {
             let channel = frame.channel
+            let mandatory = frame.payload.at(frame.payload.len() - 1) == Some(1 as u8)
             frame.destroy()
-            try mock_consume_publish(stream)
             let tag = tags[channel as i64] + 1
             tags[channel as i64] = tag
+            if scenario == SCENARIO_MANDATORY_RETURN {
+                if mandatory {
+                    try mock_return_publish(stream, channel, tag as u64)
+                } else {
+                    try mock_consume_publish(stream)
+                    try mock_send_ack(stream, channel, tag as u64, false)
+                }
+                continue
+            }
+            try mock_consume_publish(stream)
             if mock_scenario_confirms(scenario) &&
                 scenario != SCENARIO_CHANNEL_CLOSE &&
                 scenario != SCENARIO_CONNECTION_CLOSE &&

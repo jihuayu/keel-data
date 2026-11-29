@@ -136,6 +136,49 @@ fn test_sibling_channel_rpc(mgr: TaskMgr) -> void {
         "Channel.Close dispatches the sibling Ack")
 }
 
+fn test_mandatory_return(mgr: TaskMgr) -> void {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| {
+        return fail[void]("bind mandatory publish broker")
+    }
+    defer listener.close()
+    let brokers = launch(listener, SCENARIO_MANDATORY_RETURN, 1, mgr)
+    defer brokers.destroy()
+    let pool = open_pool(listener)
+    defer { pool.destroy() catch |_| { fail[void]("destroy mandatory publish pool") } }
+    let payload = body()
+    defer payload.destroy()
+    let empty = Bytes.owned_with_capacity(0) catch |_| { return fail[void]("allocate empty body") }
+    defer empty.destroy()
+
+    let channel = pool.acquire_channel_with_confirms(deadline()) catch |_| {
+        return fail[void]("acquire mandatory publisher")
+    }
+    let plain = publish(channel, payload)
+    let seqno = channel.publish("", "key", payload, "text/plain", true) catch |_| {
+        return fail[void]("publish mandatory body")
+    }
+    let empty_seqno = channel.publish("", "key", empty, "text/plain", true) catch |_| {
+        return fail[void]("publish mandatory empty body")
+    }
+    let result = confirmed(channel, seqno)
+    assert_msg(result.seqno == seqno && result.outcome == ConfirmOutcome.Ack, "mandatory Ack sequence")
+    let returned = result.returned orelse { return fail[void]("missing returned publish") }
+    let rest = channel.wait_for_all(deadline()) catch |_| { return fail[void]("take remaining confirms") }
+    defer rest.destroy()
+    assert_eq(rest.len(), 2)
+    assert_msg(rest.index_get(0).seqno == plain && rest.index_get(0).returned == None,
+        "unrelated acknowledgement has no return metadata")
+    let empty_result = rest.index_get(1)
+    assert_msg(empty_result.seqno == empty_seqno && empty_result.outcome == ConfirmOutcome.Ack,
+        "empty mandatory publish is settled")
+    let empty_return = empty_result.returned orelse { return fail[void]("missing empty return") }
+    assert_msg(empty_return.body_size == 0, "empty return finishes at the header")
+    channel.release() catch |_| { fail[void]("release mandatory publisher") }
+    assert_msg(returned.reply_code == 312 && returned.reply_text == "NO_ROUTE" &&
+        returned.exchange == "" && returned.routing_key == "key" && returned.body_size == 1,
+        "returned metadata survives lease release")
+}
+
 fn test_cumulative_ack(mgr: TaskMgr) -> void {
     let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| {
         return fail[void]("bind cumulative confirm broker")
@@ -259,6 +302,7 @@ fn main() -> void {
     defer mgr.destroy()
     test_clean_reuse(mgr)
     test_sibling_channel_rpc(mgr)
+    test_mandatory_return(mgr)
     test_cumulative_ack(mgr)
     test_channel_only_eviction(mgr)
     test_mark_broken_channel(mgr)
