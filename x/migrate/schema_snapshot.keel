@@ -20,13 +20,16 @@ pub fn build_sql_schema(fs: OsFs, up_files: []String, max_file_bytes: i64,
     }
     let schema = SqlSchema.for_dialect(sql_dialect)
     errdefer schema.destroy()
+    let mut active_schema = ""
     for index in 0..up_files.len {
         let path = up_files[index]
         let ddl = fs.read_to_string(path, max_file_bytes) catch |error| { return Err(SqlSchemaErr.File(path, error)) }
         let tokens = try sql_schema_tokens_for(ddl, sql_dialect)
         defer tokens.destroy()
-        let mut parser = SchemaDdl { tokens: tokens, dialect: dialect, schema: schema }
-        try parser.apply()
+        let mut parser = SchemaDdl {
+            tokens: tokens, dialect: dialect, schema: schema, active_schema: active_schema,
+        }
+        active_schema = try parser.apply()
     }
     return Ok(schema)
 }
@@ -40,13 +43,17 @@ struct SchemaDdl {
     tokens: SqlTokens,
     dialect: MigrateDialect,
     schema: SqlSchema,
+    active_schema: String,
 }
 
 impl SchemaDdl {
-    fn apply(mut self) -> Result[void, SqlSchemaErr] {
+    fn apply(mut self) -> Result[String, SqlSchemaErr] {
         while !self.tokens.ended() {
             if self.tokens.take_symbol(";") { continue }
-            if self.tokens.take_word("create") {
+            if self.tokens.take_word("use") {
+                if self.dialect != MigrateDialect.MySql { return Err(self.tokens.unsupported()) }
+                self.active_schema = try self.tokens.name()
+            } else if self.tokens.take_word("create") {
                 try self.create()
             } else if self.tokens.take_word("alter") {
                 try self.alter()
@@ -57,7 +64,14 @@ impl SchemaDdl {
             }
             if !self.tokens.ended() { try self.tokens.require_symbol(";") }
         }
-        return Ok(void)
+        return Ok(self.active_schema)
+    }
+
+    fn ddl_table_name(self, name: SqlTableName) -> SqlTableName {
+        if self.dialect == MigrateDialect.MySql && name.schema == "" && self.active_schema != "" {
+            return SqlTableName { schema: self.active_schema, name: name.name }
+        }
+        return name
     }
 
     fn create(mut self) -> Result[void, SqlSchemaErr] {
@@ -93,7 +107,7 @@ impl SchemaDdl {
 
     fn create_table(mut self) -> Result[void, SqlSchemaErr] {
         let guarded = try self.if_exists(true)
-        let name = self.schema.default_table_name(try self.tokens.table_name())
+        let name = self.schema.default_table_name(self.ddl_table_name(try self.tokens.table_name()))
         if name.schema == "" { return Err(SqlSchemaErr.UnknownTable(name.name)) }
         let table = try self.table_definition(name)
         if guarded && self.schema.exact_index(name) != None {
@@ -280,7 +294,7 @@ impl SchemaDdl {
 
     fn alter(mut self) -> Result[void, SqlSchemaErr] {
         try self.tokens.require_word("table")
-        let index = try self.schema.resolve(try self.tokens.table_name())
+        let index = try self.schema.resolve(self.ddl_table_name(try self.tokens.table_name()))
         let table = self.schema.table_at(index)
         if self.tokens.take_word("add") {
             let _column = self.tokens.take_word("column")
@@ -332,7 +346,7 @@ impl SchemaDdl {
         if self.tokens.take_word("index") { return self.skip_index() }
         try self.tokens.require_word("table")
         let guarded = try self.if_exists(false)
-        let name = try self.tokens.table_name()
+        let name = self.ddl_table_name(try self.tokens.table_name())
         let index = self.schema.resolve(name) catch |error| {
             if guarded {
                 if let SqlSchemaErr.UnknownTable(_) = error { return Ok(void) }

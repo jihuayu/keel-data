@@ -19,8 +19,10 @@ a schema.
 
 Unqualified DDL and queries use `public` for PostgreSQL and `main` for
 SQLite. Qualify names in other schemas, including attached SQLite databases.
-MySQL snapshots require database-qualified table names because the selected
-database is unknown offline.
+The MySQL builder honors `USE` for subsequent unqualified DDL; without an
+active database, MySQL snapshots require database-qualified table names.
+MySQL queries always require qualification because the selected database is
+not stored in the snapshot.
 
 The builder covers concrete `CREATE TABLE` declarations, column additions,
 drops and renames, table renames and drops, and `SET/DROP NOT NULL`. It

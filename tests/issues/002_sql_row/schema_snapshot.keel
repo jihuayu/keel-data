@@ -126,3 +126,17 @@ test "prefers SQLite temp tables for unqualified names" {
     let fallback = schema.resolve(SqlTableName { schema: "", name: "main_only" }) catch |_| { assert(false); return }
     assert_eq(schema.table_at(fallback).name.schema, "main")
 }
+
+test "drops MySQL tables in the active schema" {
+    let fs = OsFs.open("tests/issues/002_sql_row") catch |_| { assert(false); return }
+    defer fs.destroy()
+    let paths = ["mysql_active_schema.sql", "mysql_drop_active_schema.sql"]
+    let schema = build_sql_schema(fs, paths[0..2], 8192, MigrateDialect.MySql) catch |_| { assert(false); return }
+    defer schema.destroy()
+    match schema.resolve(SqlTableName { schema: "app", name: "widgets" }) {
+        Err(SqlSchemaErr.UnknownTable(_)) => {},
+        _ => assert(false),
+    }
+    let other = schema.resolve(SqlTableName { schema: "other", name: "widgets" }) catch |_| { assert(false); return }
+    assert_eq(schema.table_at(other).name.schema, "other")
+}
