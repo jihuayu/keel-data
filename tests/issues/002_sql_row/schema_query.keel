@@ -4,7 +4,7 @@ import models
 
 import std.fs.{OsFs}
 import x.migrate.{MigrateDialect, build_sql_schema}
-import x.sql.{SqlSchema, SqlSchemaErr}
+import x.sql.{SqlSchema, SqlSchemaDialect, SqlSchemaErr}
 
 fn check_queries(schema: SqlSchema) -> Result[void, SqlSchemaErr] {
     let id = 4
@@ -130,4 +130,23 @@ test "checks bare column nullability in SQLite aggregate queries" {
     let fs = OsFs.open("tests/issues/002_sql_row") catch |_| { assert(false); return }
     defer fs.destroy()
     sqlite_aggregates(fs) catch |_| { assert(false) }
+}
+
+test "counts MySQL placeholders after adjacent minus operators" {
+    let schema = SqlSchema.for_dialect(SqlSchemaDialect.MySql)
+    defer schema.destroy()
+    schema.verify_sql("SELECT 1--?", 1) catch |_| { assert(false) }
+    match schema.verify_sql("SELECT 1--?", 0) {
+        Err(SqlSchemaErr.ParameterArity(expected, supplied)) => {
+            assert_eq(expected, 1)
+            assert_eq(supplied, 0)
+        },
+        _ => assert(false),
+    }
+    for statement in ["SELECT 1-- ?", "SELECT 1--\t?", "SELECT 1 # ?"] {
+        schema.verify_sql(statement, 0) catch |_| { assert(false) }
+    }
+    let sqlite = SqlSchema.for_dialect(SqlSchemaDialect.Sqlite)
+    defer sqlite.destroy()
+    sqlite.verify_sql("SELECT 1--?", 0) catch |_| { assert(false) }
 }

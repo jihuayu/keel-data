@@ -43,7 +43,8 @@ expressions. Result labels preserve SQLite and MySQL spelling. PostgreSQL
 folds unquoted names to lowercase. Row fields match result labels exactly.
 The verifier counts `?` placeholders or checks contiguous `$1` through
 `$N` markers, including repeated and reordered markers. It ignores markers
-inside quoted strings and supported comments. An outer join makes projected
+inside quoted strings and supported comments. MySQL recognizes `#` comments
+and requires whitespace or a control character after `--`. An outer join makes projected
 columns from the unmatched side nullable. An ungrouped SQLite query using a
 built-in aggregate also makes source columns nullable on empty input.
 Computed expressions are generally
