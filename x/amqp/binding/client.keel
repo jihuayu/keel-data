@@ -70,6 +70,8 @@ impl BindingClient {
         timeout_ms: i64,
     ) -> Result[BindingClient, AmqpTlsError] {
         if timeout_ms < 1 {
+            let mut owned_session = move session
+            owned_session.destroy()
             return Err(AmqpTlsError.Invalid("invalid AMQP binding operation timeout"))
         }
         return BindingClient.open_with_deadline(
@@ -85,7 +87,11 @@ impl BindingClient {
         deadline_ns: u64,
     ) -> Result[BindingClient, AmqpTlsError] {
         let deadline = binding_deadline_from_u64(deadline_ns)
-        let state = try binding_buffer(sizeof[BindingClientState]())
+        let state = binding_buffer(sizeof[BindingClientState]()) catch |e| {
+            let mut owned_session = move session
+            owned_session.destroy()
+            return Err(e)
+        }
         binding_state_store(state, BindingClientState { session: session, channel: channel, active: false })
         let client = BindingClient { state: state, deadline_ns: deadline }
         client.channel_open() catch |e| {
