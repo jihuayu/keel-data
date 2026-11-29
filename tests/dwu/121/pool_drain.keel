@@ -132,6 +132,47 @@ fn test_drain_active_and_waiting(mgr: TaskMgr) -> void {
         stats.connections == 0, "drain cleaned every resource and waiter")
 }
 
+fn test_drain_during_sibling_open(mgr: TaskMgr) -> void {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| {
+        return fail[void]("bind delayed channel broker")
+    }
+    defer listener.close()
+    let brokers = launch(listener, SCENARIO_DRAIN, 1, mgr)
+    defer brokers.destroy()
+    let pool = plain_pool(listener, 1, 2)
+    defer { pool.destroy() catch |_| { fail[void]("destroy delayed channel pool") } }
+    let held = pool.acquire_channel(deadline()) catch |_| { return fail[void]("hold sibling lease") }
+    let token = pool.task_arg()
+    let outcome = Channel.create(1)
+    defer outcome.destroy()
+    let opening = TaskScope.create(mgr, deadline())
+    opening.spawn(move || {
+        let task_pool = AmqpPool.from_task_arg(token) orelse { return fail[void]("share delayed channel pool") }
+        let lease = task_pool.acquire_channel(deadline()) catch |error| {
+            outcome.send(if error == AmqpPoolError.Closed { 1 } else { 2 }) catch |_| {}
+            return
+        }
+        outcome.send(0) catch |_| {}
+        lease.release() catch |_| {}
+    }) catch |_| { return fail[void]("spawn delayed channel opener") }
+    let reserved_by = monotonic_now_ns() + 1000000000
+    while pool.stats().channels < 2 && monotonic_now_ns() < reserved_by { pause(1) }
+    assert_eq(pool.stats().channels, 2)
+
+    let draining = TaskScope.create(mgr, deadline())
+    draining.spawn(move || {
+        let task_pool = AmqpPool.from_task_arg(token) orelse { return fail[void]("share pool with drain task") }
+        task_pool.drain(deadline()) catch |_| { fail[void]("drain during sibling channel open") }
+    }) catch |_| { return fail[void]("spawn drain during channel open") }
+    assert_eq(opening.join(), 0)
+    opening.destroy()
+    assert_eq(channel_code(outcome.recv(), "read delayed channel result"), 1)
+    assert_msg(held.is_open(), "drain preserved the already leased sibling")
+    held.release() catch |_| { fail[void]("release sibling during drain") }
+    assert_eq(draining.join(), 0)
+    draining.destroy()
+}
+
 fn test_drain_deadline_invalidates(mgr: TaskMgr) -> void {
     let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| {
         return fail[void]("bind deadline drain broker")
@@ -443,6 +484,7 @@ fn main() -> void {
     let mgr = TaskMgr.isolated(4, 0)
     defer mgr.destroy()
     test_drain_active_and_waiting(mgr)
+    test_drain_during_sibling_open(mgr)
     test_drain_deadline_invalidates(mgr)
     test_close_immediate(mgr)
     for shutdown in 0..3 {

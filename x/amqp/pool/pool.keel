@@ -1564,9 +1564,8 @@ struct PoolChannelOpenOutcome {
 }
 
 fn pool_open_reserved_channel(pool: AmqpPool, mut state: AmqpPoolState, connection_slot: i64,
-    channel_slot: i64, confirms: bool, acquire_deadline: i64,
+    channel_slot: i64, confirms: bool, deadline_ns: i64,
 ) -> Result[PoolChannelOpenOutcome, AmqpPoolError] {
-    let deadline_ns = pool_min_deadline(acquire_deadline, pool_deadline_after(state.config.operation_timeout_ms))
     let connection = state.conns.index_get(connection_slot)
     let reference = connection.runtime orelse { return Err(AmqpPoolError.InvalidLease) }
     let runtime = conn_runtime_load(reference)
@@ -1629,13 +1628,7 @@ fn pool_open_reserved_channel(pool: AmqpPool, mut state: AmqpPoolState, connecti
         channel.active = true
         channel_runtime_store(channel_entry.runtime, channel)
     }
-    if state.phase != PoolPhase.Open {
-        return Err(AmqpPoolError.Closed)
-    }
-    if is_canceled() { return Err(AmqpPoolError.Canceled) }
-    if pool_expired(deadline_ns) { return Err(AmqpPoolError.TimedOut) }
-    pool_set_channel_phase(runtime_ref, channel_slot, ChannelPhase.Leased)
-    state.active_channels += 1
+    pool_set_channel_phase(runtime_ref, channel_slot, ChannelPhase.Open)
     return Ok(PoolChannelOpenOutcome {
         state: state, channel_id: channel_id, generation: generation,
     })
@@ -1903,13 +1896,31 @@ fn pool_provision(pool: AmqpPool, capacity: PoolCapacity,
     }
 
     let channel_slot = try pool_reserve_channel(state, slot)
+    let channel_deadline = pool_min_deadline(deadline_ns, pool_deadline_after(state.config.operation_timeout_ms))
     let result = pool_open_reserved_channel(pool, state, slot, channel_slot,
-        mode == PoolRequestMode.Confirms, deadline_ns) catch |error| {
+        mode == PoolRequestMode.Confirms, channel_deadline) catch |error| {
+        // The dispatcher already retired a channel the broker rejected.
+        match error {
+            AmqpPoolError.Broker(channel, _, _, _, _) => {
+                if channel != 0 { return Err(error) }
+            },
+            _ => {},
+        }
         let current = pool_evict_connection(pool_state_load(pool.state), slot)
         pool_state_store(pool.state, current)
         return Err(error)
     }
-    pool_state_store(pool.state, result.state)
+    state = result.state
+    pool_state_store(pool.state, state)
+    // Draining or an expired checkout can leave the newly opened channel
+    // idle, so existing leases on this connection can continue.
+    if state.phase != PoolPhase.Open { return Err(AmqpPoolError.Closed) }
+    if is_canceled() { return Err(AmqpPoolError.Canceled) }
+    if pool_expired(channel_deadline) { return Err(AmqpPoolError.TimedOut) }
+    let reference = entry.runtime orelse { return Err(AmqpPoolError.InvalidLease) }
+    pool_set_channel_phase(reference, channel_slot, ChannelPhase.Leased)
+    state.active_channels += 1
+    pool_state_store(pool.state, state)
     return Ok(Some(pool_grant(entry, slot, channel_slot, result.generation, result.channel_id)))
 }
 
@@ -2628,7 +2639,7 @@ fn pool_read_deadline(pool: AmqpPool, deadline_ns: i64) -> Result[i64, AmqpPoolE
     return Ok(pool_min_deadline(deadline_ns, pool_deadline_after(state.config.operation_timeout_ms)))
 }
 
-fn pool_poll_for_lease(lease: ChannelLease, state: AmqpPoolState, deadline: i64) -> Result[void, AmqpPoolError] {
+fn pool_poll_for_lease(lease: ChannelLease, state: AmqpPoolState, deadline: i64) -> Result[bool, AmqpPoolError] {
     let pool = lease.pool
     defer pool.unlock()
     if is_canceled() { return Err(AmqpPoolError.Canceled) }
@@ -2639,13 +2650,13 @@ fn pool_poll_for_lease(lease: ChannelLease, state: AmqpPoolState, deadline: i64)
     if let Some(error) = outcome.error {
         match error {
             AmqpPoolError.Broker(channel, _, _, _, _) => {
-                if channel != 0 && channel != lease.channel_id { return Ok(void) }
+                if channel != 0 && channel != lease.channel_id { return Ok(true) }
             },
             _ => {},
         }
         return Err(error)
     }
-    return Ok(void)
+    return Ok(!outcome.skipped)
 }
 
 impl ChannelLease {
@@ -2739,6 +2750,8 @@ impl ChannelLease {
             entry.id != self.channel_id {
             return Err(AmqpPoolError.InvalidLease)
         }
+        if is_canceled() { return Err(AmqpPoolError.Canceled) }
+        if pool_expired(operation_deadline) { return Err(AmqpPoolError.TimedOut) }
         let mut channel = channel_runtime_load(entry.runtime)
         if !channel.active { return Err(AmqpPoolError.Confirm(ConfirmError.ChannelPaused)) }
         if channel.confirm != confirm {
@@ -2822,23 +2835,12 @@ impl ChannelLease {
         let deadline = try pool_read_deadline(self.pool, deadline_ns)
         while true {
             if pool_expired(deadline) { return Err(AmqpPoolError.TimedOut) }
-            let mut state = try pool_lock_wire(self.pool, self.connection_slot, self.connection_generation, deadline)
+            let state = try pool_lock_wire(self.pool, self.connection_slot, self.connection_generation, deadline)
             if !pool_lease_matches(state, self) {
                 self.pool.unlock()
                 return Err(AmqpPoolError.ChannelClosed(self.channel_id))
             }
-            let outcome = pool_poll_frame(self.pool, state, self.connection_slot, deadline)
-            state = outcome.state
-            pool_state_store(self.pool.state, state)
-            pool_notify_waiters(state)
-            self.pool.unlock()
-            match outcome.error {
-                Some(error) => { return Err(error) },
-                None => {
-                    if outcome.skipped { continue }
-                    return Ok(void)
-                },
-            }
+            if try pool_poll_for_lease(self, state, deadline) { return Ok(void) }
         }
         return Err(AmqpPoolError.Closed)
     }
@@ -2880,7 +2882,7 @@ impl ChannelLease {
                 self.pool.unlock()
                 return Ok(owned)
             }
-            try pool_poll_for_lease(self, state, deadline)
+            let _ = try pool_poll_for_lease(self, state, deadline)
         }
         return Err(AmqpPoolError.Closed)
     }
@@ -2902,7 +2904,7 @@ impl ChannelLease {
                 return Err(AmqpPoolError.ChannelClosed(self.channel_id))
             }
             if tracker.inflight() != 0 {
-                try pool_poll_for_lease(self, state, deadline)
+                let _ = try pool_poll_for_lease(self, state, deadline)
                 continue
             }
             let results = Vec[PublishConfirmation].try_owned_with_capacity(0) orelse {
@@ -3037,6 +3039,12 @@ impl AmqpPool {
             return Ok(void)
         }
         state.phase = PoolPhase.Closing
+        for slot in 0..state.conns.len() {
+            let entry = state.conns.index_get(slot)
+            if entry.phase == ConnPhase.Opening {
+                if let Some(token) = entry.io { unsafe { keel_cancel_trigger(token) } }
+            }
+        }
         pool_wake_waiters(state)
         pool_state_store(self.state, state)
         self.unlock()

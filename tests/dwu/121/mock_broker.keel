@@ -380,6 +380,7 @@ fn mock_serve(stream: MockStream, scenario: i64) -> Result[void, MockError] {
         if frame.is_method(20, 10) {
             let channel = frame.channel
             frame.destroy()
+            if scenario == SCENARIO_DRAIN && channel == 2 { mock_pause(200) }
             try mock_send_channel_open_ok(stream, channel)
             if scenario == SCENARIO_DROP_IDLE {
                 mock_pause(50)
