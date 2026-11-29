@@ -401,7 +401,7 @@ impl PlainSession {
         }
     }
 
-    fn send_frame(mut self, kind: i64, channel: u16, payload: ByteBuffer,
+    fn send_frame(self, kind: i64, channel: u16, payload: ByteBuffer,
         deadline_ns: i64,
     ) -> Result[void, AmqpPoolError] {
         if !self.is_open() { return Err(AmqpPoolError.Closed) }
@@ -423,37 +423,12 @@ impl PlainSession {
         try pool_write(out, size as u64, 4)
         out.append_bytes(payload) catch |error| { return Err(pool_bytes(error)) }
         try pool_write(out, 206, 1)
-        let mut offset = 0
-        while offset < out.len() {
-            if pool_expired(deadline_ns) { return Err(AmqpPoolError.TimedOut) }
-            let chunk = if offset == 0 {
-                out.slice_owned(0, out.len()) catch |error| { return Err(pool_bytes(error)) }
-            } else {
-                out.slice_owned(offset, out.len()) catch |error| { return Err(pool_bytes(error)) }
-            }
-            defer chunk.destroy()
-            let sent = self.stream.send_bytes(chunk) catch |error| {
-                self.destroy()
-                return Err(AmqpPoolError.Network(error))
-            }
-            if sent <= 0 {
-                self.destroy()
-                return Err(AmqpPoolError.Closed)
-            }
-            offset += sent
-        }
-        return Ok(void)
+        return plain_send_all(self.stream, out, deadline_ns)
     }
 
-    fn read_frame(mut self, deadline_ns: i64) -> Result[AmqpTlsFrame, AmqpPoolError] {
+    fn read_frame(self, deadline_ns: i64) -> Result[AmqpTlsFrame, AmqpPoolError] {
         if !self.is_open() { return Err(AmqpPoolError.Closed) }
-        let header = plain_recv_exact(self.stream, 7, deadline_ns) catch |error| {
-            match error {
-                AmqpPoolError.Closed => { self.destroy() },
-                _ => {},
-            }
-            return Err(error)
-        }
+        let header = try plain_recv_exact(self.stream, 7, deadline_ns)
         defer header.destroy()
         let kind = pool_word(header, 0, 1) as i64
         let channel = pool_word(header, 1, 2) as u16
@@ -464,13 +439,9 @@ impl PlainSession {
             ((kind == 2 || kind == 3) && channel == 0) || channel > self.channel_max {
             return Err(AmqpPoolError.Protocol("invalid AMQP frame header"))
         }
-        let data = plain_recv_exact(self.stream, size + 1, deadline_ns) catch |error| {
-            self.destroy()
-            return Err(error)
-        }
+        let data = try plain_recv_exact(self.stream, size + 1, deadline_ns)
         if data.at(size) != Some(206 as u8) {
             data.destroy()
-            self.destroy()
             return Err(AmqpPoolError.Protocol("invalid AMQP frame end"))
         }
         data.set_len(size)
@@ -509,21 +480,15 @@ fn plain_recv_exact(stream: TcpStream, size: i64, deadline_ns: i64) -> Result[By
     return Ok(out)
 }
 
-fn plain_expect_method(stream: TcpStream, frame_max: i64, channel_max: u16,
-    class_id: u16, method_id: u16, deadline_ns: i64,
+fn plain_expect_method(session: PlainSession, class_id: u16, method_id: u16,
+    deadline_ns: i64,
 ) -> Result[AmqpTlsFrame, AmqpPoolError] {
     while true {
-        let mut session = PlainSession {
-            stream: stream, frame_max: frame_max, channel_max: channel_max, heartbeat_secs: 0,
-        }
         let frame = try session.read_frame(deadline_ns)
-        if pool_frame_method(frame, class_id, method_id) { return Ok(frame) }
-        if frame.kind == 8 {
-            frame.destroy()
-            continue
-        }
+        if frame.channel == 0 && pool_frame_method(frame, class_id, method_id) { return Ok(frame) }
+        let heartbeat = frame.kind == 8
         frame.destroy()
-        return Err(AmqpPoolError.Protocol("unexpected AMQP connection method"))
+        if !heartbeat { return Err(AmqpPoolError.Protocol("unexpected AMQP connection method")) }
     }
     return Err(AmqpPoolError.Closed)
 }
@@ -541,96 +506,53 @@ fn plain_connect(endpoint: AmqpEndpoint, config: AmqpPoolConfig,
     }
     let connect_deadline = pool_min_deadline(deadline_ns,
         pool_deadline_after(config.connect_timeout_ms))
-    let mut stream = TcpStream.connect(endpoint.host, endpoint.port) catch |error| {
+    let stream = TcpStream.connect(endpoint.host, endpoint.port) catch |error| {
         return Err(AmqpPoolError.Network(error))
     }
-    let protocol = pool_buffer(8) catch |error| {
-        stream.close()
-        return Err(error)
-    }
-    defer protocol.destroy()
-    pool_text(protocol, "AMQP") catch |error| {
-        stream.close()
-        return Err(error)
-    }
-    pool_write(protocol, 0x00000901, 4) catch |error| {
-        stream.close()
-        return Err(error)
-    }
-    plain_send_all(stream, protocol, connect_deadline) catch |error| {
-        stream.close()
-        return Err(error)
-    }
-
-    let start = plain_expect_method(stream, config.frame_max, 0, CONNECTION_CLASS, 10,
-        connect_deadline) catch |error| {
-        stream.close()
-        return Err(error)
-    }
-    defer start.destroy()
-    let mut fields = PoolFields { data: start.payload, pos: 4 }
-    if (try fields.number(2)) != 9 {
-        stream.close()
-        return Err(AmqpPoolError.Protocol("expected AMQP 0-9-1 Start"))
-    }
-    try fields.skip_string(4)
-    let mechanisms = fields.string(4) catch |error| {
-        stream.close()
-        return Err(error)
-    }
-    let locales = fields.string(4) catch |error| {
-        stream.close()
-        return Err(error)
-    }
-    fields.done() catch |error| {
-        stream.close()
-        return Err(error)
-    }
-    if !pool_contains_token(mechanisms, "PLAIN") || !pool_contains_token(locales, "en_US") {
-        stream.close()
-        return Err(AmqpPoolError.Protocol("broker did not offer PLAIN and en_US"))
-    }
-
-    let start_ok = pool_method(CONNECTION_CLASS, 11) catch |error| {
-        stream.close()
-        return Err(error)
-    }
-    defer start_ok.destroy()
-    pool_write(start_ok, 0, 4) catch |error| { stream.close(); return Err(error) }
-    pool_shortstr(start_ok, "PLAIN") catch |error| { stream.close(); return Err(error) }
-    pool_write(start_ok, (2 + byte_len(user) + byte_len(password)) as u64, 4) catch |error| {
-        stream.close()
-        return Err(error)
-    }
-    pool_write(start_ok, 0, 1) catch |error| { stream.close(); return Err(error) }
-    pool_text(start_ok, user) catch |error| { stream.close(); return Err(error) }
-    pool_write(start_ok, 0, 1) catch |error| { stream.close(); return Err(error) }
-    pool_text(start_ok, password) catch |error| { stream.close(); return Err(error) }
-    pool_shortstr(start_ok, "en_US") catch |error| { stream.close(); return Err(error) }
     let mut session = PlainSession {
         stream: stream, frame_max: config.frame_max, channel_max: 0, heartbeat_secs: 0,
     }
-    session.send_frame(1, 0, start_ok, connect_deadline) catch |error| {
-        stream.close()
-        return Err(error)
+    errdefer session.destroy()
+    let protocol = try pool_buffer(8)
+    defer protocol.destroy()
+    try pool_text(protocol, "AMQP")
+    try pool_write(protocol, 0x00000901, 4)
+    try plain_send_all(stream, protocol, connect_deadline)
+
+    let start = try plain_expect_method(session, CONNECTION_CLASS, 10, connect_deadline)
+    defer start.destroy()
+    let mut fields = PoolFields { data: start.payload, pos: 4 }
+    if (try fields.number(2)) != 9 {
+        return Err(AmqpPoolError.Protocol("expected AMQP 0-9-1 Start"))
+    }
+    try fields.skip_string(4)
+    let mechanisms = try fields.string(4)
+    let locales = try fields.string(4)
+    try fields.done()
+    if !pool_contains_token(mechanisms, "PLAIN") || !pool_contains_token(locales, "en_US") {
+        return Err(AmqpPoolError.Protocol("broker did not offer PLAIN and en_US"))
     }
 
-    let tune = plain_expect_method(stream, config.frame_max, 0, CONNECTION_CLASS, 30,
-        connect_deadline) catch |error| {
-        stream.close()
-        return Err(error)
-    }
+    let start_ok = try pool_method(CONNECTION_CLASS, 11)
+    defer start_ok.destroy()
+    try pool_write(start_ok, 0, 4)
+    try pool_shortstr(start_ok, "PLAIN")
+    try pool_write(start_ok, (2 + byte_len(user) + byte_len(password)) as u64, 4)
+    try pool_write(start_ok, 0, 1)
+    try pool_text(start_ok, user)
+    try pool_write(start_ok, 0, 1)
+    try pool_text(start_ok, password)
+    try pool_shortstr(start_ok, "en_US")
+    try session.send_frame(1, 0, start_ok, connect_deadline)
+
+    let tune = try plain_expect_method(session, CONNECTION_CLASS, 30, connect_deadline)
     defer tune.destroy()
     let mut tune_fields = PoolFields { data: tune.payload, pos: 4 }
     let offered_channels = (try tune_fields.number(2)) as i64
     let offered_frame = (try tune_fields.number(4)) as i64
     let offered_heartbeat = (try tune_fields.number(2)) as i64
-    tune_fields.done() catch |error| {
-        stream.close()
-        return Err(error)
-    }
+    try tune_fields.done()
     if offered_frame != 0 && offered_frame < 4096 {
-        stream.close()
         return Err(AmqpPoolError.Protocol("broker frame_max is below 4096"))
     }
     let negotiated_channels = pool_negotiate_limit(config.channel_max as i64, offered_channels)
@@ -639,47 +561,29 @@ fn plain_connect(endpoint: AmqpEndpoint, config: AmqpPoolConfig,
     let heartbeat = pool_negotiate_limit(config.heartbeat_secs as i64, offered_heartbeat)
     if channel_max < 1 || channel_max > 65535 || frame_max < 4096 || frame_max > 16777216 ||
         heartbeat < 0 || heartbeat > 65535 {
-        stream.close()
         return Err(AmqpPoolError.Protocol("invalid negotiated AMQP connection limits"))
     }
-    let tune_ok = pool_method(CONNECTION_CLASS, 31) catch |error| {
-        stream.close()
-        return Err(error)
-    }
+    let tune_ok = try pool_method(CONNECTION_CLASS, 31)
     defer tune_ok.destroy()
-    pool_write(tune_ok, channel_max as u64, 2) catch |error| { stream.close(); return Err(error) }
-    pool_write(tune_ok, frame_max as u64, 4) catch |error| { stream.close(); return Err(error) }
-    pool_write(tune_ok, heartbeat as u64, 2) catch |error| { stream.close(); return Err(error) }
-    let mut negotiated = PlainSession {
-        stream: stream, frame_max: frame_max, channel_max: channel_max as u16,
-        heartbeat_secs: heartbeat as u16,
-    }
-    negotiated.send_frame(1, 0, tune_ok, connect_deadline) catch |error| {
-        stream.close()
-        return Err(error)
-    }
+    try pool_write(tune_ok, channel_max as u64, 2)
+    try pool_write(tune_ok, frame_max as u64, 4)
+    try pool_write(tune_ok, heartbeat as u64, 2)
+    try session.send_frame(1, 0, tune_ok, connect_deadline)
+    session.frame_max = frame_max
+    session.channel_max = channel_max as u16
+    session.heartbeat_secs = heartbeat as u16
 
-    let open = pool_method(CONNECTION_CLASS, 40) catch |error| {
-        stream.close()
-        return Err(error)
-    }
+    let open = try pool_method(CONNECTION_CLASS, 40)
     defer open.destroy()
-    pool_shortstr(open, endpoint.vhost) catch |error| { stream.close(); return Err(error) }
-    pool_write(open, 0, 2) catch |error| { stream.close(); return Err(error) }
-    negotiated.send_frame(1, 0, open, connect_deadline) catch |error| {
-        stream.close()
-        return Err(error)
-    }
-    let open_ok = plain_expect_method(negotiated.stream, negotiated.frame_max,
-        negotiated.channel_max, CONNECTION_CLASS, 41, connect_deadline) catch |error| {
-        negotiated.destroy()
-        return Err(error)
-    }
+    try pool_shortstr(open, endpoint.vhost)
+    try pool_write(open, 0, 2)
+    try session.send_frame(1, 0, open, connect_deadline)
+    let open_ok = try plain_expect_method(session, CONNECTION_CLASS, 41, connect_deadline)
     defer open_ok.destroy()
     let mut open_fields = PoolFields { data: open_ok.payload, pos: 4 }
-    open_fields.skip_string(1) catch |error| { negotiated.destroy(); return Err(error) }
-    open_fields.done() catch |error| { negotiated.destroy(); return Err(error) }
-    return Ok(negotiated)
+    try open_fields.skip_string(1)
+    try open_fields.done()
+    return Ok(session)
 }
 
 fn plain_send_all(stream: TcpStream, data: ByteBuffer,
