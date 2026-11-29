@@ -1,0 +1,164 @@
+//! Packing, accuracy, merge, footprint, and allocation checks for HyperLogLog.
+
+import x.obs.hyperloglog
+import std.fmt.{fmt_i64}
+
+extern "c" fn keel_rt_audit_alloc_total() -> i64
+
+fn require_estimate(estimate: u64, expected: u64, tolerance_percent: u64, label: String) -> void {
+    let actual = estimate as i64
+    let wanted = expected as i64
+    let difference = if actual >= wanted { actual - wanted } else { wanted - actual }
+    if difference * 100 > wanted * tolerance_percent as i64 {
+        println(label ++ ": estimate=" ++ fmt_i64(actual) ++ " expected=" ++ fmt_i64(wanted))
+    }
+    assert_msg(difference * 100 <= wanted * tolerance_percent as i64,
+        label ++ " within requested tolerance")
+}
+
+fn test_packing_and_rank() -> void {
+    assert_eq(sizeof[HyperLogLog](), 3072)
+    let mut sketch = HyperLogLog.create()
+    sketch.observe_hash(0)
+    assert_eq(sketch.register(0), 53)
+    assert_eq(sketch.register(1), 0)
+
+    // Register index 1 with rank 1, index 2 with rank 2, index 3 with rank 6.
+    sketch.observe_hash((1 as u64 << 52 as u64) | (1 as u64 << 51 as u64))
+    sketch.observe_hash((2 as u64 << 52 as u64) | (1 as u64 << 50 as u64))
+    sketch.observe_hash((3 as u64 << 52 as u64) | (1 as u64 << 46 as u64))
+    assert_eq(sketch.register(0), 53)
+    assert_eq(sketch.register(1), 1)
+    assert_eq(sketch.register(2), 2)
+    assert_eq(sketch.register(3), 6)
+    assert_eq(sketch.register(4), 0)
+
+    // A lower observation never clears a register; a higher one replaces it.
+    sketch.observe_hash((2 as u64 << 52 as u64) | (1 as u64 << 51 as u64))
+    assert_eq(sketch.register(2), 2)
+    sketch.observe_hash((2 as u64 << 52 as u64) | (1 as u64 << 45 as u64))
+    assert_eq(sketch.register(2), 7)
+    assert_eq(sketch.register(1), 1)
+    assert_eq(sketch.register(3), 6)
+}
+
+fn test_empty_duplicates_and_types() -> void {
+    let mut empty = HyperLogLog.create()
+    assert_eq(empty.estimate(), 0 as u64)
+
+    let mut duplicate = HyperLogLog.create()
+    for _ in 0..10_000 { duplicate.observe_u64(7) }
+    require_estimate(duplicate.estimate(), 1, 10, "duplicate integer")
+
+    let mut strings = HyperLogLog.create()
+    for _ in 0..10_000 { strings.observe_str("same-string") }
+    require_estimate(strings.estimate(), 1, 10, "duplicate string")
+
+    let mut mixed = HyperLogLog.create()
+    let mut value = 0
+    while value < 20_000 {
+        if value % 2 == 0 {
+            mixed.observe_u64(value as u64)
+        } else {
+            mixed.observe_str("item-" ++ fmt_i64(value))
+        }
+        value += 1
+    }
+    require_estimate(mixed.estimate(), 20_000, 10, "integer and string inputs")
+}
+
+fn test_accuracy() -> void {
+    for expected in [100 as u64, 1_000 as u64, 10_000 as u64, 100_000 as u64] {
+        let mut sketch = HyperLogLog.create()
+        let mut value = 0
+        while value < expected as i64 {
+            sketch.observe_u64(value as u64)
+            value += 1
+        }
+        require_estimate(sketch.estimate(), expected, 8,
+            "cardinality " ++ fmt_i64(expected as i64))
+    }
+}
+
+fn test_merge() -> void {
+    let mut first = HyperLogLog.create()
+    let mut second = HyperLogLog.create()
+    let mut third = HyperLogLog.create()
+    let mut value = 0
+    while value < 40_000 {
+        first.observe_u64(value as u64)
+        value += 1
+    }
+    while value < 75_000 {
+        second.observe_u64(value as u64)
+        value += 1
+    }
+    while value < 100_000 {
+        third.observe_u64(value as u64)
+        value += 1
+    }
+
+    let mut left = first
+    left.merge(second)
+    left.merge(third)
+    let mut right_part = second
+    right_part.merge(third)
+    let mut right = first
+    right.merge(right_part)
+    assert_msg(left.registers_equal(right), "merge is associative")
+    require_estimate(left.estimate(), 100_000, 8, "merged disjoint shards")
+
+    let mut overlap = HyperLogLog.create()
+    value = 50_000
+    while value < 100_000 {
+        overlap.observe_u64(value as u64)
+        value += 1
+    }
+    let mut union = first
+    union.merge(overlap)
+    require_estimate(union.estimate(), 100_000, 8, "merged overlapping shards")
+
+    let mut unchanged = left
+    unchanged.merge(HyperLogLog.create())
+    assert_msg(unchanged.registers_equal(left), "empty merge preserves registers")
+}
+
+fn test_large_range_guard() -> void {
+    let mut sketch = HyperLogLog.create()
+    let mut index = 0
+    while index < 4096 {
+        sketch.observe_hash(index as u64 << 52 as u64)
+        index += 1
+    }
+    assert_eq(sketch.register(0), 53)
+    assert_eq(sketch.register(4095), 53)
+    assert_msg(sketch.estimate() > 1_000_000_000_000_000_000 as u64, "large-range estimate is guarded")
+}
+
+fn test_footprint_and_allocations() -> void {
+    let mut sketch = HyperLogLog.create()
+    let mut other = HyperLogLog.create()
+    other.observe_u64(99)
+    let before = unsafe { keel_rt_audit_alloc_total() }
+    let mut value = 0
+    while value < 10_000 {
+        sketch.observe_u64(value as u64)
+        sketch.observe_str("stable")
+        value += 1
+    }
+    let _ = sketch.estimate()
+    sketch.merge(other)
+    let _ = sketch.registers_equal(other)
+    assert_eq(unsafe { keel_rt_audit_alloc_total() } - before, 0)
+}
+
+fn main() -> i64 {
+    test_packing_and_rank()
+    test_empty_duplicates_and_types()
+    test_accuracy()
+    test_merge()
+    test_large_range_guard()
+    test_footprint_and_allocations()
+    println("HyperLogLog PASS")
+    return 0
+}
