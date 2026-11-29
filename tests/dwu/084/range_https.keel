@@ -1,4 +1,4 @@
-//! Loopback HTTPS coverage for range cancellation and deadlines.
+//! Loopback HTTPS coverage for scoped egress, range cancellation, and deadlines.
 
 import x.s3.{S3Client, S3Config}
 import x.s3.range_reads.{RangeError, RangeRequest, RangeSpec, fetch_head, fetch_range}
@@ -6,6 +6,7 @@ import x.s3.stream_io.{CancelToken}
 
 import std.bytes.{Bytes}
 import std.fmt.{fmt_i64}
+import std.mem.{__alloc_state, __free_state}
 import std.net.{NetErr, TcpStream, tcp_listen_loopback}
 import std.sync.{Channel, Completion}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
@@ -18,9 +19,44 @@ const GET_DELAYED = 1
 const GET_CANCEL = 2
 const GET_TIMEOUT = 3
 
+// Native keel_net_egress_policy_t from rt_net_public.h.
+@repr(.c)
+struct EgressPolicy {
+    cleanup_previous: usize,
+    cleanup_callback: usize,
+    cleanup_context: usize,
+    cleanup_kind: u32,
+    cleanup_armed: u32,
+    slot_id: i32,
+    slot_value: usize,
+    slot_dispose: usize,
+    outer: usize,
+    rules: usize,
+    count: usize,
+}
+
+extern "c" fn keel_net_egress_push_allowlist(policy: i64, entries: i64, count: usize) -> bool
+extern "c" fn keel_net_egress_pop(policy: i64) -> void
+
 fn require(ok: bool, label: String) -> void {
     if !ok { eprintln(label) }
     assert_eq(if ok { 1 } else { 0 }, 1)
+}
+
+fn with_egress(rule: String, run: fn() -> void) -> void {
+    let policy = __alloc_state(sizeof[EgressPolicy]())
+    require(policy != 0, "allocate test egress policy")
+    defer __free_state(policy)
+    let entry = Bytes.owned_from_str(rule) catch |_| { assert(false); return }
+    defer entry.destroy()
+    entry.push_byte(0) catch |_| { assert(false); return }
+    let entries = __alloc_state(sizeof[usize]())
+    require(entries != 0, "allocate test egress rule pointer")
+    defer __free_state(entries)
+    unsafe { ptr_store[*mut u8](entries, 0, entry.as_mut_ptr()) }
+    require(unsafe { keel_net_egress_push_allowlist(policy, entries, 1) }, "push test egress policy")
+    defer { unsafe { keel_net_egress_pop(policy) } }
+    run()
 }
 
 fn read_request(stream: TlsStream) -> Result[String, TlsErr] {
@@ -109,6 +145,36 @@ fn get(client: S3Client, mode: i64, token: CancelToken) -> void {
     }
 }
 
+fn test_egress_denied(client: S3Client, token: CancelToken) -> void {
+    // IP rules are checked against the addresses returned for localhost.
+    with_egress("192.0.2.1", move || {
+        let request = RangeRequest.create("bucket", "object", RangeSpec.Bounded(0, 3))
+        match fetch_range(client, request, Some(token)) {
+            Err(RangeError.Network(NetErr.ConnectFailed)) => {},
+            Ok(reply) => { reply.destroy(); require(false, "scoped egress denies HTTPS GET connect") },
+            Err(_) => { require(false, "scoped egress denies HTTPS GET connect") },
+        }
+        match fetch_head(client, "bucket", "object", 300, None, Some(token)) {
+            Err(RangeError.Network(NetErr.ConnectFailed)) => {},
+            _ => { require(false, "scoped egress denies HTTPS HEAD connect") },
+        }
+    })
+}
+
+fn run_client(client: S3Client, mode: i64, token: CancelToken) -> void {
+    with_egress("127.0.0.1", move || {
+        if mode == GET_DELAYED { test_egress_denied(client, token) }
+        if mode == HEAD_CANCEL {
+            match fetch_head(client, "bucket", "object", 300, None, Some(token)) {
+                Err(RangeError.Canceled) => {},
+                _ => { require(false, "stalled HTTPS HEAD returns Canceled") },
+            }
+        } else {
+            get(client, mode, token)
+        }
+    })
+}
+
 fn run_case(mode: i64) -> void {
     let token = CancelToken.create()
     defer token.destroy()
@@ -131,25 +197,20 @@ fn run_case(mode: i64) -> void {
         }
     }) catch |_| { assert(false); return }
     let ready = port.recv() catch |_| { assert(false); return }
-    let mut config = S3Config.create("https://127.0.0.1:" ++ fmt_i64(ready), "us-east-1", "access", "secret")
+    let mut config = S3Config.create("https://localhost:" ++ fmt_i64(ready), "us-east-1", "access", "secret")
     config.tls = Some(TlsClientConfig.create("localhost").with_ca(TLS_PEM))
     let client = S3Client.create(config) catch |_| { assert(false); return }
     let started = monotonic_now_ns()
-    if mode == HEAD_CANCEL {
-        match fetch_head(client, "bucket", "object", 300, None, Some(token)) {
-            Err(RangeError.Canceled) => {},
-            _ => { require(false, "stalled HTTPS HEAD returns Canceled") },
-        }
-    } else if mode == GET_TIMEOUT {
+    if mode == GET_TIMEOUT {
         let scope = TaskScope.create(manager, started + 500000000)
         defer scope.destroy()
         scope.spawn(move || {
-            get(client, mode, token)
+            run_client(client, mode, token)
             finished.complete()
         }) catch |_| { assert(false); return }
         require(finished.wait_until(started + 1500000000).is_ok(), "HTTPS GET obeyed its operation deadline")
     } else {
-        get(client, mode, token)
+        run_client(client, mode, token)
     }
     finished.complete()
     require(monotonic_now_ns() - started < 1500000000, "HTTPS call returned while the peer was open")
