@@ -5,7 +5,7 @@ import std.encoding.{hex_decode}
 import std.fmt.{fmt_i64}
 import std.net.{TcpListener}
 import std.sync.{Channel}
-import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns, with_cancel_shield}
 import std.tls.{TlsErr, TlsServerConfig, TlsStream, backend_available}
 import x.amqp.exchange.{ExchangeBindOpts, ExchangeDeclareOpts, ExchangeDeleteOpts, ExchangeSession, ExchangeType,
     exchange_alternate_exchange}
@@ -24,6 +24,14 @@ const STALL_CLOSE: i64 = 8
 const STALL_CLIENT_DECLARE: i64 = 9
 const STALL_CLIENT_CLOSE: i64 = 10
 const DESTROY_SESSION: i64 = 11
+const DEADLINE_CLIENT_DECLARE: i64 = 12
+const DEADLINE_CLIENT_CLOSE: i64 = 13
+const CANCEL_CLIENT_DECLARE: i64 = 14
+const STALL_DECLARE_SIGNAL: i64 = 15
+
+const RESULT_TIMED_OUT: i64 = 1
+const RESULT_CANCELED: i64 = 2
+const RESULT_OTHER: i64 = 3
 
 const HEARTBEAT: String = "08000000000000ce"
 const CHANNEL_CLOSE: String = "0100070000000b0014002800c80000000000ce"
@@ -201,6 +209,20 @@ fn broker_destroy(stream: TlsStream) -> void {
     stream.abort()
 }
 
+fn broker_stall_signal(stream: TlsStream, ready: Channel) -> void {
+    expect_bytes(stream, PASSIVE_MISSING, "Declare before caller cancellation")
+    ready.send(1) catch |_| { fail[void]("signal Declare in flight") }
+    match stream.recv_owned_bytes(1) {
+        Ok(data) => {
+            defer data.destroy()
+            assert_msg(data.is_empty(), "canceled client closed its TLS stream")
+        },
+        Err(TlsErr.IoFailed) => {},
+        Err(_) => { fail[void]("canceled client closed with an unexpected TLS error") },
+    }
+    stream.abort()
+}
+
 fn stall_client(mode: i64, ready: Channel) -> void {
     let mut session = dial_with_timeout(ready, 500)
     defer session.destroy()
@@ -226,10 +248,36 @@ fn stall_client(mode: i64, ready: Channel) -> void {
         "timed-out reply released the transport and channel")
 }
 
+fn bounded_stall_client(mode: i64, ready: Channel) -> void {
+    let mut session = dial_with_timeout(ready, 5000)
+    defer session.destroy()
+    must(session.channel_open(7), "open exchange channel for bounded stall")
+    let result = if mode == DEADLINE_CLIENT_DECLARE || mode == CANCEL_CLIENT_DECLARE {
+        let mut opts = ExchangeDeclareOpts.create()
+        opts.passive = true
+        session.declare("missing", ExchangeType.Topic, opts)
+    } else {
+        session.channel_close()
+    }
+    let code = match result {
+        Err(AmqpTlsError.Tls(TlsErr.TimedOut)) => RESULT_TIMED_OUT,
+        Err(AmqpTlsError.Tls(TlsErr.Canceled)) => RESULT_CANCELED,
+        _ => RESULT_OTHER,
+    }
+    with_cancel_shield(1000, || {
+        ready.send(code) catch |_| { fail[void]("report bounded stall result") }
+    })
+}
+
 fn keel_vthread_entry(mode: i64, arg: i64) -> void {
     if mode == STALL_CLIENT_DECLARE || mode == STALL_CLIENT_CLOSE {
         let ready = Channel.from_task_arg(arg) orelse { return fail[void]("borrow broker port channel") }
         stall_client(mode, ready)
+        return
+    }
+    if mode == DEADLINE_CLIENT_DECLARE || mode == DEADLINE_CLIENT_CLOSE || mode == CANCEL_CLIENT_DECLARE {
+        let ready = Channel.from_task_arg(arg) orelse { return fail[void]("borrow broker port channel") }
+        bounded_stall_client(mode, ready)
         return
     }
     let ready = Channel.from_task_arg(arg) orelse { return fail[void]("borrow broker port channel") }
@@ -246,6 +294,8 @@ fn keel_vthread_entry(mode: i64, arg: i64) -> void {
     if mode == ADMIN {
         broker_admin(stream)
         stream.close() catch |_| { fail[void]("broker TLS shutdown") }
+    } else if mode == STALL_DECLARE_SIGNAL {
+        broker_stall_signal(stream, ready)
     } else if mode == DESTROY_SESSION {
         broker_destroy(stream)
     } else if mode == STALL_DECLARE || mode == STALL_CLOSE {
@@ -446,6 +496,56 @@ fn exercise_double_destroy(mgr: TaskMgr, ready: Channel) -> void {
     assert_msg(broker.join() == 0, "broker observed the first destroy")
 }
 
+fn exercise_caller_deadline(mgr: TaskMgr, ready: Channel, broker_mode: i64, client_mode: i64) -> void {
+    let broker = launch(mgr, ready, broker_mode)
+    defer broker.destroy()
+    let port = ready.recv() catch |_| { return fail[void]("read deadline broker port") }
+    let client_ready = Channel.create(1)
+    defer client_ready.destroy()
+    client_ready.send(port) catch |_| { return fail[void]("publish deadline broker port") }
+    let clients = TaskMgr.isolated(1, 1)
+    defer clients.destroy()
+    let client = TaskScope.create(clients, monotonic_now_ns() + 1000000000)
+    client.spawn(client_mode, client_ready.task_arg()) catch |_| { fail[void]("spawn deadline client") }
+    let started = monotonic_now_ns()
+    let status = client.join()
+    let elapsed = monotonic_now_ns() - started
+    client.destroy()
+    let report = client_ready.recv() catch |_| { return fail[void]("read deadline result") }
+    assert_msg(status == -1, "caller deadline canceled the task scope")
+    assert_msg(report == RESULT_TIMED_OUT, "caller deadline returned TimedOut")
+    assert_msg(elapsed >= 100000000 && elapsed < 3000000000,
+        "earlier caller deadline bounded the exchange operation")
+    assert_msg(broker.join() == 0, "broker observed the caller deadline")
+}
+
+fn exercise_caller_cancel(mgr: TaskMgr, ready: Channel) -> void {
+    let broker = launch(mgr, ready, STALL_DECLARE_SIGNAL)
+    defer broker.destroy()
+    let port = ready.recv() catch |_| { return fail[void]("read cancellation broker port") }
+    let client_ready = Channel.create(1)
+    defer client_ready.destroy()
+    client_ready.send(port) catch |_| { return fail[void]("publish cancellation broker port") }
+    let clients = TaskMgr.isolated(1, 1)
+    defer clients.destroy()
+    let client = TaskScope.create(clients, monotonic_now_ns() + 10000000000)
+    client.spawn(CANCEL_CLIENT_DECLARE, client_ready.task_arg()) catch |_| {
+        fail[void]("spawn cancellation client")
+    }
+    let signal = ready.recv() catch |_| { return fail[void]("wait for Declare in flight") }
+    assert_msg(signal == 1, "broker signaled the in-flight Declare")
+    let started = monotonic_now_ns()
+    client.cancel()
+    let status = client.join()
+    let elapsed = monotonic_now_ns() - started
+    client.destroy()
+    let report = client_ready.recv() catch |_| { return fail[void]("read cancellation result") }
+    assert_msg(status == -1, "caller cancellation canceled the task scope")
+    assert_msg(report == RESULT_CANCELED, "caller cancellation returned Canceled")
+    assert_msg(elapsed < 2000000000, "caller cancellation interrupted the exchange operation")
+    assert_msg(broker.join() == 0, "broker observed caller cancellation")
+}
+
 fn main() -> i64 {
     assert_msg(backend_available(), "OpenSSL 3 backend available for the mock broker")
     let ready = Channel.create(1)
@@ -458,6 +558,9 @@ fn main() -> i64 {
     exercise_stall_without_task(mgr, ready, STALL_DECLARE)
     exercise_stall_without_task(mgr, ready, STALL_CLOSE)
     exercise_double_destroy(mgr, ready)
+    exercise_caller_deadline(mgr, ready, STALL_DECLARE, DEADLINE_CLIENT_DECLARE)
+    exercise_caller_deadline(mgr, ready, STALL_CLOSE, DEADLINE_CLIENT_CLOSE)
+    exercise_caller_cancel(mgr, ready)
     for mode in MALFORMED_OK..(DISCONNECT + 1) { exercise_failure(mgr, ready, mode) }
     println("AMQP exchange session PASS")
     return 0
