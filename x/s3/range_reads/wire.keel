@@ -786,13 +786,13 @@ fn wire_validate_unsatisfiable(request: RangeRequest,
         body.destroy()
         return Err(RangeError.Protocol("416 response has a satisfiable Content-Range"))
     }
-    if request.total_length >= 0 && parsed.total != request.total_length {
-        body.destroy()
-        return Err(RangeError.Mutation("object total length changed before 416 response"))
-    }
     if wire_request_overlaps(request.spec, parsed.total) {
         body.destroy()
         return Err(RangeError.Protocol("416 response contradicts the requested range"))
+    }
+    if request.total_length >= 0 && parsed.total != request.total_length {
+        body.destroy()
+        return Err(RangeError.Mutation("object total length changed before 416 response"))
     }
     let response_etag = wire_header_value(headers, "etag") orelse ""
     if request.etag != "" && response_etag != "" && response_etag != request.etag {
