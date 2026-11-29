@@ -100,6 +100,7 @@ fn mock_send_all(stream: MockStream, data: ByteBuffer) -> Result[void, MockError
 
 fn mock_recv_exact(stream: MockStream, size: i64) -> Result[ByteBuffer, MockError] {
     let out = try mock_buffer(size)
+    errdefer out.destroy()
     while out.len() < size {
         let remaining = size - out.len()
         let chunk = match stream {
@@ -113,14 +114,8 @@ fn mock_recv_exact(stream: MockStream, size: i64) -> Result[ByteBuffer, MockErro
             },
         }
         defer chunk.destroy()
-        if chunk.is_empty() {
-            out.destroy()
-            return Err(MockError.Closed)
-        }
-        out.append_bytes(chunk) catch |_| {
-            out.destroy()
-            return Err(MockError.Io)
-        }
+        if chunk.is_empty() { return Err(MockError.Closed) }
+        out.append_bytes(chunk) catch |_| { return Err(MockError.Io) }
     }
     return Ok(out)
 }
