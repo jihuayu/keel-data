@@ -657,8 +657,6 @@ impl DeliveryClient {
             },
         }
         let tls = TlsStream.connect(stream, settings) catch |error| {
-            let mut failed = stream
-            failed.close()
             return Err(delivery_tls(error))
         }
         state.wire = Some(DeliveryWire.Tls(tls))
