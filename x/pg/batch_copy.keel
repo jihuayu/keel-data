@@ -10,6 +10,7 @@ import types
 import wire
 
 import std.bytes.{ByteBuffer}
+import std.mem.{UnsafeCell}
 import std.task.{monotonic_now_ns}
 import std.text.{byte_len}
 import x.columnar.{ArrowArray, ArrowPair, ArrowSchema, ColumnType, ColumnarError, DecimalType, RecordBatch, Schema, export_batch, import_batch_trusted}
@@ -36,7 +37,8 @@ impl PgClient {
     //
     // Each callback borrows a batch. Release any slices/exports promptly:
     // holding both arenas prevents further decoding. A failed COPY may have
-    // already delivered batches. The batch row limit is 1..65536 and a
+    // already delivered batches. A sink error closes the connection.
+    // The batch row limit is 1..65536 and a
     // single field can occupy up to 16 MiB on the wire.
     pub fn copy_out_batches(self, sql: String, schema: Schema, batch_rows: i64, sink: PgCopyBatchSink) -> Result[void, PgError] {
         if batch_rows < 1 || batch_rows > 65536 || schema.fields.len > 32767 {
@@ -49,8 +51,17 @@ impl PgClient {
 
         let conn = try self.slot.acquire()
         defer self.slot.release()
-        conn.copy_out_batches(sql, schema.fields.len, decoder, sink) catch |error| {
-            conn.on_error(error)
+        let sink_failed = UnsafeCell[bool].create(false)
+        conn.copy_out_batches(sql, schema.fields.len, decoder, |batch: RecordBatch| {
+            sink(batch) catch |error| {
+                sink_failed.set(true)
+                return Err(error)
+            }
+            return Ok(void)
+        }) catch |error| {
+            // The sink may relay a Server diagnostic from another connection.
+            if sink_failed.get() { conn.disconnect(false) }
+            else { conn.on_error(error) }
             return Err(error)
         }
         return Ok(void)
@@ -122,18 +133,13 @@ impl PgBatchDecoder {
         return Ok(void)
     }
 
-    fn deliver(self, conn: PgConn, pair: ArrowPair, sink: PgCopyBatchSink) -> Result[void, PgError] {
+    fn deliver(self, pair: ArrowPair, sink: PgCopyBatchSink) -> Result[void, PgError] {
         if unsafe { keel_pg_copy_decoder_publish(self.handle, pair.schema(), pair.array()) } == 0 {
             return Ok(void)
         }
         let batch = import_batch_trusted(pair.schema(), pair.array()) catch |error| { return Err(pg_batch_error(error)) }
         defer batch.destroy()
-        sink(batch) catch |error| {
-            // A sink can return any PgError, including a local Server error.
-            conn.disconnect(false)
-            return Err(error)
-        }
-        return Ok(void)
+        return sink(batch)
     }
 
     fn read_data(self, conn: PgConn, size: i64, pair: ArrowPair, sink: PgCopyBatchSink) -> Result[void, PgError] {
@@ -148,7 +154,7 @@ impl PgBatchDecoder {
             conn.reader.state.set(PgReadState { chunk: Some(bytes), offset: start + used })
             left -= used
             if unsafe { keel_pg_copy_decoder_ready(self.handle) } != 0 {
-                try self.deliver(conn, pair, sink)
+                try self.deliver(pair, sink)
             }
         }
         return Ok(void)
@@ -207,7 +213,7 @@ impl PgConn {
             return Err(error)
         }
         try reader.read_copy_batches(header, decoder, pair, sink)
-        return decoder.deliver(self, pair, sink)
+        return decoder.deliver(pair, sink)
     }
 }
 

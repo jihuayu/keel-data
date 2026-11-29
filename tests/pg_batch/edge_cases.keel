@@ -76,6 +76,22 @@ fn run(port: i64) -> Result[void, PgError] {
         }
     }
 
+    for kind in [PgErrorKind.Protocol, PgErrorKind.Server] {
+        let connection = try PgClient.connect("127.0.0.1", port, config)
+        defer { connection.close() catch |_| {} }
+        let aborted = connection.copy_out_batches(
+            "COPY (SELECT i::bigint FROM generate_series(1, 9) AS i) TO STDOUT BINARY",
+            schema, 2, |_| Err(PgError { kind: kind, sqlstate: "", message: "sink stopped" }))
+        match aborted {
+            Err(error) => { assert(error.kind == kind && error.message == "sink stopped") },
+            Ok(_) => { assert(false) },
+        }
+        match connection.query("SELECT 1") {
+            Err(error) => { assert(error.kind == PgErrorKind.Closed) },
+            Ok(unexpected) => { unexpected.destroy(); assert(false) },
+        }
+    }
+
     let _timestamps = try pg.exec("CREATE TEMP TABLE stamps (value timestamp)")
     let time_fields = [FieldSpec { name: "value", data_type: ColumnType.TimestampNs, nullable: false }]
     let values = Vec[i64].with_capacity(2)
