@@ -166,3 +166,27 @@ test "CRC-32C Castagnoli check value and little-endian superblock" {
     unsafe { ptr_store[u8](data, 4091, 1) }
     assert(!valid_page(data))
 }
+
+test "superblock checks magic, format version and slot even with a valid CRC" {
+    let scratch = match Scratch.create() {
+        Ok(value) => value,
+        Err(_) => { assert(false); return },
+    }
+    defer scratch.destroy()
+    let data = scratch.address
+    let root = Root { tx_id: 1, page_id: 2, page_count: 3 }
+    clear_page(data)
+    encode_root(data, root)
+    assert(match decode_root(data, 1, 3) { Ok(found) => found.page_id == 2, Err(_) => false })
+    assert(match decode_root(data, 0, 3) { Err(KvErr.Corrupt) => true, _ => false })
+    assert(match decode_root(data, 1, 2) { Err(KvErr.Corrupt) => true, _ => false })
+
+    store_le(data, 8, 4, FORMAT_VERSION + 1)
+    seal_page(data)
+    assert(match decode_root(data, 1, 3) { Err(KvErr.UnsupportedVersion) => true, _ => false })
+
+    encode_root(data, root)
+    store_le(data, 0, 8, 0)
+    seal_page(data)
+    assert(match decode_root(data, 1, 3) { Err(KvErr.Corrupt) => true, _ => false })
+}
