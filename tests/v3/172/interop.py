@@ -57,11 +57,12 @@ UNARY = "/keel.contracts.data.v1.InteropService/Unary"
 SERVER_STREAM = "/keel.contracts.data.v1.InteropService/ServerStream"
 CLIENT_STREAM = "/keel.contracts.data.v1.InteropService/ClientStream"
 BIDI_STREAM = "/keel.contracts.data.v1.InteropService/BidiStream"
+BLOCKED_SEND = "/keel.contracts.data.v1.InteropService/BlockedSend"
 SLOW = "/keel.contracts.data.v1.InteropService/Slow"
 CANCELLABLE = "/keel.contracts.data.v1.InteropService/Cancellable"
 
 RST_CANCEL = 8
-INTEROP_CONNECTIONS = 12
+INTEROP_CONNECTIONS = 13
 
 
 class InteropFailure(Exception):
@@ -1105,6 +1106,52 @@ def test_server_send_deadline(port: int, fixtures: dict) -> None:
         client.close()
 
 
+def test_server_finish_after_partial_frame(port: int, fixtures: dict) -> None:
+    del fixtures
+    with socket.socket() as sock:
+        sock.settimeout(3.0)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32_768)
+        sock.connect(("127.0.0.1", port))
+        frame_size = MAX_MESSAGE_BYTES + 5
+        client = Http2Client(sock, frame_size)
+        client._handshake()
+        client._send_frame(
+            FRAME_SETTINGS, 0, 0, struct.pack(">HI", SETTINGS_MAX_FRAME_SIZE, frame_size)
+        )
+        client._send_frame(
+            FRAME_WINDOW_UPDATE, 0, 0, struct.pack(">I", frame_size - 65_535)
+        )
+        client.send_headers(request_headers(port, BLOCKED_SEND, "500m"))
+        client.close_send()
+
+        kind, _, _ = client.read_stream_event(time.monotonic() + 2.0)
+        require(kind == "headers", "blocked-send response headers are missing")
+        header = recv_exact(sock, FRAME_HEADER_BYTES, time.monotonic() + 2.0)
+        require(header[3] == FRAME_DATA, "expected a large DATA frame")
+        require(
+            int.from_bytes(header[:3], "big") == frame_size,
+            "the entire response must be in one DATA frame",
+        )
+        # Leave the socket backed up until after the server's send deadline.
+        time.sleep(0.65)
+        deadline = time.monotonic() + 2.0
+        body = bytearray()
+        while True:
+            remaining = deadline - time.monotonic()
+            require(remaining > 0, "the server did not close after a partial frame")
+            sock.settimeout(remaining)
+            chunk = sock.recv(65_536)
+            if not chunk:
+                break
+            body.extend(chunk)
+        require(5 < len(body) < frame_size, "the DATA write was not partial")
+        require(
+            body[:5] == b"\x00" + struct.pack(">I", MAX_MESSAGE_BYTES)
+            and body[5:] == b"x" * (len(body) - 5),
+            "trailers corrupted the partial DATA frame",
+        )
+
+
 def test_local_cancel(port: int, fixtures: dict) -> None:
     fixture = scenario(fixtures, "bidi-cancel")
     request = bytes.fromhex(fixture["client_messages"][0]["payload_hex"])
@@ -1198,6 +1245,7 @@ SCENARIOS = (
     test_bidi_streaming,
     test_deadline_exceeded,
     test_server_send_deadline,
+    test_server_finish_after_partial_frame,
     test_local_cancel,
     test_backpressure,
 )

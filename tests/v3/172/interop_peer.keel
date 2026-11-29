@@ -1,7 +1,7 @@
 //! Keel gRPC server used by the independent Python HTTP/2 interoperability
 //! driver. The peer binds an ephemeral port and publishes it atomically.
 
-import std.bytes.{ByteBuffer}
+import std.bytes.{ByteBuffer, Bytes}
 import std.fmt.{fmt_i64}
 import std.fs.{OsFs}
 import std.io.{Reactor}
@@ -16,6 +16,7 @@ const UNARY: String = "/keel.contracts.data.v1.InteropService/Unary"
 const SERVER_STREAM: String = "/keel.contracts.data.v1.InteropService/ServerStream"
 const CLIENT_STREAM: String = "/keel.contracts.data.v1.InteropService/ClientStream"
 const BIDI_STREAM: String = "/keel.contracts.data.v1.InteropService/BidiStream"
+const BLOCKED_SEND: String = "/keel.contracts.data.v1.InteropService/BlockedSend"
 const SLOW: String = "/keel.contracts.data.v1.InteropService/Slow"
 const CANCELLABLE: String = "/keel.contracts.data.v1.InteropService/Cancellable"
 
@@ -120,6 +121,36 @@ fn server_stream(call: ServerCall) -> void {
         index += 1
     }
     call.finish(StatusCode.Ok, "") catch |_| {}
+}
+
+fn server_blocked_send(mut call: ServerCall) -> void {
+    match call.recv() {
+        Ok(None) => {},
+        Ok(Some(bytes)) => {
+            bytes.destroy()
+            require(false, "blocked-send peer sent unexpected request data")
+            return
+        },
+        Err(_) => {
+            require(false, "blocked-send request half-close")
+            return
+        },
+    }
+    let mut chunk = "x"
+    for _ in 0..12 { chunk = chunk ++ chunk }
+    let response = Bytes.owned_with_capacity(4194304) catch |_| { return }
+    defer response.destroy()
+    for _ in 0..1024 {
+        response.append_str(chunk) catch |_| { return }
+    }
+    match call.send(response) {
+        Err(GrpcError.DeadlineExceeded) => {},
+        _ => require(false, "socket-backed send must hit its deadline"),
+    }
+    match call.finish(StatusCode.DeadlineExceeded, "deadline exceeded") {
+        Err(GrpcError.Closed) => {},
+        _ => require(false, "finish must reject a partial HTTP/2 frame"),
+    }
 }
 
 fn server_client_stream(call: ServerCall) -> void {
@@ -245,6 +276,7 @@ fn main() -> i64 {
     server.register_server_streaming(SERVER_STREAM, server_stream)
     server.register_client_streaming(CLIENT_STREAM, server_client_stream)
     server.register_bidi_streaming(BIDI_STREAM, server_bidi)
+    server.register(BLOCKED_SEND, server_blocked_send)
     server.register(SLOW, server_slow)
     server.register(CANCELLABLE, server_cancel)
     if !publish_ready(ready_path, port) {
@@ -252,7 +284,7 @@ fn main() -> i64 {
         println("interop peer readiness publish failed")
         return 4
     }
-    server.serve_n(12) catch |_| {
+    server.serve_n(13) catch |_| {
         println("interop peer serve loop failed")
         return 5
     }

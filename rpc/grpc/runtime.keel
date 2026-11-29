@@ -831,11 +831,17 @@ impl ServerCall {
             headers.push(trailers.index_get(index))
             index += 1
         }
-        self.transport.send_headers(headers, true) catch |error| {
-            headers.destroy()
-            return Err(grpc_http2_error(error))
-        }
+        let now = monotonic_now_ns()
+        let deadline = if self.deadline_ns > 0 && now >= self.deadline_ns &&
+            self.status == StatusCode.DeadlineExceeded && status == StatusCode.DeadlineExceeded {
+            // Give a timed-out receive a bounded chance to send its status.
+            now.saturating_add(50000000)
+        } else { self.deadline_ns }
+        self.transport.set_io_deadline(deadline)
+        let result = self.transport.send_headers(headers, true)
+        self.transport.set_io_deadline(0)
         headers.destroy()
+        result catch |error| { return Err(grpc_http2_error(error)) }
         self.status = status
         self.message = message
         self.response_headers_sent = true
