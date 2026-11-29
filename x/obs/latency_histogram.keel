@@ -61,38 +61,32 @@ impl LatencyHistogram {
         }
     }
 
-    // Fractional microseconds round up to 1 us. Zero and negative durations
-    // use the same 1 us lower clamp as observe_us.
+    // Truncate to whole microseconds, then clamp to the supported range.
     @no_alloc pub fn observe_ns(mut self, value_ns: i64) -> void {
-        if value_ns <= 0 {
-            self.observe_us(LATENCY_HISTOGRAM_MIN_US)
-            return
-        }
-        let value_us = value_ns / 1000
-        self.observe_us(if value_us == 0 { LATENCY_HISTOGRAM_MIN_US } else { value_us })
+        self.observe_us(value_ns / 1000)
     }
 
-    pub fn count(self) -> u64 {
+    @no_alloc pub fn count(self) -> u64 {
         return self.count
     }
 
-    pub fn min(self) -> i64 {
+    @no_alloc pub fn min(self) -> i64 {
         return self.min_us as i64
     }
 
-    pub fn max(self) -> i64 {
+    @no_alloc pub fn max(self) -> i64 {
         return self.max_us as i64
     }
 
-    // Nearest-rank quantiles use the stored bucket weights. This keeps the
-    // result well-defined if an individual u32 counter saturates.
-    pub fn quantile(self, q: f64) -> i64 {
+    // Nearest-rank quantiles use the stored bucket weights. A bucket stops
+    // gaining weight at u32.MAX, which can change ranks in saturated sketches.
+    @no_alloc pub fn quantile(self, q: f64) -> i64 {
         if q != q || self.count == 0 { return 0 }
+        if q <= 0.0 { return self.min() }
+        if q >= 1.0 { return self.max() }
         let mut stored: u64 = 0
-        for weight in self.buckets { stored = stored.saturating_add(weight as u64) }
-        if stored == 0 { return 0 }
-        let bounded = if q <= 0.0 { 0.0 } else if q >= 1.0 { 1.0 } else { q }
-        let scaled = bounded * stored as f64
+        for weight in self.buckets { stored += weight as u64 }
+        let scaled = q * stored as f64
         let mut rank = scaled as u64
         if (rank as f64) < scaled { rank = rank.saturating_add(1) }
         if rank == 0 { rank = 1 }
@@ -102,7 +96,7 @@ impl LatencyHistogram {
         let mut lower = LATENCY_HISTOGRAM_MIN_US
         let mut index = 0
         while index < LATENCY_HISTOGRAM_BUCKETS {
-            cumulative = cumulative.saturating_add(self.buckets[index] as u64)
+            cumulative += self.buckets[index] as u64
             if cumulative >= rank {
                 let mut representative = latency_representative(lower)
                 if representative < self.min_us as i64 { representative = self.min_us as i64 }
