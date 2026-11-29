@@ -213,14 +213,6 @@ fn js_append(out: ByteBuffer, value: String) -> Result[void, PubAckError] {
     return Ok(void)
 }
 
-fn js_put(out: ByteBuffer, value: u8) -> Result[void, PubAckError] {
-    out.push_byte(value) catch |error| {
-        out.destroy()
-        return Err(js_bytes_error(error))
-    }
-    return Ok(void)
-}
-
 fn js_header(out: ByteBuffer, name: String, value: String) -> Result[void, PubAckError] {
     try js_append(out, name)
     try js_append(out, ": ")

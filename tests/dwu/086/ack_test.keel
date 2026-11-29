@@ -1,14 +1,11 @@
 //! Offline PubAck JSON and publish-header checks.
 
 import x.nats.publish_ack.{
-    PubAck,
     PubAckError,
     PublishOptions,
     encode_publish_headers,
     parse_pub_ack,
 }
-
-import std.bytes.{ByteBuffer}
 
 fn header_text(options: PublishOptions) -> String {
     let block = encode_publish_headers(options) catch |_| {
