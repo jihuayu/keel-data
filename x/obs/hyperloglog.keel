@@ -3,14 +3,13 @@
 package x.obs
 
 import std.text.{byte_at}
-
-extern "c" fn log(value: f64) -> f64
+import std.math.{log}
 
 const HLL_PRECISION: i64 = 12
 const HLL_REGISTERS: i64 = 4096
 const HLL_REGISTER_BYTES: i64 = 3072
-const HLL_INDEX_BITS: i64 = 12
-const HLL_MAX_RANK: i64 = 53
+const HLL_SUFFIX_BITS: i64 = 64 - HLL_PRECISION
+const HLL_MAX_RANK: i64 = HLL_SUFFIX_BITS + 1
 const HLL_TWO_TO_64: f64 = 18446744073709551616.0
 
 // 0.7213 / (1 + 1.079 / 4096), the standard alpha_m correction for p = 12.
@@ -37,9 +36,9 @@ impl HyperLogLog {
     // Accepts an already mixed 64-bit hash. The high 12 bits select the
     // register and the other 52 bits determine the leading-zero rank.
     @no_alloc pub fn observe_hash(mut self, hash: u64) -> void {
-        let index = (hash >> HLL_INDEX_BITS as u64) as i64
+        let index = (hash >> HLL_SUFFIX_BITS as u64) as i64
         let rank = hll_rank(hash)
-        if rank <= self.register(index) { return }
+        if rank <= self.packed_register(index) { return }
         self.set_register(index, rank)
     }
 
@@ -57,7 +56,7 @@ impl HyperLogLog {
         }
     }
 
-    pub fn registers_equal(self, other: HyperLogLog) -> bool {
+    @no_alloc pub fn registers_equal(self, other: HyperLogLog) -> bool {
         let mut index = 0
         while index < HLL_REGISTER_BYTES {
             if self.registers[index] != other.registers[index] { return false }
@@ -98,8 +97,7 @@ impl HyperLogLog {
             let ratio = estimate / HLL_TWO_TO_64
             estimate = -HLL_TWO_TO_64 * unsafe { log(1.0 - ratio) }
         }
-        if estimate != estimate || estimate <= 0.0 { return 0 }
-        if estimate >= 18446744073709551615.0 { return 0xffffffffffffffff }
+        if estimate >= HLL_TWO_TO_64 { return 0xffffffffffffffff }
         return (estimate + 0.5) as u64
     }
 
@@ -108,7 +106,7 @@ impl HyperLogLog {
         let byte = bit / 8
         let shift = (bit % 8) as u16
         let mut word = self.registers[byte] as u16
-        if byte + 1 < HLL_REGISTER_BYTES { word |= (self.registers[byte + 1] as u16) << 8 as u16 }
+        if shift > 2 { word |= (self.registers[byte + 1] as u16) << 8 as u16 }
         return ((word >> shift) & 63 as u16) as i64
     }
 
@@ -117,19 +115,19 @@ impl HyperLogLog {
         let byte = bit / 8
         let shift = (bit % 8) as u16
         let mut word = self.registers[byte] as u16
-        if byte + 1 < HLL_REGISTER_BYTES { word |= (self.registers[byte + 1] as u16) << 8 as u16 }
+        if shift > 2 { word |= (self.registers[byte + 1] as u16) << 8 as u16 }
         let mask = (63 as u16) << shift
         word = (word & ((65535 as u16) ^ mask)) | ((value as u16) << shift)
         self.registers[byte] = word as u8
-        if byte + 1 < HLL_REGISTER_BYTES { self.registers[byte + 1] = (word >> 8 as u16) as u8 }
+        if shift > 2 { self.registers[byte + 1] = (word >> 8 as u16) as u8 }
     }
 }
 
 @no_alloc fn hll_rank(hash: u64) -> i64 {
-    let suffix = hash & 0x000fffffffffffff
+    let suffix = hash & ((1 as u64 << HLL_SUFFIX_BITS as u64) - 1)
     if suffix == 0 { return HLL_MAX_RANK }
     let mut rank = 1
-    let mut mask = 1 as u64 << 51 as u64
+    let mut mask = 1 as u64 << (HLL_SUFFIX_BITS - 1) as u64
     while (suffix & mask) == 0 {
         rank += 1
         mask >>= 1 as u64
