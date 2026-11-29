@@ -72,7 +72,7 @@ fn test_validation() -> void {
     let mut state = tracker(4)
     defer state.destroy()
     let expectation = PubAckExpectation {
-        stream: Some("ORDERS"), last_seq: Some(10), last_subject_seq: None,
+        stream: Some("ORDERS"), last_seq: Some(10),
     }
     assert_msg(reservation(state.reserve("_INBOX.b.1", expectation)) == 1,
         "reserve expected stream",
@@ -86,7 +86,7 @@ fn test_validation() -> void {
     )
 
     let sequence = PubAckExpectation {
-        stream: Some("ORDERS"), last_seq: Some(10), last_subject_seq: None,
+        stream: Some("ORDERS"), last_seq: Some(10),
     }
     assert_msg(reservation(state.reserve("_INBOX.b.2", sequence)) == 2, "reserve sequence")
     state.settle("_INBOX.b.2", ack("ORDERS", 99, false)) catch |_| {
@@ -97,22 +97,22 @@ fn test_validation() -> void {
     ), "sequence mismatch is typed",
     )
 
-    let subject_sequence = PubAckExpectation {
-        stream: None, last_seq: None, last_subject_seq: Some(7),
-    }
+    let subject_sequence = PubAckExpectation { stream: None, last_seq: None }
     assert_msg(reservation(state.reserve("_INBOX.b.3", subject_sequence)) == 3,
-        "reserve subject sequence",
+        "reserve without a client-side sequence expectation",
     )
     state.settle("_INBOX.b.3", ack("EVENTS", 9, false)) catch |_| {
-        fail[void]("settle subject sequence")
+        fail[void]("settle unconstrained sequence")
     }
-    assert_msg(take(state, 3) == PubAckOutcome.Failed(
-        PubAckError.SequenceMismatch(8, 9),
-    ), "subject sequence mismatch is typed",
-    )
+    match take(state, 3) {
+        PubAckOutcome.Acked(value) => {
+            assert_msg(value.seq == 9, "expected subject sequence is broker-enforced")
+        },
+        _ => { fail[void]("unconstrained sequence is a success") },
+    }
 
     let duplicate = PubAckExpectation {
-        stream: Some("ORDERS"), last_seq: Some(10), last_subject_seq: Some(10),
+        stream: Some("ORDERS"), last_seq: Some(10),
     }
     assert_msg(reservation(state.reserve("_INBOX.b.4", duplicate)) == 4,
         "reserve duplicate",

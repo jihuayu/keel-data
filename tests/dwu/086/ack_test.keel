@@ -157,8 +157,8 @@ fn test_headers() -> void {
         "Nats-TTL: 1500ms\r\n\r\n", "canonical publish headers",
     )
     let expectation = options.expectation()
-    assert_msg(expectation.stream == Some("ORDERS") && expectation.last_seq == Some(9) &&
-        expectation.last_subject_seq == Some(4), "publish expectation",
+    assert_msg(expectation.stream == Some("ORDERS") && expectation.last_seq == Some(9),
+        "publish expectation",
     )
     expectation.validate() catch |_| { assert_msg(false, "valid expectation rejected") }
 
