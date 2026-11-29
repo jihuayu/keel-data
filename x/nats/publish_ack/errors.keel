@@ -6,6 +6,7 @@ import std.bytes.{BytesErr}
 import std.crypto.{CryptoErr}
 import std.net.{NetErr}
 import std.tls.{TlsErr}
+import std.url.{UrlErr}
 
 pub enum PubAckError {
     Invalid(String),
@@ -13,6 +14,7 @@ pub enum PubAckError {
     Server(String),
     Network(NetErr),
     Tls(TlsErr),
+    Url(UrlErr),
     Bytes(BytesErr),
     Random(CryptoErr),
     Api(i64, i64, String),

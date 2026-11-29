@@ -142,6 +142,22 @@ impl PubAckTracker {
         return Ok(void)
     }
 
+    // Used for an API error object or a no-responders status reply.
+    pub fn settle_error(mut self, inbox: String,
+        error: PubAckError,
+    ) -> Result[void, PubAckError] {
+        if let Some(failure) = self.failure { return Err(failure) }
+        let index = self.index_of(inbox) orelse {
+            return Err(PubAckError.UnknownInbox(inbox))
+        }
+        let entry = self.entries.iter_get(index)
+        if entry.outcome != None {
+            return Err(PubAckError.Protocol("duplicate JetStream PubAck for inbox"))
+        }
+        self.complete(index, PubAckOutcome.Failed(error))
+        return Ok(void)
+    }
+
     fn complete(mut self, index: i64, outcome: PubAckOutcome) -> bool {
         let mut entry = self.entries.iter_get(index)
         if entry.outcome != None { return false }
