@@ -101,8 +101,18 @@ fn check_route(table: BindingTable, exchange: String, key: String, headers: Fiel
     let queues = try table.route(exchange, key, headers)
     defer queues.destroy()
     assert_msg(queues.len() == count, "distinct destinations for " ++ exchange ++ " / " ++ key)
-    if count > 0 { assert_msg(queues.get(0) == Some(first), "first matching binding") }
-    if count > 1 { assert_msg(queues.get(1) == Some(second), "second matching binding") }
+    if count > 0 { assert_msg(queues.matches(0, first), "first matching binding") }
+    if count > 1 { assert_msg(queues.matches(1, second), "second matching binding") }
+    return Ok(void)
+}
+
+fn check_repeated_route(table: BindingTable, headers: FieldTable) -> Result[void, AmqpTlsError] {
+    for _ in 0..64 {
+        let routed = try table.route("direct", "a.b", headers)
+        assert_msg(routed.len() == 2 && routed.matches(0, "q2") && routed.matches(1, "q1"),
+            "owned route result outside a memory scope")
+        routed.destroy()
+    }
     return Ok(void)
 }
 
@@ -138,6 +148,7 @@ fn check_registry() -> Result[void, AmqpTlsError] {
     invalid(table.bind("q4", "direct", ExchangeKind.Fanout, "", empty))
     assert_msg(table.len() == 4, "failed and duplicate registrations preserve count")
     try check_route(table, "direct", "a.b", empty, 2, "q2", "q1")
+    try check_repeated_route(table, empty)
     try check_route(table, "direct", "a.B", empty, 0, "", "")
     try check_route(table, "direct", "a.*", empty, 1, "q3", "")
     assert_msg(table.unbind("q2", "direct", "a.b", empty), "unbind exact tuple")
@@ -174,7 +185,7 @@ fn check_registry() -> Result[void, AmqpTlsError] {
     let routed = try table.route("hex", "ignored", message)
     defer routed.destroy()
     assert_msg(table.unbind("headers-queue", "hex", "", reordered), "unbind with equivalent map")
-    assert_msg(routed.len() == 1 && routed.get(0) == Some("headers-queue"), "route result survives unbind")
+    assert_msg(routed.len() == 1 && routed.matches(0, "headers-queue"), "route result survives unbind")
     try check_route(table, "hex", "ignored", message, 0, "", "")
 
     try reordered.set("x-match", FieldValue.Text("invalid"))

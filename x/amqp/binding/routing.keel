@@ -63,6 +63,28 @@ impl Binding {
     }
 }
 
+// Owns every routed queue name and the vector that backs them.
+pub struct RouteResult {
+    queues: Vec[ByteBuffer],
+}
+
+impl RouteResult {
+    pub fn len(self) -> i64 { return self.queues.len() }
+
+    // The returned view is valid while this result is alive and undestroyed.
+    pub fn get(self, index: i64) -> Option[ByteString] {
+        let name = self.queues.get(index) orelse { return None }
+        return Some(ByteString.from_bytes(name))
+    }
+
+    pub fn matches(self, index: i64, name: String) -> bool {
+        let routed = self.queues.get(index) orelse { return false }
+        return compare_field_key(routed, ByteString.from_str(name)) == 0
+    }
+
+    pub fn destroy(self) -> void { destroy_route_names(self.queues) }
+}
+
 // Owns its bindings and argument snapshots. Copies alias the same registry.
 // Serialize access and destroy the table once after its last use.
 pub struct BindingTable {
@@ -127,10 +149,10 @@ impl BindingTable {
     }
 
     // Return each destination once, in order of its first matching binding.
-    // The caller owns the returned vector. Its names survive table changes.
-    pub fn route(self, exchange: String, routing_key: String, headers: FieldTable) -> Result[Vec[String], AmqpTlsError] {
-        let queues = Vec[String].try_owned_with_capacity(0) orelse { return Err(AmqpTlsError.OutOfMemory) }
-        errdefer queues.destroy()
+    // The caller owns the result. Its names survive table changes.
+    pub fn route(self, exchange: String, routing_key: String, headers: FieldTable) -> Result[RouteResult, AmqpTlsError] {
+        let queues = Vec[ByteBuffer].try_owned_with_capacity(0) orelse { return Err(AmqpTlsError.OutOfMemory) }
+        errdefer destroy_route_names(queues)
         let exchange_name = ByteString.from_str(exchange)
         let key = ByteString.from_str(routing_key)
         for i in 0..self.len() {
@@ -140,19 +162,31 @@ impl BindingTable {
             if queues.len() == queues.capacity() && !queues.try_reserve(queues.len() + 1) {
                 return Err(AmqpTlsError.OutOfMemory)
             }
-            queues.push(entry.queue.to_str() catch |e| { return Err(binding_bytes_error(e)) })
+            queues.push(try owned_route_name(entry.queue))
         }
-        return Ok(queues)
+        return Ok(RouteResult { queues: queues })
     }
+}
+
+fn owned_route_name(name: ByteBuffer,
+) -> Result[ByteBuffer, AmqpTlsError] {
+    let copy = Bytes.owned_with_capacity(name.len()) catch |e| { return Err(binding_bytes_error(e)) }
+    copy.append_bytes(name) catch |e| { copy.destroy(); return Err(binding_bytes_error(e)) }
+    return Ok(copy)
+}
+
+fn destroy_route_names(queues: Vec[ByteBuffer]) -> void {
+    for i in 0..queues.len() { queues.iter_get(i).destroy() }
+    queues.destroy()
 }
 
 fn owned_binding_text(text: String) -> Result[ByteBuffer, AmqpTlsError] {
     return Ok(Bytes.owned_from_str(text) catch |e| { return Err(binding_bytes_error(e)) })
 }
 
-fn queue_is_routed(queues: Vec[String], name: ByteBuffer) -> bool {
+fn queue_is_routed(queues: Vec[ByteBuffer], name: ByteBuffer) -> bool {
     for i in 0..queues.len() {
-        if compare_field_key(name, ByteString.from_str(queues.iter_get(i))) == 0 { return true }
+        if compare_field_key(name, ByteString.from_bytes(queues.iter_get(i))) == 0 { return true }
     }
     return false
 }
