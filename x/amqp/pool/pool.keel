@@ -14,9 +14,6 @@ import std.tls.{TlsClientConfig, TlsErr, TlsStream}
 import x.amqp.confirms.{ConfirmError, ConfirmOutcome, ConfirmTracker, PublishConfirmation, ReturnedPublish}
 import x.amqp.tls.{AmqpEndpoint, AmqpTlsConfig, AmqpTlsError, AmqpTlsFrame, amqp_select_tls}
 
-extern "c" fn keel_borrow_read_begin(address: usize) -> bool
-extern "c" fn keel_borrow_read_end(address: usize) -> void
-
 extern "c" fn keel_bytes_valid_text(handle: i64) -> i32
 extern "c" fn keel_bytes_borrow_cstr(handle: i64, start: i64) -> String
 
@@ -817,7 +814,11 @@ pub struct AmqpPool {
     identity: ArenaRef[i64],
     state: ArenaRef[AmqpPoolState],
     gate: ArenaRef[CoMutex],
-    share: i64,
+    share: ArenaRef[AmqpPool],
+}
+
+pub struct AmqpPoolTaskArg {
+    share: Option[ArenaRef[AmqpPool]],
 }
 
 pub struct ConnectionLease {
@@ -1248,9 +1249,9 @@ impl AmqpPool {
         }
         let pool = AmqpPool {
             arena: arena, identity: identity, state: state_reference, gate: gate_reference,
-            share: share.address() as i64,
+            share: share,
         }
-        unsafe { ptr_store[AmqpPool](pool.share, 0, pool) }
+        unsafe { ptr_store[AmqpPool](share.address() as i64, 0, pool) }
         return Ok(pool)
     }
 
@@ -1269,18 +1270,18 @@ impl AmqpPool {
 
     // Stable task token for a non-owning pool handle. The owner keeps the
     // pool alive until every task using the token has joined.
-    pub fn task_arg(self) -> i64 {
-        if !self.enter() { return 0 }
+    pub fn task_arg(self) -> AmqpPoolTaskArg {
+        if !self.enter() { return AmqpPoolTaskArg { share: None } }
         defer self.leave()
-        return self.share
+        return AmqpPoolTaskArg { share: Some(self.share) }
     }
 
-    pub fn from_task_arg(token: i64) -> Option[AmqpPool] {
-        if token <= 0 { return None }
-        let address = token as usize
-        if !unsafe { keel_borrow_read_begin(address) } { return None }
-        defer { unsafe { keel_borrow_read_end(address) } }
-        let pool = unsafe { ptr_load[AmqpPool](token, 0) }
+    pub fn from_task_arg(token: AmqpPoolTaskArg) -> Option[AmqpPool] {
+        let share = token.share orelse { return None }
+        // Check the allocation generation and pin it before reading the handle.
+        if !share.try_borrow_read() { return None }
+        defer share.end_borrow_read()
+        let pool = unsafe { ptr_load[AmqpPool](share.address() as i64, 0) }
         if !pool.enter() { return None }
         defer pool.leave()
         return Some(pool)

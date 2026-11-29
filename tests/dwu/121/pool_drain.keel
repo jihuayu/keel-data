@@ -299,6 +299,10 @@ fn test_stale_lease_after_destroy(mgr: TaskMgr) -> void {
     pool.close() catch |_| { fail[void]("close before stale lease") }
     pool.destroy() catch |_| { fail[void]("destroy before stale lease") }
     assert_msg(AmqpPool.from_task_arg(token) == None, "retired task token cannot read freed state")
+    let replacement = plain_pool(listener, 1, 1)
+    defer { replacement.destroy() catch |_| { fail[void]("destroy replacement pool") } }
+    assert_msg(AmqpPool.from_task_arg(replacement.task_arg()) != None, "replacement task token is live")
+    assert_msg(AmqpPool.from_task_arg(token) == None, "retired task token cannot read replacement pool")
     assert_msg(!held.is_open(), "stale lease reports closed after pool destruction")
     match held.release() {
         Ok(_) => { fail[void]("stale release unexpectedly succeeded") },
