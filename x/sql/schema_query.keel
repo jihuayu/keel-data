@@ -17,11 +17,21 @@ struct SqlReference {
     star: bool,
 }
 
+struct SqlResultAlias {
+    name: String,
+    unquoted: bool,
+}
+
+struct SchemaOutput {
+    column: SqlSchemaColumn,
+    unquoted_alias: bool,
+}
+
 struct SchemaQuery {
     tokens: SqlTokens,
     schema: SqlSchema,
     relations: Vec[SqlRelation],
-    output: Vec[SqlSchemaColumn],
+    output: Vec[SchemaOutput],
     has_aggregate: bool,
 }
 
@@ -52,7 +62,7 @@ fn verify_schema_sql(schema: SqlSchema, statement: String, arity: i64,
     defer tokens.destroy()
     let relations = Vec[SqlRelation].new()
     defer relations.destroy()
-    let output = Vec[SqlSchemaColumn].new()
+    let output = Vec[SchemaOutput].new()
     defer output.destroy()
     let mut query = SchemaQuery {
         tokens: tokens, schema: schema, relations: relations, output: output, has_aggregate: false,
@@ -62,10 +72,19 @@ fn verify_schema_sql(schema: SqlSchema, statement: String, arity: i64,
     if let Some(model) = fields {
         for field in model {
             let mut found: Option[SqlSchemaColumn] = None
-            for column in output {
-                if column.name == field.name {
+            for entry in output {
+                if entry.column.name == field.name {
                     if found != None { return Err(SqlSchemaErr.AmbiguousColumn(field.name)) }
-                    found = Some(column)
+                    found = Some(entry.column)
+                }
+            }
+            if found == None && schema.dialect == SqlSchemaDialect.Generic {
+                let folded = to_lower(field.name)
+                for entry in output {
+                    if entry.unquoted_alias && to_lower(entry.column.name) == folded {
+                        if found != None { return Err(SqlSchemaErr.AmbiguousColumn(field.name)) }
+                        found = Some(entry.column)
+                    }
                 }
             }
             let column = found orelse { return Err(SqlSchemaErr.UnknownColumn(field.name)) }
@@ -177,10 +196,21 @@ impl SchemaQuery {
         return Ok(void)
     }
 
-    fn alias(mut self, implicit: bool, result: bool) -> Result[Option[String], SqlSchemaErr] {
+    fn alias(mut self, implicit: bool) -> Result[Option[String], SqlSchemaErr] {
         if self.tokens.take_word("as") || (implicit && schema_alias_candidate(self.tokens.peek())) {
-            if result { return Ok(Some(try self.tokens.result_name())) }
             return Ok(Some(try self.tokens.name()))
+        }
+        return Ok(None)
+    }
+
+    fn projection_alias(mut self, implicit: bool) -> Result[Option[SqlResultAlias], SqlSchemaErr] {
+        if self.tokens.take_word("as") || (implicit && schema_alias_candidate(self.tokens.peek())) {
+            let token = self.tokens.peek()
+            let name = try self.tokens.result_name()
+            return Ok(Some(SqlResultAlias {
+                name: name,
+                unquoted: token.kind == SqlTokenKind.Word,
+            }))
         }
         return Ok(None)
     }
@@ -189,7 +219,7 @@ impl SchemaQuery {
         let name = try self.tokens.table_name()
         let index = try self.schema.resolve(name)
         let table = self.schema.table_at(index)
-        let renamed = try self.alias(alias, false)
+        let renamed = try self.alias(alias)
         let mut qualifier = table.name
         if let Some(value) = renamed { qualifier = SqlTableName { schema: "", name: value } }
         for existing in self.relations {
@@ -291,7 +321,10 @@ impl SchemaQuery {
                 if matched && qualifier.name != "" { return Err(SqlSchemaErr.AmbiguousTable(qualifier.text())) }
                 matched = true
                 for column in relation.table.columns {
-                    self.output.push(SqlSchemaColumn { name: column.name, nullable: column.nullable || relation.nullable })
+                    self.output.push(SchemaOutput {
+                        column: SqlSchemaColumn { name: column.name, nullable: column.nullable || relation.nullable },
+                        unquoted_alias: false,
+                    })
                 }
             }
         }
@@ -313,8 +346,12 @@ impl SchemaQuery {
                 self.tokens.index = start
             }
             let mut column = try self.expression(1, 0)
-            if let Some(alias) = try self.alias(true, true) { column.name = alias }
-            self.output.push(column)
+            let mut unquoted_alias = false
+            if let Some(alias) = try self.projection_alias(true) {
+                column.name = alias.name
+                unquoted_alias = alias.unquoted
+            }
+            self.output.push(SchemaOutput { column: column, unquoted_alias: unquoted_alias })
             if !self.tokens.take_symbol(",") { break }
         }
         return Ok(void)
@@ -350,11 +387,11 @@ impl SchemaQuery {
             self.schema.dialect.column_key(name)
         }
         let mut found = false
-        for column in self.output {
+        for entry in self.output {
             let column_key = if self.schema.dialect == SqlSchemaDialect.Generic {
-                to_lower(column.name)
+                to_lower(entry.column.name)
             } else {
-                self.schema.dialect.column_key(column.name)
+                self.schema.dialect.column_key(entry.column.name)
             }
             if key == column_key {
                 if found { return Err(SqlSchemaErr.AmbiguousColumn(name)) }

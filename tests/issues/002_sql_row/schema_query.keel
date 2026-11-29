@@ -162,6 +162,72 @@ test "resolves legacy order by aliases case-insensitively" {
         catch |_| { assert(false); return }
 }
 
+fn generic_alias_bindings() -> Result[void, SqlSchemaErr] {
+    let data = "{\"version\":1,\"tables\":[{\"schema\":\"\",\"name\":\"widgets\"," ++
+        "\"columns\":[{\"name\":\"id\",\"nullable\":false}]}]}"
+    let schema = try SqlSchema.from_json(data)
+    defer schema.destroy()
+    try schema.verify_row_sql[WidgetAliasModel]("SELECT id AS WidgetID FROM widgets", 0)
+    try schema.verify_row_sql[LowerWidgetAliasModel]("SELECT id AS WidgetID FROM widgets", 0)
+    try schema.verify_row_sql[LowerWidgetAliasModel]("SELECT id AS widgetid FROM widgets", 0)
+    try schema.verify_row_sql[LowerWidgetAliasModel]("SELECT id AS widgetid, id AS WidgetID FROM widgets", 0)
+    match schema.verify_row_sql[LowerWidgetAliasModel]("SELECT id AS WidgetID, id AS WIDGETID FROM widgets", 0) {
+        Err(SqlSchemaErr.AmbiguousColumn(name)) => assert_eq(name, "widgetid"),
+        _ => assert(false),
+    }
+    try schema.verify_row_sql[WidgetAliasModel]("SELECT id AS \"WidgetID\" FROM widgets", 0)
+    match schema.verify_row_sql[LowerWidgetAliasModel]("SELECT id AS \"WidgetID\" FROM widgets", 0) {
+        Err(SqlSchemaErr.UnknownColumn(name)) => assert_eq(name, "widgetid"),
+        _ => assert(false),
+    }
+    return Ok(void)
+}
+
+fn postgres_alias_bindings() -> Result[void, SqlSchemaErr] {
+    let data = "{\"version\":2,\"dialect\":\"postgres\",\"tables\":[{\"schema\":\"public\",\"name\":\"widgets\"," ++
+        "\"columns\":[{\"name\":\"id\",\"nullable\":false}]}]}"
+    let schema = try SqlSchema.from_json(data)
+    defer schema.destroy()
+    try schema.verify_row_sql[LowerWidgetAliasModel]("SELECT id AS WidgetID FROM widgets", 0)
+    match schema.verify_row_sql[WidgetAliasModel]("SELECT id AS WidgetID FROM widgets", 0) {
+        Err(SqlSchemaErr.UnknownColumn(name)) => assert_eq(name, "WidgetID"),
+        _ => assert(false),
+    }
+    try schema.verify_row_sql[WidgetAliasModel]("SELECT id AS \"WidgetID\" FROM widgets", 0)
+    match schema.verify_row_sql[LowerWidgetAliasModel]("SELECT id AS \"WidgetID\" FROM widgets", 0) {
+        Err(SqlSchemaErr.UnknownColumn(name)) => assert_eq(name, "widgetid"),
+        _ => assert(false),
+    }
+    return Ok(void)
+}
+
+fn sqlite_alias_bindings() -> Result[void, SqlSchemaErr] {
+    let data = "{\"version\":2,\"dialect\":\"sqlite\",\"tables\":[{\"schema\":\"main\",\"name\":\"widgets\"," ++
+        "\"columns\":[{\"name\":\"id\",\"nullable\":false}]}]}"
+    let schema = try SqlSchema.from_json(data)
+    defer schema.destroy()
+    try schema.verify_row_sql[WidgetAliasModel]("SELECT id AS WidgetID FROM widgets", 0)
+    match schema.verify_row_sql[LowerWidgetAliasModel]("SELECT id AS WidgetID FROM widgets", 0) {
+        Err(SqlSchemaErr.UnknownColumn(name)) => assert_eq(name, "widgetid"),
+        _ => assert(false),
+    }
+    try schema.verify_row_sql[LowerWidgetAliasModel]("SELECT id AS widgetid FROM widgets", 0)
+    match schema.verify_row_sql[WidgetAliasModel]("SELECT id AS widgetid FROM widgets", 0) {
+        Err(SqlSchemaErr.UnknownColumn(name)) => assert_eq(name, "WidgetID"),
+        _ => assert(false),
+    }
+    return Ok(void)
+}
+
+test "matches legacy generic aliases in both spellings" {
+    generic_alias_bindings() catch |_| { assert(false) }
+}
+
+test "keeps quoted and dialect-tagged alias matching exact" {
+    postgres_alias_bindings() catch |_| { assert(false) }
+    sqlite_alias_bindings() catch |_| { assert(false) }
+}
+
 test "rejects ambiguous legacy line comments" {
     let data = "{\"version\":1,\"tables\":[{\"schema\":\"\",\"name\":\"widgets\"," ++
         "\"columns\":[{\"name\":\"id\",\"nullable\":false}]}]}"

@@ -78,10 +78,8 @@ test "preserves legacy aliases with the spelling required by SQLite" {
     defer schema.destroy()
     schema.verify_row_sql[WidgetAliasModel]("SELECT id AS WidgetID FROM widgets", 0)
         catch |_| { assert(false); return }
-    match schema.verify_row_sql[LowerWidgetAliasModel]("SELECT id AS WidgetID FROM widgets", 0) {
-        Err(SqlSchemaErr.UnknownColumn(name)) => assert_eq(name, "widgetid"),
-        _ => assert(false),
-    }
+    schema.verify_row_sql[LowerWidgetAliasModel]("SELECT id AS WidgetID FROM widgets", 0)
+        catch |_| { assert(false); return }
 
     let db = SqliteDb.open_memory() catch |_| { assert(false); return }
     defer { db.close() catch |_| { assert(false) } }
