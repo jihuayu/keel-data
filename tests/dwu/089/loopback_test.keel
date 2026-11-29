@@ -26,6 +26,7 @@ const HEARTBEAT: String = "08000000000000ce"
 const ACK_ONE: String = "0100070000000d003c0050000000000000000100ce"
 const ACK_TWO: String = "0100070000000d003c0050000000000000000200ce"
 const RETURN: String = "01000700000014003c00320138084e4f5f524f55544500036b6579ce"
+const LONG_RETURN: String = "0100070000003d003c00320138184e4f5f524f5554455f4c4f4e475f5245504c595f544558540c72657475726e732e6c6f6e67106c6f6e672e726f7574696e672e6b6579ce"
 const FLOW_OFF: String = "010007000000050014001400ce"
 const FLOW_ON: String = "010007000000050014001401ce"
 const FLOW_OK_OFF: String = "010007000000050014001500ce"
@@ -187,7 +188,8 @@ fn broker_owned_return(stream: TlsStream) -> void {
     let header = "02000700000010003c0000000000000000000200800131ce"
     let body = "030007000000027879ce"
     expect_mandatory(stream, header, body)
-    send_hex(stream, RETURN ++ header ++ body ++ ACK_ONE)
+    // The return metadata exceeds the parser's original 32-byte allocation.
+    send_hex(stream, LONG_RETURN ++ header ++ body ++ ACK_ONE)
     broker_close(stream)
 }
 
@@ -263,6 +265,13 @@ fn confirmation(result: Result[PublishConfirmation, ConfirmError]) -> PublishCon
 fn returned(body_size: u64) -> Option[ReturnedPublish] {
     return Some(ReturnedPublish {
         reply_code: 312, reply_text: "NO_ROUTE", exchange: "", routing_key: "key", body_size: body_size,
+    })
+}
+
+fn long_returned(body_size: u64) -> Option[ReturnedPublish] {
+    return Some(ReturnedPublish {
+        reply_code: 312, reply_text: "NO_ROUTE_LONG_REPLY_TEXT", exchange: "returns.long",
+        routing_key: "long.routing.key", body_size: body_size,
     })
 }
 
@@ -372,8 +381,8 @@ fn test_owned_return(mgr: TaskMgr, ready: Channel) -> void {
         channel.poll(deadline()) catch |_| { return fail[void]("poll Basic.Return content after arena teardown") }
     }
     let result = confirmation(channel.wait_for_seqno(seqno, deadline()))
-    assert_msg(result.seqno == seqno && result.outcome == ConfirmOutcome.Ack && result.returned == returned(2),
-        "return metadata survives the temporary arena")
+    assert_msg(result.seqno == seqno && result.outcome == ConfirmOutcome.Ack && result.returned == long_returned(2),
+        "long return metadata survives the temporary arena and buffer growth")
     channel.close() catch |_| { return fail[void]("close owned-return connection") }
     assert_msg(scope.join() == 0, "broker completed owned-return exchange")
 }
