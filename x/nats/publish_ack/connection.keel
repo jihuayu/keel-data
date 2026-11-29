@@ -581,7 +581,7 @@ impl JsConnection {
             let mut current = stream
             self.tls = None
             if graceful {
-                current.close() catch |_| { current.abort() }
+                current.close() catch |_| {}
             } else {
                 current.abort()
             }
