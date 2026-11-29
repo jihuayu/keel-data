@@ -106,9 +106,16 @@ static void verify_relocation(bool publish) {
         assert(keel_blob_fs_append(stage, (const uint8_t *)"new", 3) == 0);
         assert(keel_blob_fs_publish(stage, false, (const uint8_t *)old + 8, ETAG_BYTES) == 0);
         keel_blob_fs_abort(stage);
-        int64_t published = open_snapshot(root, NULL, key, record, NULL);
-        assert(published >= 0);
-        keel_blob_fs_close_snapshot(published);
+
+        // Another write must retain the shadow while the legacy directory is away.
+        stage = keel_blob_fs_stage(root, key, record, NULL, 0);
+        assert(stage >= 0);
+        assert(keel_blob_fs_append(stage, (const uint8_t *)"newer", 5) == 0);
+        assert(keel_blob_fs_publish(stage, false, NULL, -1) == 0);
+        keel_blob_fs_abort(stage);
+        blob_file published = open_record(root, record, key, NULL);
+        assert(published.fd >= 0 && published.shadows_legacy && published.size == 5);
+        assert(close((int)published.fd) == 0);
     }
     assert(keel_blob_fs_delete(root, key, record) == 0);
     assert(relocating_root == -1);

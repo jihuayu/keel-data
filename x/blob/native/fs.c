@@ -43,6 +43,8 @@ enum {
     WAIT_TIMED_OUT = 3,
     ETAG_BYTES = 32,
     HEADER_BYTES = 8 + ETAG_BYTES,
+    KEY_LENGTH_HIGH_BYTE = 7,
+    LEGACY_SHADOW_BIT = 0x80,
     MAX_TYPE_BYTES = 65535,
     MAX_KEY_BYTES = 4095,
     CHUNK_BYTES = 4096,
@@ -74,6 +76,7 @@ typedef struct {
     size_t key_length;
     uint8_t etag[ETAG_BYTES];
     bool deleted;
+    bool shadows_legacy;
     blob_read_slots *slots;
 } blob_file;
 
@@ -243,7 +246,10 @@ static blob_file open_object(int parent, const char *name, bool legacy, const at
             return file;
         }
         size_t length = (size_t)header[4] | ((size_t)header[5] << 8);
-        size_t key_length = (size_t)header[6] | ((size_t)header[7] << 8);
+        uint8_t key_high = header[KEY_LENGTH_HIGH_BYTE];
+        bool shadows_legacy = !legacy && (key_high & LEGACY_SHADOW_BIT) != 0;
+        if (shadows_legacy) key_high &= ~LEGACY_SHADOW_BIT;
+        size_t key_length = (size_t)header[6] | ((size_t)key_high << 8);
         int64_t start = HEADER_BYTES + (int64_t)(key_length + length);
         if ((legacy ? key_length == 0 : key_length > 0 && key_length <= MAX_KEY_BYTES) &&
             st.st_size >= start && (!deleted || (length == 0 && st.st_size == start))) {
@@ -253,6 +259,7 @@ static blob_file open_object(int parent, const char *name, bool legacy, const at
             file.key_length = key_length;
             memcpy(file.etag, header + 8, ETAG_BYTES);
             file.deleted = deleted;
+            file.shadows_legacy = shadows_legacy;
             return file;
         }
         file.fd = BLOB_CORRUPT;
@@ -580,7 +587,7 @@ static int64_t create_stage(int root, const char *key, const char *destination,
         header[4] = (uint8_t)length;
         header[5] = (uint8_t)(length >> 8);
         header[6] = (uint8_t)key_length;
-        header[7] = (uint8_t)(key_length >> 8);
+        header[KEY_LENGTH_HIGH_BYTE] = (uint8_t)(key_length >> 8);
         memcpy(header + 8, stage->etag, ETAG_BYTES);
         status = write_all(stage->fd, header, HEADER_BYTES);
     }
@@ -665,15 +672,38 @@ static int publish_stage(blob_stage *stage) {
     return 0;
 }
 
+static int mark_legacy_shadow(blob_stage *stage) {
+    // The high bit is available because keys are limited to 4095 bytes.
+    uint8_t key_high = (uint8_t)(strlen(stage->key) >> 8) | LEGACY_SHADOW_BIT;
+    for (;;) {
+        if (blob_canceled()) return BLOB_CANCELED;
+        ssize_t count = pwrite(stage->fd, &key_high, 1, KEY_LENGTH_HIGH_BYTE);
+        if (count == 1) return 0;
+        if (count < 0 && errno == EINTR) continue;
+        return count < 0 ? map_error(errno) : BLOB_CORRUPT;
+    }
+}
+
 int64_t keel_blob_fs_publish(int64_t handle, bool create_only, const uint8_t *expected, int64_t length) {
     blob_stage *stage = (blob_stage *)(intptr_t)handle;
     if (blob_canceled()) return BLOB_CANCELED;
     int root = stage->root;
     blob_file current = open_record(root, stage->destination, stage->key, NULL);
-    int status = current.fd == BLOB_NOT_FOUND ? check_legacy(root, stage->key, create_only, expected, length)
-                                             : compare_tag(current, create_only, expected, length);
-    if (status == BLOB_NOT_FOUND) status = length >= 0 ? BLOB_PRECONDITION : 0;
-    if (blob_canceled()) status = BLOB_CANCELED;
+    bool shadows_legacy = current.shadows_legacy || current.deleted;
+    int status;
+    if (current.fd == BLOB_NOT_FOUND) {
+        status = check_legacy(root, stage->key, create_only, expected, length);
+        shadows_legacy = status == 0;
+        if (status == BLOB_NOT_FOUND) status = length >= 0 ? BLOB_PRECONDITION : 0;
+    } else {
+        status = compare_tag(current, create_only, expected, length);
+    }
+    if (blob_canceled()) return BLOB_CANCELED;
+    // Keep the shadow across later writes even if the legacy directory moves.
+    if (status == 0 && shadows_legacy) {
+        status = mark_legacy_shadow(stage);
+        if (status == 0) status = (int)keel_blob_fs_stage_sync(handle);
+    }
     return status == 0 ? publish_stage(stage) : status;
 }
 
