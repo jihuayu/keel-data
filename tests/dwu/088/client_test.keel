@@ -18,6 +18,7 @@ const INVALID_BIND_OK: i64 = 4
 const WRONG_CHANNEL_OK: i64 = 5
 const INVALID_CHANNEL_CLOSE: i64 = 6
 const STALLED_BIND: i64 = 7
+const OVERFLOW_DEADLINE: i64 = 8
 
 const HEADERS_BIND: String = "01000700000038003200140000057175657565076865616465727300000000001e06726567696f6e5300000002657507782d6d617463685300000003616c6cce"
 const HEADERS_UNBIND: String = "010007000000370032003200000571756575650768656164657273000000001e06726567696f6e5300000002657507782d6d617463685300000003616c6cce"
@@ -187,7 +188,7 @@ fn keel_vthread_entry(mode: i64, arg: i64) -> void {
         return
     }
     broker_channel_open(stream)
-    if mode == SUCCESS {
+    if mode == SUCCESS || mode == OVERFLOW_DEADLINE {
         broker_success(stream)
     } else if mode == CHANNEL_REJECT {
         broker_channel_reject(stream)
@@ -201,12 +202,14 @@ fn keel_vthread_entry(mode: i64, arg: i64) -> void {
     stream.close() catch |_| { fail[void]("close broker TLS") }
 }
 
-fn open_client(ready: Channel, deadline_ns: i64) -> Result[BindingClient, AmqpTlsError] {
+fn open_client(ready: Channel, session_deadline_ns: i64,
+    binding_deadline_ns: u64,
+) -> Result[BindingClient, AmqpTlsError] {
     let port = ready.recv() catch |_| { return fail[Result[BindingClient, AmqpTlsError]]("read broker port") }
     let url = "amqps://alice:p%40ss@127.0.0.1:" ++ fmt_i64(port) ++ "/%2Fprod"
-    let config = AmqpTlsConfig.create(CERTS ++ "ca.pem").with_deadline_ns(deadline_ns as u64)
+    let config = AmqpTlsConfig.create(CERTS ++ "ca.pem").with_deadline_ns(session_deadline_ns as u64)
     let session = try AmqpTlsSession.connect(url, Some(config))
-    return BindingClient.open(move session, 7)
+    return BindingClient.open_with_deadline(move session, 7, binding_deadline_ns)
 }
 
 fn headers_arguments() -> Result[FieldTable, AmqpTlsError] {
@@ -324,20 +327,29 @@ fn exercise(mgr: TaskMgr, ready: Channel, mode: i64) -> Result[void, AmqpTlsErro
     } else {
         deadline()
     }
-    let mut client = try open_client(ready, client_deadline)
+    let binding_deadline: u64 = if mode == OVERFLOW_DEADLINE {
+        18446744073709551615
+    } else {
+        client_deadline as u64
+    }
+    let mut client = try open_client(ready, client_deadline, binding_deadline)
     defer client.destroy()
     let headers = try headers_arguments()
     defer headers.destroy()
     let empty = try FieldTable.create()
     defer empty.destroy()
     if mode == STALLED_BIND {
+        let started = monotonic_now_ns()
         match client.queue_bind("queue", "headers", "", false, headers) {
             Err(AmqpTlsError.Tls(TlsErr.TimedOut)) => {},
             Ok(_) => { fail[void]("stalled binding did not time out") },
             Err(_) => { fail[void]("stalled binding returned the wrong error") },
         }
+        let elapsed = monotonic_now_ns() - started
+        assert_msg(elapsed >= 1000000000 && elapsed < 6000000000,
+            "binding timeout bounded the stalled reply")
         assert_msg(!client.is_open() && !client.is_channel_open(), "binding timeout released the session")
-    } else if mode == SUCCESS {
+    } else if mode == SUCCESS || mode == OVERFLOW_DEADLINE {
         try exercise_success(mut client, headers, empty)
     } else if mode == CHANNEL_REJECT {
         try exercise_channel_reject(mut client, headers, empty)
@@ -356,7 +368,7 @@ fn main() -> i64 {
     defer mgr.destroy()
     let ready = Channel.create(1)
     defer ready.destroy()
-    for mode in SUCCESS..(STALLED_BIND + 1) {
+    for mode in SUCCESS..(OVERFLOW_DEADLINE + 1) {
         exercise(mgr, ready, mode) catch |_| { return fail[i64]("loopback binding scenario " ++ fmt_i64(mode)) }
     }
     println("AMQP binding client PASS")
