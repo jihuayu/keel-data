@@ -342,6 +342,9 @@ pub struct Http2Transport {
     send_stream_window: i64,
     recv_connection_window: i64,
     recv_stream_window: i64,
+    pending_connection_credit: i64,
+    pending_stream_credit: i64,
+    window_update_writer: Http2FrameWriter,
     pending: Vec[Http2Event],
     hpack: HpackState,
     frame_bytes: ByteBuffer,
@@ -385,6 +388,9 @@ impl Http2Transport {
             send_stream_window: 65535,
             recv_connection_window: 65535,
             recv_stream_window: config.initial_stream_window,
+            pending_connection_credit: 0,
+            pending_stream_credit: 0,
+            window_update_writer: Http2FrameWriter { offset: 0 },
             pending: pending,
             hpack: hpack,
             frame_bytes: frame_bytes,
@@ -474,6 +480,7 @@ impl Http2Transport {
         payload: ByteBuffer,
     ) -> Result[void, Http2Error] {
         if self.closed { return Err(Http2Error.Closed) }
+        try self.flush_window_updates()
         let mut writer = Http2FrameWriter { offset: 0 }
         writer.write_frame(self.stream, kind, flags, stream_id, payload,
             self.io_deadline_ns,
@@ -767,7 +774,7 @@ impl Http2Transport {
         if self.closed { return Err(Http2Error.Closed) }
         if self.reset_seen { return Err(Http2Error.StreamReset) }
         if increment <= 0 || increment > 2147483647 ||
-        self.recv_stream_window > 2147483647 - increment {
+        self.recv_stream_window + self.pending_stream_credit > 2147483647 - increment {
             return Err(Http2Error.Protocol)
         }
         let payload = Bytes.owned_with_capacity(4) catch |_| { return Err(Http2Error.OutOfMemory) }
@@ -778,21 +785,35 @@ impl Http2Transport {
         return Ok(void)
     }
 
-    fn consume_data(mut self, size: i64) -> Result[void, Http2Error] {
-        if size > self.recv_connection_window || size > self.recv_stream_window {
-            return Err(Http2Error.Protocol)
+    fn write_window_update(mut self, stream_id: i64, increment: i64) -> Result[void, Http2Error] {
+        let payload = Bytes.owned_with_capacity(4) catch |_| { return Err(Http2Error.OutOfMemory) }
+        defer payload.destroy()
+        try http2_put_u32(payload, increment)
+        self.window_update_writer.write_frame(self.stream, http2_window_update_frame, 0,
+            stream_id, payload, self.io_deadline_ns,
+        ) catch |error| {
+            match error {
+                Http2Error.Timeout => {},
+                _ => self.abort(),
+            }
+            return Err(error)
         }
-        self.recv_connection_window -= size
-        self.recv_stream_window -= size
-        if size > 0 {
-            let payload = Bytes.owned_with_capacity(4) catch |_| { return Err(Http2Error.OutOfMemory) }
-            defer payload.destroy()
-            try http2_put_u32(payload, size)
-            try self.write_frame(http2_window_update_frame, 0, 0, payload)
-            self.recv_connection_window += size
+        self.window_update_writer.offset = 0
+        return Ok(void)
+    }
+
+    fn flush_window_updates(mut self) -> Result[void, Http2Error] {
+        // Finish pending credit before reading another frame or writing other
+        // frames. A timeout can leave either WINDOW_UPDATE partly written.
+        if self.pending_connection_credit > 0 {
+            try self.write_window_update(0, self.pending_connection_credit)
+            self.recv_connection_window += self.pending_connection_credit
+            self.pending_connection_credit = 0
         }
-        if self.config.auto_stream_window && size > 0 {
-            try self.grant_stream_window(size)
+        if self.pending_stream_credit > 0 {
+            try self.write_window_update(self.stream_id, self.pending_stream_credit)
+            self.recv_stream_window += self.pending_stream_credit
+            self.pending_stream_credit = 0
         }
         return Ok(void)
     }
@@ -847,6 +868,7 @@ impl Http2Transport {
     // Read and dispatch exactly one frame. Control frames return None so callers
     // waiting for send credit immediately re-check their windows.
     fn recv_one(mut self) -> Result[Option[Http2Event], Http2Error] {
+        try self.flush_window_updates()
         let frame = try self.read_frame()
         if self.awaiting_continuation {
             if frame.kind != http2_continuation_frame || frame.stream_id != self.stream_id {
@@ -861,13 +883,20 @@ impl Http2Transport {
                 return Err(Http2Error.Protocol)
             }
             let flow_size = frame.payload.len()
-            let data = try Http2Transport.strip_padding(frame.payload, frame.flags)
-            self.consume_data(flow_size) catch |error| {
-                data.destroy()
-                return Err(error)
+            if flow_size > self.recv_connection_window || flow_size > self.recv_stream_window {
+                frame.payload.destroy()
+                return Err(Http2Error.Protocol)
             }
+            let data = try Http2Transport.strip_padding(frame.payload, frame.flags)
             let end_stream = (frame.flags & http2_end_stream) != 0
-            return Ok(Some(Http2Event.Data(data, end_stream)))
+            // Keep DATA and END_STREAM even if returning flow credit times out.
+            try self.queue_event(Http2Event.Data(data, end_stream))
+            self.recv_connection_window -= flow_size
+            self.recv_stream_window -= flow_size
+            self.pending_connection_credit = flow_size
+            if self.config.auto_stream_window { self.pending_stream_credit = flow_size }
+            try self.flush_window_updates()
+            return Ok(None)
         } else if frame.kind == http2_headers_frame {
             if self.stream_id == 0 {
                 self.stream_id = frame.stream_id
@@ -917,6 +946,7 @@ impl Http2Transport {
 
     pub fn recv_event(mut self) -> Result[Http2Event, Http2Error] {
         if self.closed { return Err(Http2Error.Closed) }
+        try self.flush_window_updates()
         while true {
             if self.pending.len() > 0 {
                 let event = self.pending.remove(0) orelse { continue }

@@ -1,0 +1,100 @@
+//! Exercises transport state transitions at deterministic I/O deadlines.
+
+package rpc.grpc
+
+import http2.{
+    Http2Config, Http2Error, Http2Event, Http2Transport, http2_data_frame, http2_end_stream,
+    http2_event_destroy, http2_fill, http2_frame_header, http2_put_u32, http2_u24, http2_u32,
+    http2_window_update_frame,
+}
+
+import std.bytes.{Bytes}
+import std.net.{TcpListener, TcpStream}
+import std.task.{monotonic_now_ns}
+
+test "DATA and END_STREAM survive a WINDOW_UPDATE timeout" {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| {
+        assert_msg(false, "listen for window update test")
+        return
+    }
+    defer listener.close()
+    let mut peer = TcpStream.connect("127.0.0.1", listener.port) catch |_| {
+        assert_msg(false, "connect window update peer")
+        return
+    }
+    defer peer.close()
+    let mut stream = listener.accept() catch |_| {
+        assert_msg(false, "accept window update peer")
+        return
+    }
+    let mut transport = Http2Transport.fresh(stream, Http2Config.create()) catch |_| {
+        stream.close()
+        assert_msg(false, "initialize window update transport")
+        return
+    }
+    defer transport.close()
+    transport.stream_id = 1
+
+    // A complete buffered frame lets the deadline expire specifically at
+    // the WINDOW_UPDATE write, without depending on socket timing.
+    let header = http2_frame_header(http2_data_frame, http2_end_stream, 1, 1) catch |_| {
+        assert_msg(false, "build test DATA header")
+        return
+    }
+    defer header.destroy()
+    transport.frame_bytes.append_bytes(header) catch |_| { assert_msg(false, "buffer DATA header") }
+    transport.frame_bytes.push_byte(42) catch |_| { assert_msg(false, "buffer DATA payload") }
+    transport.set_io_deadline(monotonic_now_ns() - 1)
+    match transport.recv_event() {
+        Err(Http2Error.Timeout) => {},
+        Ok(event) => {
+            http2_event_destroy(event)
+            assert_msg(false, "WINDOW_UPDATE should time out")
+        },
+        _ => assert_msg(false, "expected a temporary write timeout"),
+    }
+
+    // Reproduce a partial write of the connection update's header as well.
+    let prefix = Bytes.owned_with_capacity(4) catch |_| {
+        assert_msg(false, "allocate partial WINDOW_UPDATE header")
+        return
+    }
+    defer prefix.destroy()
+    http2_put_u32(prefix, 4 * 256 + http2_window_update_frame as i64) catch |_| {
+        assert_msg(false, "build partial WINDOW_UPDATE header")
+    }
+    let deadline = monotonic_now_ns() + 2000000000
+    transport.window_update_writer.write_part(stream, prefix, 0, deadline) catch |_| {
+        assert_msg(false, "write partial WINDOW_UPDATE header")
+    }
+    transport.set_io_deadline(deadline)
+    match transport.recv_event() {
+        Ok(Http2Event.Data(data, end_stream)) => {
+            defer data.destroy()
+            assert_msg(data.len() == 1 && data.at(0) == Some(42), "resumed DATA payload")
+            assert_msg(end_stream, "resumed DATA END_STREAM")
+        },
+        Ok(event) => {
+            http2_event_destroy(event)
+            assert_msg(false, "expected preserved DATA event")
+        },
+        _ => assert_msg(false, "retry should deliver the buffered event"),
+    }
+
+    let updates = Bytes.owned_with_capacity(26) catch |_| {
+        assert_msg(false, "allocate window update buffer")
+        return
+    }
+    defer updates.destroy()
+    http2_fill(peer, updates, 26, deadline) catch |_| { assert_msg(false, "read both updates") }
+    for stream_id in 0..2 {
+        let start = stream_id * 13
+        assert_msg(http2_u24(updates, start) == 4, "WINDOW_UPDATE payload length")
+        assert_msg(updates.at(start + 3) == Some(http2_window_update_frame), "WINDOW_UPDATE kind")
+        assert_msg(http2_u32(updates, start + 5) == stream_id, "WINDOW_UPDATE stream ID")
+        assert_msg(http2_u32(updates, start + 9) == 1, "WINDOW_UPDATE increment")
+    }
+    assert_msg(transport.recv_connection_window == 65535 && transport.recv_stream_window == 65535,
+        "credit applied once to each window",
+    )
+}

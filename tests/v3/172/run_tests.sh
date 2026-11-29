@@ -19,6 +19,7 @@ mkdir "$scratch/rpc" "$scratch/tmp"
 cp -R "$repo/rpc/grpc" "$scratch/rpc/"
 cp -R "$repo/protobuf" "$scratch/"
 cp "$suite"/*.keel "$scratch/"
+mv "$scratch/http2_test.keel" "$scratch/rpc/grpc/"
 cat > "$scratch/keel.mod" <<'MANIFEST'
 .{
     name: "test_grpc",
@@ -54,6 +55,11 @@ run_keel() {
 
 cd -- "$scratch"
 run_keel wire_test
+
+printf '\nChecking HTTP/2 transport tests\n'
+"$keelc_bin" check "$scratch/rpc/grpc/http2_test.keel"
+"$keelc_bin" test "$scratch/rpc/grpc/http2_test.keel"
+"$keelc_bin" test --sanitize=mem "$scratch/rpc/grpc/http2_test.keel"
 
 if [[ -f "$suite/loopback_test.keel" ]]; then
     run_keel loopback_test
