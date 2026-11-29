@@ -6,7 +6,7 @@ import x.pg.{PgParam}
 import std.bytes.{ByteBuffer, Bytes}
 import std.collections.{Vec}
 import std.mem.{ArenaMgr, ArenaRef}
-import std.text.{byte_address}
+import std.text.{byte_at}
 
 extern "c" fn keel_typed_buf_create(elem_size: i64, elem_align: i64, initial_cap: i64) -> i64
 
@@ -211,9 +211,8 @@ impl QueryOutput {
         if identifier && (size == 0 || size > 63) { return Err(PgBuildError.InvalidIdentifier) }
         if !identifier { try self.append("E") }
         try self.byte(quote)
-        let address = byte_address(text)
         for i in 0..size {
-            let byte = unsafe { ptr_load[u8](address, i) }
+            let byte = byte_at(text, i) as u8
             if byte == 0 {
                 return Err(if identifier { PgBuildError.InvalidIdentifier } else { PgBuildError.InvalidLiteral })
             }
