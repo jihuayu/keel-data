@@ -564,8 +564,17 @@ impl KvConnection {
     fn read_line(mut self, deadline_ns: i64) -> Result[String, KvError] {
         let out = Bytes.owned_with_capacity(0) catch |_| { return Err(KvError.OutOfMemory) }
         defer out.destroy()
+        let mut abort_on_error = false
+        errdefer { if abort_on_error { self.destroy() } }
         while true {
-            let chunk = try self.available(deadline_ns)
+            let chunk = self.available(deadline_ns) catch |error| {
+                match error {
+                    KvError.Timeout => {},
+                    KvError.Canceled => {},
+                    _ => { abort_on_error = true },
+                }
+                return Err(error)
+            }
             let newline = chunk.index_of_byte(10, self.offset)
             let last = newline orelse chunk.len()
             if last - self.offset > KV_MAX_CONTROL_LINE - out.len() {
@@ -573,6 +582,7 @@ impl KvConnection {
             }
             try kv_wire_copy(out, chunk, self.offset, last)
             self.offset = if newline == None { last } else { last + 1 }
+            abort_on_error = true
             if newline != None {
                 if out.len() < 1 || out.at(out.len() - 1) != Some(13 as u8) {
                     return Err(KvError.Protocol("expected NATS control line CRLF"))
@@ -611,6 +621,8 @@ impl KvConnection {
     fn read_message(mut self, line: String,
         deadline_ns: i64,
     ) -> Result[KvWireMessage, KvError] {
+        // After the control line, every error abandons a frame in progress.
+        errdefer self.destroy()
         let fields = Vec[KvSpan].with_capacity(7)
         defer fields.destroy()
         try kv_wire_fields(line, fields)
@@ -709,6 +721,7 @@ impl KvConnection {
     fn take_for(mut self, sid: i64, subject: Option[String],
         deadline_ns: i64,
     ) -> Result[KvWireMessage, KvError] {
+        if !self.is_open() { return Err(KvError.Closed) }
         for i in 0..self.pending.len() {
             let message = self.pending.iter_get(i)
             if message.sid == sid && (subject == None || subject == Some(message.subject)) {
@@ -763,6 +776,7 @@ impl KvConnection {
     }
 
     fn discard_sid(mut self, sid: i64) -> void {
+        if !self.is_open() { return }
         let mut index = 0
         while index < self.pending.len() {
             let message = self.pending.iter_get(index)

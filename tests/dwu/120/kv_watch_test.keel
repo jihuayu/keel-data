@@ -414,7 +414,13 @@ fn plain_broker(listener: TcpListener) -> Result[void, NetErr] {
     defer reactor.destroy()
     reactor.sleep_ns(300000000) catch |_| { return Err(NetErr.IoFailed) }
     try deliver(watch, updates, "orders/three", 10, "", "c")
-    try stop_consumer(watch, "watch1")
+    let reply = "$JS.ACK.KV_alpha.watch1.1.11.4.1795946400123456789.0"
+    try watch.send("MSG $KV.alpha.orders.four " ++ fmt_i64(updates.sid) ++
+        " " ++ reply ++ " 5\r\nab",
+    )
+    let tail = try watch.recv(1)
+    defer tail.destroy()
+    require(tail.is_empty(), "partial delivery closes the connection")
     return Ok(void)
 }
 
@@ -535,6 +541,13 @@ fn plain_fixture() -> void {
     require(live.key == "orders/three" && live.is_active() &&
         value_text(live.value) == "c", "watch live update")
     live.destroy()
+    require(match watcher.next(200) { Err(KvError.Timeout) => true, _ => false },
+        "watch timeout within a delivery",
+    )
+    require(!watcher.is_open(), "mid-frame timeout closes the watcher connection")
+    require(match watcher.next(1000) { Err(KvError.Closed) => true, _ => false },
+        "reading after a partial frame returns Closed",
+    )
     watcher.cancel()
     kv.close()
     require(scope.join() == 0, "plain watch broker joined")
