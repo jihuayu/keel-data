@@ -1,11 +1,12 @@
 //! Real loopback HTTP/2 gRPC tests for every call shape and terminal path.
 
-import std.bytes.{ByteBuffer, Bytes}
+import std.bytes.{ByteBuffer, Bytes, BytesErr}
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
 import std.io.{Reactor}
 import std.mem.{ArenaMgr}
 import std.net.{TcpListener, TcpStream}
+import std.sync.{Channel}
 import std.task.{TaskMgr, monotonic_now_ns}
 
 import interop.{EchoRequest, EchoResponse}
@@ -13,6 +14,8 @@ import protobuf.{ProtoError, ProtoString}
 import rpc.grpc.{
     Client, ClientConfig, GrpcError, Metadata, MetadataError, Server, ServerCall, StatusCode,
     Http2Config, Http2Error, Http2Event, Http2Transport, binary_metadata, metadata, status_name,
+    hpack_encode, http2_continuation_frame, http2_end_headers, http2_end_stream,
+    http2_headers_frame, http2_settings_frame,
 }
 
 const UNARY: String = "/keel.contracts.data.v1.InteropService/Unary"
@@ -599,6 +602,140 @@ fn test_backpressure(port: i64) -> void {
     call.close()
 }
 
+fn test_wire_frame(kind: u8, flags: u8, stream: u8,
+    payload: ByteBuffer,
+) -> Result[ByteBuffer, BytesErr] {
+    require(payload.len() < 256, "test frame length")
+    let frame = try Bytes.owned_with_capacity(9 + payload.len())
+    let header: [9]u8 = [0, 0, payload.len() as u8, kind, flags, 0, 0, 0, stream]
+    for byte in header {
+        frame.push_byte(byte) catch |error| {
+            frame.destroy()
+            return Err(error)
+        }
+    }
+    frame.append_bytes(payload) catch |error| {
+        frame.destroy()
+        return Err(error)
+    }
+    return Ok(frame)
+}
+
+fn send_test_fragment(stream: TcpStream, frame: ByteBuffer, start: i64, end: i64) -> void {
+    let part = frame.slice(start, end) catch |_| {
+        require(false, "test fragment")
+        return
+    }
+    defer part.destroy()
+    let sent = stream.send_bytes(part) catch |_| { -1 }
+    require(sent == part.len(), "short test fragment write")
+}
+
+fn serve_fragmented_headers(mut listener: TcpListener, advance: Channel) -> void {
+    defer listener.close()
+    let mut stream = listener.accept() catch |_| {
+        require(false, "fragmented peer accept")
+        return
+    }
+    defer stream.close()
+    let empty = Bytes.owned_with_capacity(0) catch |_| {
+        require(false, "test empty payload")
+        return
+    }
+    defer empty.destroy()
+    let settings = test_wire_frame(http2_settings_frame, 0, 0, empty) catch |_| {
+        require(false, "test SETTINGS")
+        return
+    }
+    defer settings.destroy()
+    send_test_fragment(stream, settings, 0, settings.len())
+
+    let headers = Vec[Metadata].create()
+    defer headers.destroy()
+    headers.push(Metadata { name: ":status", value: "200" })
+    headers.push(Metadata { name: "content-type", value: "application/grpc+proto" })
+    headers.push(Metadata { name: "grpc-status", value: "0" })
+    let block = hpack_encode(headers, 1024) catch |_| {
+        require(false, "test header block")
+        return
+    }
+    defer block.destroy()
+    let first = block.slice(0, 2) catch |_| {
+        require(false, "test first header block fragment")
+        return
+    }
+    defer first.destroy()
+    let rest = block.slice(2, block.len()) catch |_| {
+        require(false, "test continuation fragment")
+        return
+    }
+    defer rest.destroy()
+    let initial = test_wire_frame(http2_headers_frame, http2_end_stream, 1, first) catch |_| {
+        require(false, "test HEADERS")
+        return
+    }
+    defer initial.destroy()
+    let continuation = test_wire_frame(http2_continuation_frame, http2_end_headers, 1, rest) catch |_| {
+        require(false, "test CONTINUATION")
+        return
+    }
+    defer continuation.destroy()
+
+    send_test_fragment(stream, initial, 0, 4)
+    advance.recv() catch |_| { return }
+    send_test_fragment(stream, initial, 4, 10)
+    advance.recv() catch |_| { return }
+    send_test_fragment(stream, initial, 10, initial.len())
+    send_test_fragment(stream, continuation, 0, 10)
+    advance.recv() catch |_| { return }
+    send_test_fragment(stream, continuation, 10, continuation.len())
+    advance.recv() catch |_| { return }
+}
+
+fn test_receive_timeout_preserves_fragments() -> void {
+    let listener = TcpListener.bind("127.0.0.1", 0) catch |_| {
+        require(false, "fragmented peer listen")
+        return
+    }
+    let port = listener.port
+    let advance = Channel.create(1)
+    defer advance.destroy()
+    let tasks = TaskMgr.isolated(1, 1)
+    defer tasks.destroy()
+    defer advance.close()
+    let token = advance.task_arg()
+    tasks.spawn(move || {
+        let gate = Channel.from_task_arg(token) orelse {
+            require(false, "fragmented peer gate")
+            return
+        }
+        serve_fragmented_headers(listener, gate)
+    }) catch |_| { require(false, "fragmented peer spawn") }
+    let client = Client.connect("127.0.0.1", port) catch |_| {
+        require(false, "fragmented test client")
+        return
+    }
+    let mut call = client.start_call(MISSING, 5000000000, Vec[Metadata].create()) catch |_| {
+        require(false, "fragmented test call")
+        return
+    }
+    defer call.close()
+    for fragment in ["frame header", "frame payload", "CONTINUATION payload"] {
+        match call.recv_with_deadline(monotonic_now_ns() + 100000000) {
+            Err(GrpcError.DeadlineExceeded) => {},
+            _ => require(false, "temporary timeout in " ++ fragment),
+        }
+        advance.send(1) catch |_| { require(false, "advance fragmented test peer") }
+    }
+    let terminal = call.recv() catch |error| {
+        require(false, "receive resumed trailers " ++ error_name(error))
+        return
+    }
+    require(terminal == None, "resume and complete fragmented trailers-only response")
+    advance.send(1) catch |_| { require(false, "release fragmented test peer") }
+    require(tasks.join(monotonic_now_ns() + 2000000000), "fragmented peer joined")
+}
+
 fn serve_missing_status(mut listener: TcpListener) -> void {
     let mut transport = Http2Transport.accept(listener, Http2Config.create()) catch |_| {
         listener.close()
@@ -764,6 +901,7 @@ fn main() -> i64 {
     test_backpressure(port)
     require(tasks.join(monotonic_now_ns() + 10000000000), "server joined")
     test_missing_status_replay()
+    test_receive_timeout_preserves_fragments()
     test_connect_deadline()
     test_accept_handshake_cleanup()
     println("DWU 172 gRPC loopback PASS (unary, 3 streaming shapes, deadline, cancel, backpressure, terminal)")
