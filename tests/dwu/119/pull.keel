@@ -306,15 +306,15 @@ fn broker_session(stream: TcpStream, mode: PullMode,
     }
     if mode == PullMode.BufferedExpiry {
         let third = "MSG " ++ request.inbox ++ " " ++ request.sid ++ " 4\r\nhe"
-        try mock_send(stream, mock_delivery_frame(request, ACK_ONE, "first") ++ "PING\r\n" ++
+        try mock_send(stream, mock_delivery_frame(request, ACK_ONE, "first") ++ "PING\r\nPING\r\n" ++
             mock_delivery_frame(request, ACK_TWO, "second") ++ third,
         )
-        let line = try mock_line(stream)
-        if line == "PONG" {
-            return mock_expect_unsub(stream, request.sid)
-        }
-        require(starts_with(line, "UNSUB " ++ request.sid), "buffered expiry unsubscribe")
-        return Ok(void)
+        try mock_expect(stream, "UNSUB " ++ request.sid)
+        try mock_expect(stream, "SUB test.after-expiry 2")
+        try mock_expect(stream, "PONG")
+        try mock_expect(stream, "PONG")
+        try mock_send(stream, "lp\r\nMSG test.after-expiry 2 2\r\nok\r\n")
+        return mock_expect(stream, "UNSUB 2")
     }
     if mode == PullMode.BlockedPong {
         try mock_send(stream, mock_delivery_frame(request, ACK_ONE, "first") ++ "PING\r\n" ++
@@ -556,6 +556,17 @@ fn test_buffered_expiry() -> void {
     require(payload_text(second) == "second", "buffered expiry second payload")
     second.destroy()
     expect_error(subscription.next(), DeliveryError.RequestTimeout, "partial frame at expiry")
+    let sid = client.subscribe("test.after-expiry", None) catch |error| {
+        require(false, "subscribe after expiry: " ++ error_label(error))
+        return
+    }
+    let message = client.receive_for(sid, monotonic_now_ns() + 1000000000) catch |error| {
+        require(false, "receive after deferred PONGs: " ++ error_label(error))
+        return
+    }
+    require((message.payload.to_str() catch |_| { "" }) == "ok", "shared client after expiry")
+    message.destroy()
+    client.retire(sid)
 }
 
 fn test_blocked_pong_expiry() -> void {
