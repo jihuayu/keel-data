@@ -275,7 +275,26 @@ impl KeyValue {
     }
 
     pub fn create(mut self, key: String, value: ByteBuffer) -> Result[u64, KvError] {
-        let revision = try self.mutate(key, value, KvOperation.None, Some(0), false)
+        let revision = self.mutate(key, value, KvOperation.None, Some(0), false) catch |error| {
+            match error {
+                KvError.Conflict(_) => {
+                    let latest = self.direct_get(key, None) catch |read_error| {
+                        if let KvError.NotFound = read_error { return Err(error) }
+                        return Err(read_error)
+                    }
+                    let deleted = latest.is_deleted()
+                    let tombstone_revision = latest.revision
+                    latest.destroy()
+                    if deleted {
+                        return self.mutate(
+                            key, value, KvOperation.None, Some(tombstone_revision), false,
+                        )
+                    }
+                },
+                _ => {},
+            }
+            return Err(error)
+        }
         return Ok(revision)
     }
 

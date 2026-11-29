@@ -252,6 +252,32 @@ fn mutation(stream: TcpStream) -> Result[Request, NetErr] {
     return Ok(publish)
 }
 
+fn recreate(stream: TcpStream, key: String, marker: String, marker_revision: i64,
+    new_revision: Option[i64],
+) -> Result[void, NetErr] {
+    let subject = "$KV.alpha." ++ key
+    let first = try mutation(stream)
+    defer first.destroy()
+    require(first.subject == subject && contains(first.header_text(),
+        "Nats-Expected-Last-Subject-Seq: 0\r\n"), "recreate starts with revision zero")
+    try conflict_ack(stream, first)
+
+    let latest = try expect_direct(stream, "$JS.API.DIRECT.GET.KV_alpha." ++ subject, "")
+    defer latest.destroy()
+    try reply_headers(stream, latest.inbox, entry_headers(subject, marker_revision,
+        "KV-Operation: " ++ marker ++ "\r\n"), "")
+
+    let retry = try mutation(stream)
+    defer retry.destroy()
+    require(retry.subject == subject && contains(retry.header_text(),
+        "Nats-Expected-Last-Subject-Seq: " ++ fmt_i64(marker_revision) ++ "\r\n"),
+        "create retries against the exact marker revision",
+    )
+    require(value_text(retry.payload) == "new", "create retries with the original value")
+    if let Some(revision) = new_revision { return ack(stream, retry, revision) }
+    return conflict_ack(stream, retry)
+}
+
 fn interrupt_publish(stream: TcpStream) -> Result[void, NetErr] {
     let command = try line(stream)
     require(starts_with(command, "HPUB $KV.alpha.blocked "), "interrupted publish control line")
@@ -359,6 +385,10 @@ fn broker(listener: TcpListener) -> Result[void, NetErr] {
     try conflict_ack(data, create_race)
     create_race.destroy()
 
+    let active = try expect_direct(data, "$JS.API.DIRECT.GET.KV_alpha.$KV.alpha.bar", "")
+    try reply_headers(data, active.inbox, entry_headers("$KV.alpha.bar", 10, ""), "new")
+    active.destroy()
+
     let update = try mutation(data)
     require(update.hpub && update.subject == "$KV.alpha.bar", "update HPUB")
     require(contains(update.header_text(), "Nats-Expected-Last-Subject-Seq: 10\r\n"),
@@ -418,6 +448,10 @@ fn broker(listener: TcpListener) -> Result[void, NetErr] {
     try ack(data, unconditional, 14)
     let completed_inbox = unconditional.inbox
     unconditional.destroy()
+
+    try recreate(data, "any", "DEL", 14, Some(15))
+    try recreate(data, "bar", "PURGE", 13, Some(16))
+    try recreate(data, "race", "DEL", 17, None)
 
     let wrong_stream = try mutation(data)
     require(wrong_stream.subject == "$KV.alpha.foo", "stale bucket publish subject")
@@ -549,6 +583,10 @@ fn fixture() -> void {
     expect_conflict(kv.delete("bar", Some(11)), 11, "stale delete conflict")
     require((kv.purge("bar", Some(12)) catch |_| 0) == 13, "purge revision")
     require((kv.delete("any", None) catch |_| 0) == 14, "unconditional delete revision")
+
+    require((kv.create("any", fresh) catch |_| 0) == 15, "create after delete")
+    require((kv.create("bar", fresh) catch |_| 0) == 16, "create after purge")
+    expect_conflict(kv.create("race", fresh), 17, "recreate preserves a concurrent write")
 
     require(match kv.put("foo", v1) {
         Err(KvError.InvalidResponse(_)) => true,
