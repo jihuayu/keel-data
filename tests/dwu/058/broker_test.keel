@@ -161,8 +161,11 @@ fn broker(mut listener: TcpListener, cert: String, key: String,
     mode: i64,
 ) -> Result[void, NetErr] {
     let mut tcp = try listener.accept()
+    let mut owns_tcp = true
+    defer {
+        if owns_tcp { tcp.close() }
+    }
     if mode == 7 {
-        defer tcp.close()
         let eof = try tcp.recv_owned_bytes(1)
         defer eof.destroy()
         require(eof.is_empty(), "stalled greeting client closed without sending data")
@@ -175,7 +178,6 @@ fn broker(mut listener: TcpListener, cert: String, key: String,
         let eof = try tcp.recv_owned_bytes(1)
         defer eof.destroy()
         require(eof.is_empty(), "TLS downgrade client closed before CONNECT")
-        tcp.close()
         return Ok(void)
     }
     let greeting = "INFO {\"server_id\":\"fixture\",\"max_payload\":1024," ++
@@ -194,7 +196,6 @@ fn broker(mut listener: TcpListener, cert: String, key: String,
         cert_file: cert, key_file: key, deadline_ns: deadline as u64,
     },
     ) catch |error| {
-        tcp.close()
         if mode >= 1 && mode <= 3 {
             require(error != TlsErr.BadConfig && error != TlsErr.BackendUnavailable,
                 "rejection fixture TLS configuration",
@@ -203,12 +204,15 @@ fn broker(mut listener: TcpListener, cert: String, key: String,
         }
         return Err(NetErr.IoFailed)
     }
+    owns_tcp = false
     if mode >= 1 && mode <= 3 {
         tls.abort()
         require(false, "rejected certificate unexpectedly completed TLS")
         return Ok(void)
     }
-    return broker_exchange(tls, mode)
+    errdefer tls.abort()
+    try broker_exchange(tls, mode)
+    return Ok(void)
 }
 
 fn spawn_broker(scope: TaskScope, listener: TcpListener, cert: String,
