@@ -81,6 +81,20 @@ impl SqlTokens {
         return Ok(self.identifier(token))
     }
 
+    pub fn result_identifier(self, token: SqlToken) -> String {
+        if token.kind == SqlTokenKind.Word && self.dialect == SqlSchemaDialect.Postgres {
+            return token.keyword()
+        }
+        return token.text
+    }
+
+    pub fn result_name(mut self) -> Result[String, SqlSchemaErr] {
+        let token = self.peek()
+        if token.kind != SqlTokenKind.Word && token.kind != SqlTokenKind.Identifier { return Err(self.syntax()) }
+        let _consumed = self.advance()
+        return Ok(self.result_identifier(token))
+    }
+
     pub fn table_name(mut self) -> Result[SqlTableName, SqlSchemaErr] {
         let first = try self.name()
         if self.take_symbol(".") { return Ok(SqlTableName { schema: first, name: try self.name() }) }

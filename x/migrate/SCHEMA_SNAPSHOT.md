@@ -39,8 +39,9 @@ build or test step without a database connection.
 
 The verifier covers SELECT, INSERT … VALUES, UPDATE and DELETE. It handles
 schema-qualified names, aliases, star projections, explicit joins and common
-expressions. Result labels preserve SQLite and MySQL spelling. PostgreSQL
-folds unquoted names to lowercase. Row fields match result labels exactly.
+expressions. Result labels preserve SQLite, MySQL and legacy generic spelling.
+PostgreSQL folds unquoted names to lowercase. Row fields match result labels
+exactly.
 The verifier counts `?` placeholders or checks contiguous `$1` through
 `$N` markers, including repeated and reordered markers. It ignores markers
 inside quoted strings and supported comments. MySQL recognizes `#` comments

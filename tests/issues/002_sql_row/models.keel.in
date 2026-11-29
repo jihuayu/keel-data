@@ -18,3 +18,13 @@ pub struct Model {
     @sql(json: true) pub metadata: Null[Payload],
     pub rank: Null[i64],
 }
+
+@derive(SqlRow)
+pub struct WidgetAliasModel {
+    @sql(name: "WidgetID") pub widget_id: i64,
+}
+
+@derive(SqlRow)
+pub struct LowerWidgetAliasModel {
+    @sql(name: "widgetid") pub widget_id: i64,
+}

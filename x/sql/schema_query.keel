@@ -177,8 +177,9 @@ impl SchemaQuery {
         return Ok(void)
     }
 
-    fn alias(mut self, implicit: bool) -> Result[Option[String], SqlSchemaErr] {
+    fn alias(mut self, implicit: bool, result: bool) -> Result[Option[String], SqlSchemaErr] {
         if self.tokens.take_word("as") || (implicit && schema_alias_candidate(self.tokens.peek())) {
+            if result { return Ok(Some(try self.tokens.result_name())) }
             return Ok(Some(try self.tokens.name()))
         }
         return Ok(None)
@@ -188,7 +189,7 @@ impl SchemaQuery {
         let name = try self.tokens.table_name()
         let index = try self.schema.resolve(name)
         let table = self.schema.table_at(index)
-        let renamed = try self.alias(alias)
+        let renamed = try self.alias(alias, false)
         let mut qualifier = table.name
         if let Some(value) = renamed { qualifier = SqlTableName { schema: "", name: value } }
         for existing in self.relations {
@@ -312,7 +313,7 @@ impl SchemaQuery {
                 self.tokens.index = start
             }
             let mut column = try self.expression(1, 0)
-            if let Some(alias) = try self.alias(true) { column.name = alias }
+            if let Some(alias) = try self.alias(true, true) { column.name = alias }
             self.output.push(column)
             if !self.tokens.take_symbol(",") { break }
         }
@@ -342,7 +343,7 @@ impl SchemaQuery {
         if token.kind != SqlTokenKind.Word && token.kind != SqlTokenKind.Identifier { return Ok(false) }
         let next = self.tokens.at(self.tokens.index + 1)
         if next.kind == SqlTokenKind.Symbol && next.text != "," && next.text != ";" { return Ok(false) }
-        let name = self.tokens.identifier(token)
+        let name = self.tokens.result_identifier(token)
         let key = self.schema.dialect.column_key(name)
         let mut found = false
         for column in self.output {

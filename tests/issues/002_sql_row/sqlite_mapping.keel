@@ -70,3 +70,30 @@ test "verifies SQLite result labels with the same spelling used by the binder" {
     let model = mapping.decode(row) catch |_| { assert(false); return }
     assert_eq(model.account.id, 6)
 }
+
+test "preserves legacy aliases with the spelling required by SQLite" {
+    let data = "{\"version\":1,\"tables\":[{\"schema\":\"\",\"name\":\"widgets\"," ++
+        "\"columns\":[{\"name\":\"id\",\"nullable\":false}]}]}"
+    let schema = SqlSchema.from_json(data) catch |_| { assert(false); return }
+    defer schema.destroy()
+    schema.verify_row_sql[WidgetAliasModel]("SELECT id AS WidgetID FROM widgets", 0)
+        catch |_| { assert(false); return }
+    match schema.verify_row_sql[LowerWidgetAliasModel]("SELECT id AS WidgetID FROM widgets", 0) {
+        Err(SqlSchemaErr.UnknownColumn(name)) => assert_eq(name, "widgetid"),
+        _ => assert(false),
+    }
+
+    let db = SqliteDb.open_memory() catch |_| { assert(false); return }
+    defer { db.close() catch |_| { assert(false) } }
+    let rows = db.query("SELECT 1 AS WidgetID") catch |_| { assert(false); return }
+    defer rows.destroy()
+    assert(rows.col_name(0) == Some("WidgetID"))
+    let mapping = SqlRowMapping[WidgetAliasModel].bind_header(rows.col_count(), |i| rows.col_name(i))
+        catch |_| { assert(false); return }
+    mapping.destroy()
+    match SqlRowMapping[LowerWidgetAliasModel].bind_header(rows.col_count(), |i| rows.col_name(i)) {
+        Err(ScanErr.MissingColumn(name)) => assert_eq(name, "widgetid"),
+        Ok(unexpected) => { unexpected.destroy(); assert(false) },
+        _ => assert(false),
+    }
+}
