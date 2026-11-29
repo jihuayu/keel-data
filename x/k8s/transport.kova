@@ -1,0 +1,383 @@
+//! HTTP/1.1 + TLS wire transport for Kubernetes API requests and incremental chunked Watch streams.
+
+package x.k8s
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.http.{header_value}
+import std.net.{TcpStream}
+import std.text.{parse_i64, to_lower, trim_ascii}
+import std.text.scan.{byte_at, byte_len, byte_slice, contains, find_byte_offset, starts_with}
+import std.tls.{TlsClientConfig, TlsStream}
+import std.url.{percent_encode}
+
+pub struct K8sQueryParam {
+    pub name: String,
+    pub value: String,
+}
+
+fn k8s_param(name: String, value: String) -> K8sQueryParam {
+    return K8sQueryParam { name: name, value: value }
+}
+
+fn k8s_encode_query(params: Vec[K8sQueryParam]) -> String {
+    let mut out = ""
+    for i in 0..params.len() {
+        let p = params.iter_get(i)
+        out = out ++ (if i == 0 { "" } else { "&" }) ++ percent_encode(p.name) ++ "=" ++ percent_encode(p.value)
+    }
+    return out
+}
+
+struct K8sHttpSocket {
+    tcp: TcpStream,
+    tls: Option[TlsStream],
+    closed: bool,
+}
+
+impl K8sHttpSocket {
+    fn close(mut self) -> void {
+        if self.closed { return }
+        self.closed = true
+        match self.tls {
+            Some(tls) => { tls.abort() },
+            None => { self.tcp.close() },
+        }
+    }
+
+    fn recv(self) -> Result[ByteBuffer, K8sError] {
+        if let Some(tls) = self.tls {
+            return Ok(tls.recv_owned_bytes(65536) catch |e| { return Err(K8sError.Tls(e)) })
+        }
+        return Ok(self.tcp.recv_owned_bytes(65536) catch |e| { return Err(K8sError.Network(e)) })
+    }
+
+    fn send(self, data: ByteBuffer) -> Result[void, K8sError] {
+        let mut offset = 0
+        while offset < data.len() {
+            let end = if data.len() - offset > 65536 { offset + 65536 } else { data.len() }
+            let chunk = data.slice_owned(offset, end) catch |e| { return Err(K8sError.Bytes(e)) }
+            defer chunk.destroy()
+            let count = match self.tls {
+                Some(tls) => { tls.send_bytes(chunk) catch |e| { return Err(K8sError.Tls(e)) } },
+                None => { self.tcp.send_bytes(chunk) catch |e| { return Err(K8sError.Network(e)) } },
+            }
+            if count <= 0 { return Err(K8sError.Protocol("HTTP write made no progress")) }
+            offset += count
+        }
+        return Ok(void)
+    }
+}
+
+fn k8s_buffer(size: i64) -> Result[ByteBuffer, K8sError] {
+    return Ok(Bytes.owned_with_capacity(size) catch |e| { return Err(K8sError.Bytes(e)) })
+}
+
+fn k8s_buffer_text(data: ByteBuffer) -> Result[String, K8sError] {
+    return Ok(data.to_str() catch |e| { return Err(K8sError.Bytes(e)) })
+}
+
+fn k8s_append_range(out: ByteBuffer, data: ByteBuffer, start: i64, end: i64) -> Result[void, K8sError] {
+    if start == end { return Ok(void) }
+    let part = data.slice_owned(start, end) catch |e| { return Err(K8sError.Bytes(e)) }
+    defer part.destroy()
+    out.append_bytes(part) catch |e| { return Err(K8sError.Bytes(e)) }
+    return Ok(void)
+}
+
+fn k8s_unsigned_number(text: String, base: i64) -> Result[i64, K8sError] {
+    if text == "" { return Err(K8sError.Protocol("empty HTTP number")) }
+    let mut value = 0
+    for i in 0..byte_len(text) {
+        let ch = byte_at(text, i)
+        let digit = if ch >= 48 && ch <= 57 { ch - 48 } else if ch >= 65 && ch <= 70 { ch - 55 }
+            else if ch >= 97 && ch <= 102 { ch - 87 } else { -1 }
+        if digit < 0 || digit >= base || value > (9223372036854775807 - digit) / base {
+            return Err(K8sError.Protocol("invalid HTTP number"))
+        }
+        value = value * base + digit
+    }
+    return Ok(value)
+}
+
+fn k8s_http_token(name: String) -> bool {
+    if name == "" { return false }
+    for i in 0..byte_len(name) {
+        let ch = byte_at(name, i)
+        let alpha = (ch >= 97 && ch <= 122) || (ch >= 65 && ch <= 90) || (ch >= 48 && ch <= 57)
+        if !alpha && ch != 45 && ch != 95 && !contains("!#$%&'*+.^`|~", byte_slice(name, i, i + 1)) {
+            return false
+        }
+    }
+    return true
+}
+
+struct K8sHttpResponse {
+    status: i64,
+    headers: String,
+    body: ByteBuffer,
+}
+
+struct K8sHttpReader {
+    socket: K8sHttpSocket,
+    chunk: Option[ByteBuffer],
+    offset: i64,
+}
+
+impl K8sHttpReader {
+    fn clear(mut self) -> void {
+        if let Some(chunk) = self.chunk { chunk.destroy() }
+        self.chunk = None
+        self.offset = 0
+    }
+
+    fn close_all(mut self) -> void {
+        self.clear()
+        self.socket.close()
+    }
+
+    fn available(mut self) -> Result[ByteBuffer, K8sError] {
+        if let Some(chunk) = self.chunk {
+            if self.offset < chunk.len() { return Ok(chunk) }
+        }
+        self.clear()
+        let chunk = try self.socket.recv()
+        self.chunk = Some(chunk)
+        self.offset = 0
+        return Ok(chunk)
+    }
+
+    fn line_crlf(mut self) -> Result[String, K8sError] {
+        let out = try k8s_buffer(0)
+        defer out.destroy()
+        while true {
+            let chunk = try self.available()
+            let start = self.offset
+            if start == chunk.len() { return Err(K8sError.Protocol("truncated HTTP line")) }
+            let newline = chunk.index_of_byte(10, start)
+            let end = newline orelse chunk.len()
+            if end - start > 65536 - out.len() { return Err(K8sError.Protocol("HTTP header line exceeds 64 KiB")) }
+            try k8s_append_range(out, chunk, start, end)
+            self.offset = if newline == None { end } else { end + 1 }
+            if newline != None {
+                if out.len() == 0 || out.at(out.len() - 1) != Some(13 as u8) {
+                    return Err(K8sError.Protocol("expected HTTP CRLF"))
+                }
+                out.set_len(out.len() - 1)
+                return k8s_buffer_text(out)
+            }
+        }
+        return Err(K8sError.Protocol("truncated HTTP line"))
+    }
+
+    fn headers(mut self) -> Result[String, K8sError] {
+        let mut acc = ""
+        while true {
+            let line = try self.line_crlf()
+            if line == "" { return Ok(acc) }
+            let colon = find_byte_offset(line, ":", 0) orelse { return Err(K8sError.Protocol("invalid HTTP header field")) }
+            if byte_len(line) + byte_len(acc) > 65534 || !k8s_http_token(byte_slice(line, 0, colon)) {
+                return Err(K8sError.Protocol("invalid or oversized HTTP headers"))
+            }
+            let name = to_lower(byte_slice(line, 0, colon))
+            if (name == "content-length" || name == "transfer-encoding") && header_value(acc, name) != None {
+                return Err(K8sError.Protocol("duplicate HTTP framing field"))
+            }
+            acc = acc ++ line ++ "\r\n"
+        }
+        return Err(K8sError.Protocol("missing HTTP headers"))
+    }
+
+    fn read_exact_or_eof(mut self, out: ByteBuffer, count: i64, limit: i64) -> Result[void, K8sError] {
+        if count > 0 && count > limit - out.len() {
+            return Err(K8sError.Protocol("HTTP response exceeds max_response_bytes"))
+        }
+        let mut remaining = count
+        while remaining != 0 {
+            let chunk = try self.available()
+            let start = self.offset
+            let avail = chunk.len() - start
+            if avail == 0 {
+                if remaining < 0 { return Ok(void) }
+                return Err(K8sError.Protocol("truncated HTTP response body"))
+            }
+            let take = if remaining < 0 || avail <= remaining { avail } else { remaining }
+            if take > limit - out.len() {
+                return Err(K8sError.Protocol("HTTP response exceeds max_response_bytes"))
+            }
+            try k8s_append_range(out, chunk, start, start + take)
+            self.offset = start + take
+            if remaining > 0 { remaining -= take }
+        }
+        return Ok(void)
+    }
+
+    fn read_chunked_all(mut self, out: ByteBuffer, limit: i64) -> Result[void, K8sError] {
+        while true {
+            let line = try self.line_crlf()
+            let semi = find_byte_offset(line, ";", 0) orelse byte_len(line)
+            let size = try k8s_unsigned_number(trim_ascii(byte_slice(line, 0, semi)), 16)
+            if size == 0 {
+                try self.headers()
+                return Ok(void)
+            }
+            try self.read_exact_or_eof(out, size, limit)
+            if (try self.line_crlf()) != "" {
+                return Err(K8sError.Protocol("invalid HTTP chunk trailing CRLF"))
+            }
+        }
+        return Err(K8sError.Protocol("truncated HTTP chunk stream"))
+    }
+
+    fn read_status_and_headers(mut self) -> Result[(i64, String), K8sError] {
+        while true {
+            let line = try self.line_crlf()
+            if !(starts_with(line, "HTTP/1.1 ") || starts_with(line, "HTTP/1.0 ")) ||
+                byte_len(line) < 12 || (byte_len(line) > 12 && byte_at(line, 12) != 32) {
+                return Err(K8sError.Protocol("invalid HTTP status line"))
+            }
+            let status = try k8s_unsigned_number(byte_slice(line, 9, 12), 10)
+            let hdrs = try self.headers()
+            if status < 100 || status > 599 || status == 101 {
+                return Err(K8sError.Protocol("unsupported HTTP status code"))
+            }
+            if status >= 200 {
+                return Ok((status, hdrs))
+            }
+        }
+        return Err(K8sError.Protocol("missing final HTTP status"))
+    }
+
+    fn read_bounded_response(mut self, head_only: bool, limit: i64) -> Result[K8sHttpResponse, K8sError] {
+        let (status, hdrs) = try self.read_status_and_headers()
+        let out = try k8s_buffer(0)
+        self.read_response_body(out, hdrs, status, head_only, limit) catch |e| {
+            out.destroy()
+            return Err(e)
+        }
+        return Ok(K8sHttpResponse { status: status, headers: hdrs, body: out })
+    }
+
+    fn read_response_body(mut self, out: ByteBuffer, hdrs: String, status: i64, head_only: bool, limit: i64) -> Result[void, K8sError] {
+        if head_only || status == 204 || status == 304 { return Ok(void) }
+        if let Some(te) = header_value(hdrs, "transfer-encoding") {
+            if to_lower(trim_ascii(te)) != "chunked" {
+                return Err(K8sError.Protocol("unsupported HTTP Transfer-Encoding"))
+            }
+            if header_value(hdrs, "content-length") != None {
+                return Err(K8sError.Protocol("conflicting Content-Length and Transfer-Encoding"))
+            }
+            return self.read_chunked_all(out, limit)
+        }
+        let length = match header_value(hdrs, "content-length") {
+            Some(v) => { try k8s_unsigned_number(trim_ascii(v), 10) },
+            None => { -1 },
+        }
+        return self.read_exact_or_eof(out, length, limit)
+    }
+}
+
+fn k8s_retry_after_header(headers: String) -> i64 {
+    if let Some(raw) = header_value(headers, "retry-after") {
+        if let Some(secs) = parse_i64(trim_ascii(raw)) {
+            if secs > 0 { return secs }
+        }
+    }
+    return 0
+}
+
+impl K8sClient {
+    fn open_socket(self) -> Result[K8sHttpSocket, K8sError] {
+        let port = self.endpoint.effective_port() orelse {
+            return Err(K8sError.Invalid("invalid API server port"))
+        }
+        let mut tcp = TcpStream.connect(self.endpoint.host, port) catch |e| {
+            return Err(K8sError.Network(e))
+        }
+        if self.endpoint.scheme == "http" {
+            return Ok(K8sHttpSocket { tcp: tcp, tls: None, closed: false })
+        }
+        let mut tls_cfg = self.config.tls orelse TlsClientConfig.create(self.endpoint.host)
+        if tls_cfg.hostname == "" { tls_cfg.hostname = self.endpoint.host }
+        let tls = TlsStream.connect(tcp, tls_cfg) catch |e| {
+            tcp.close()
+            return Err(K8sError.Tls(e))
+        }
+        return Ok(K8sHttpSocket { tcp: tcp, tls: Some(tls), closed: false })
+    }
+
+    fn write_request(
+        self,
+        socket: K8sHttpSocket,
+        method: String,
+        api_path: String,
+        query: String,
+        accept: String,
+        content_type: String,
+        body: Option[String]
+    ) -> Result[void, K8sError] {
+        let full_path = self.base_path ++ api_path ++ (if query == "" { "" } else { "?" ++ query })
+        let payload_bytes = match body {
+            Some(text) => { Some(Bytes.owned_from_str(text) catch |e| { return Err(K8sError.Bytes(e)) }) },
+            None => { None },
+        }
+        let content_len = match payload_bytes {
+            Some(buf) => { buf.len() },
+            None => { 0 },
+        }
+        let mut head = method ++ " " ++ full_path ++ " HTTP/1.1\r\n" ++
+            "Host: " ++ self.endpoint.authority() ++ "\r\n" ++
+            "User-Agent: " ++ self.config.user_agent ++ "\r\n" ++
+            "Accept: " ++ accept ++ "\r\n"
+        if let Some(auth) = self.auth_header {
+            head = head ++ "Authorization: " ++ auth ++ "\r\n"
+        }
+        if content_type != "" {
+            head = head ++ "Content-Type: " ++ content_type ++ "\r\n"
+        }
+        if body != None || method == "POST" || method == "PUT" || method == "PATCH" {
+            head = head ++ "Content-Length: " ++ fmt_i64(content_len) ++ "\r\n"
+        }
+        head = head ++ "Connection: close\r\n\r\n"
+
+        let head_buf = Bytes.owned_from_str(head) catch |e| {
+            if let Some(b) = payload_bytes { b.destroy() }
+            return Err(K8sError.Bytes(e))
+        }
+        defer head_buf.destroy()
+        socket.send(head_buf) catch |e| {
+            if let Some(b) = payload_bytes { b.destroy() }
+            return Err(e)
+        }
+        if let Some(b) = payload_bytes {
+            defer b.destroy()
+            try socket.send(b)
+        }
+        return Ok(void)
+    }
+
+    fn exchange_json(
+        self,
+        method: String,
+        api_path: String,
+        query: String,
+        accept: String,
+        content_type: String,
+        body: Option[String]
+    ) -> Result[String, K8sError] {
+        let mut socket = try self.open_socket()
+        defer socket.close()
+        try self.write_request(socket, method, api_path, query, accept, content_type, body)
+        let mut reader = K8sHttpReader { socket: socket, chunk: None, offset: 0 }
+        defer reader.clear()
+        let resp = try reader.read_bounded_response(method == "HEAD", self.config.max_response_bytes)
+        defer resp.body.destroy()
+        let text = try k8s_buffer_text(resp.body)
+        if resp.status < 200 || resp.status >= 300 {
+            let retry_secs = k8s_retry_after_header(resp.headers)
+            return Err(K8sError.Api(k8s_parse_status_body(resp.status, text, retry_secs)))
+        }
+        return Ok(text)
+    }
+}

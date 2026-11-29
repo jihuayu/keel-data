@@ -1,0 +1,310 @@
+//! Kubernetes GroupVersionResource (GVR) routing, path-segment validation, and Label/Field selectors.
+
+package x.k8s
+
+import std.collections.{Vec}
+import std.text.{join}
+import std.text.scan.{byte_at, byte_len, contains}
+import std.url.{percent_encode}
+
+pub struct Gvr {
+    pub group: String,
+    pub version: String,
+    pub resource: String,
+    pub namespaced: bool,
+}
+
+fn k8s_is_lower_alnum(ch: i64) -> bool {
+    return (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57)
+}
+
+fn k8s_is_alnum(ch: i64) -> bool {
+    return k8s_is_lower_alnum(ch) || (ch >= 65 && ch <= 90)
+}
+
+// Validate RFC 1123 DNS label (e.g. namespace, resource plural, version).
+fn k8s_validate_dns_label(value: String, field: String) -> Result[void, K8sError] {
+    let n = byte_len(value)
+    if n < 1 || n > 63 {
+        return Err(K8sError.Invalid("invalid " ++ field ++ " length"))
+    }
+    for i in 0..n {
+        let ch = byte_at(value, i)
+        if !k8s_is_lower_alnum(ch) && ch != 45 {
+            return Err(K8sError.Invalid("invalid character in " ++ field))
+        }
+        if (i == 0 || i == n - 1) && ch == 45 {
+            return Err(K8sError.Invalid(field ++ " cannot start or end with '-'"))
+        }
+    }
+    return Ok(void)
+}
+
+// Validate DNS subdomain (e.g. API group "rbac.authorization.k8s.io").
+fn k8s_validate_subdomain(value: String, field: String) -> Result[void, K8sError] {
+    let n = byte_len(value)
+    if n < 1 || n > 253 {
+        return Err(K8sError.Invalid("invalid " ++ field ++ " length"))
+    }
+    let mut seg_len = 0
+    for i in 0..n {
+        let ch = byte_at(value, i)
+        if ch == 46 {
+            if seg_len == 0 || byte_at(value, i - 1) == 45 || i == n - 1 {
+                return Err(K8sError.Invalid("invalid subdomain segment in " ++ field))
+            }
+            seg_len = 0
+        } else {
+            if !k8s_is_lower_alnum(ch) && ch != 45 {
+                return Err(K8sError.Invalid("invalid character in " ++ field))
+            }
+            if seg_len == 0 && ch == 45 {
+                return Err(K8sError.Invalid("subdomain segment cannot start with '-' in " ++ field))
+            }
+            seg_len += 1
+            if seg_len > 63 {
+                return Err(K8sError.Invalid("subdomain segment exceeds 63 bytes in " ++ field))
+            }
+        }
+    }
+    if byte_at(value, n - 1) == 45 {
+        return Err(K8sError.Invalid(field ++ " cannot end with '-'"))
+    }
+    return Ok(void)
+}
+
+// Validate Kubernetes object name (safe path segment: no '.', '..', '/', '?', '#', '%', control, or whitespace).
+fn k8s_validate_object_name(name: String) -> Result[void, K8sError] {
+    let n = byte_len(name)
+    if n < 1 || n > 253 || name == "." || name == ".." {
+        return Err(K8sError.Invalid("invalid Kubernetes object name"))
+    }
+    for i in 0..n {
+        let ch = byte_at(name, i)
+        if ch <= 32 || ch >= 127 || ch == 47 || ch == 63 || ch == 35 || ch == 37 || ch == 92 {
+            return Err(K8sError.Invalid("unsafe character in Kubernetes object name"))
+        }
+    }
+    return Ok(void)
+}
+
+fn k8s_validate_gvr(gvr: Gvr) -> Result[void, K8sError] {
+    if gvr.group != "" {
+        try k8s_validate_subdomain(gvr.group, "group")
+    }
+    try k8s_validate_dns_label(gvr.version, "version")
+    try k8s_validate_dns_label(gvr.resource, "resource")
+    return Ok(void)
+}
+
+impl Gvr {
+    pub fn namespaced(group: String, version: String, resource: String) -> Gvr {
+        return Gvr { group: group, version: version, resource: resource, namespaced: true }
+    }
+
+    pub fn cluster(group: String, version: String, resource: String) -> Gvr {
+        return Gvr { group: group, version: version, resource: resource, namespaced: false }
+    }
+
+    pub fn api_version(self) -> String {
+        if self.group == "" { return self.version }
+        return self.group ++ "/" ++ self.version
+    }
+
+    // Core v1 built-in resources
+    pub fn pods() -> Gvr { return Gvr.namespaced("", "v1", "pods") }
+    pub fn services() -> Gvr { return Gvr.namespaced("", "v1", "services") }
+    pub fn config_maps() -> Gvr { return Gvr.namespaced("", "v1", "configmaps") }
+    pub fn secrets() -> Gvr { return Gvr.namespaced("", "v1", "secrets") }
+    pub fn events() -> Gvr { return Gvr.namespaced("", "v1", "events") }
+    pub fn endpoints() -> Gvr { return Gvr.namespaced("", "v1", "endpoints") }
+    pub fn service_accounts() -> Gvr { return Gvr.namespaced("", "v1", "serviceaccounts") }
+    pub fn persistent_volume_claims() -> Gvr { return Gvr.namespaced("", "v1", "persistentvolumeclaims") }
+    pub fn namespaces() -> Gvr { return Gvr.cluster("", "v1", "namespaces") }
+    pub fn nodes() -> Gvr { return Gvr.cluster("", "v1", "nodes") }
+    pub fn persistent_volumes() -> Gvr { return Gvr.cluster("", "v1", "persistentvolumes") }
+
+    // apps/v1 workloads
+    pub fn deployments() -> Gvr { return Gvr.namespaced("apps", "v1", "deployments") }
+    pub fn stateful_sets() -> Gvr { return Gvr.namespaced("apps", "v1", "statefulsets") }
+    pub fn daemon_sets() -> Gvr { return Gvr.namespaced("apps", "v1", "daemonsets") }
+    pub fn replica_sets() -> Gvr { return Gvr.namespaced("apps", "v1", "replicasets") }
+
+    // batch/v1 jobs
+    pub fn jobs() -> Gvr { return Gvr.namespaced("batch", "v1", "jobs") }
+    pub fn cron_jobs() -> Gvr { return Gvr.namespaced("batch", "v1", "cronjobs") }
+
+    // coordination, networking, RBAC, and CRD resources
+    pub fn leases() -> Gvr { return Gvr.namespaced("coordination.k8s.io", "v1", "leases") }
+    pub fn ingresses() -> Gvr { return Gvr.namespaced("networking.k8s.io", "v1", "ingresses") }
+    pub fn network_policies() -> Gvr { return Gvr.namespaced("networking.k8s.io", "v1", "networkpolicies") }
+    pub fn roles() -> Gvr { return Gvr.namespaced("rbac.authorization.k8s.io", "v1", "roles") }
+    pub fn role_bindings() -> Gvr { return Gvr.namespaced("rbac.authorization.k8s.io", "v1", "rolebindings") }
+    pub fn cluster_roles() -> Gvr { return Gvr.cluster("rbac.authorization.k8s.io", "v1", "clusterroles") }
+    pub fn cluster_role_bindings() -> Gvr { return Gvr.cluster("rbac.authorization.k8s.io", "v1", "clusterrolebindings") }
+    pub fn custom_resource_definitions() -> Gvr {
+        return Gvr.cluster("apiextensions.k8s.io", "v1", "customresourcedefinitions")
+    }
+
+    fn api_prefix(self) -> Result[String, K8sError] {
+        try k8s_validate_gvr(self)
+        if self.group == "" {
+            return Ok("/api/" ++ self.version)
+        }
+        return Ok("/apis/" ++ self.group ++ "/" ++ self.version)
+    }
+
+    // Build collection URL path. For namespaced resources:
+    // - Some(ns) -> /api[s]/.../namespaces/{ns}/{resource}
+    // - None     -> /api[s]/.../{resource} (cluster-wide list/watch across all namespaces)
+    pub fn collection_path(self, namespace: Option[String]) -> Result[String, K8sError] {
+        let prefix = try self.api_prefix()
+        if !self.namespaced {
+            if namespace != None {
+                return Err(K8sError.Invalid("cluster-scoped resource does not accept a namespace"))
+            }
+            return Ok(prefix ++ "/" ++ self.resource)
+        }
+        if let Some(ns) = namespace {
+            try k8s_validate_dns_label(ns, "namespace")
+            return Ok(prefix ++ "/namespaces/" ++ ns ++ "/" ++ self.resource)
+        }
+        return Ok(prefix ++ "/" ++ self.resource)
+    }
+
+    // Build single-object URL path. Namespaced resources require a concrete namespace.
+    pub fn item_path(self, namespace: Option[String], name: String) -> Result[String, K8sError] {
+        try k8s_validate_object_name(name)
+        if self.namespaced && namespace == None {
+            return Err(K8sError.Invalid("namespaced resource operation requires a namespace"))
+        }
+        let col = try self.collection_path(namespace)
+        return Ok(col ++ "/" ++ percent_encode(name))
+    }
+
+    pub fn subresource_path(self, namespace: Option[String], name: String, subresource: String) -> Result[String, K8sError] {
+        try k8s_validate_dns_label(subresource, "subresource")
+        let item = try self.item_path(namespace, name)
+        return Ok(item ++ "/" ++ subresource)
+    }
+}
+
+fn k8s_valid_selector_token(value: String, allow_slash: bool) -> bool {
+    let n = byte_len(value)
+    if n == 0 || n > 317 { return false }
+    for i in 0..n {
+        let ch = byte_at(value, i)
+        if !k8s_is_alnum(ch) && ch != 45 && ch != 95 && ch != 46 && (!allow_slash || ch != 47) {
+            return false
+        }
+    }
+    return true
+}
+
+pub struct LabelSelector {
+    clauses: Vec[String],
+}
+
+impl LabelSelector {
+    pub fn create() -> LabelSelector {
+        return LabelSelector { clauses: Vec[String].create() }
+    }
+
+    pub fn destroy(self) -> void {
+        self.clauses.destroy()
+    }
+
+    pub fn eq(self, key: String, value: String) -> Result[LabelSelector, K8sError] {
+        if !k8s_valid_selector_token(key, true) || (value != "" && !k8s_valid_selector_token(value, false)) {
+            return Err(K8sError.Invalid("invalid label selector key or value"))
+        }
+        self.clauses.push(key ++ "=" ++ value)
+        return Ok(self)
+    }
+
+    pub fn not_eq(self, key: String, value: String) -> Result[LabelSelector, K8sError] {
+        if !k8s_valid_selector_token(key, true) || (value != "" && !k8s_valid_selector_token(value, false)) {
+            return Err(K8sError.Invalid("invalid label selector key or value"))
+        }
+        self.clauses.push(key ++ "!=" ++ value)
+        return Ok(self)
+    }
+
+    pub fn exists(self, key: String) -> Result[LabelSelector, K8sError] {
+        if !k8s_valid_selector_token(key, true) {
+            return Err(K8sError.Invalid("invalid label selector key"))
+        }
+        self.clauses.push(key)
+        return Ok(self)
+    }
+
+    pub fn not_exists(self, key: String) -> Result[LabelSelector, K8sError] {
+        if !k8s_valid_selector_token(key, true) {
+            return Err(K8sError.Invalid("invalid label selector key"))
+        }
+        self.clauses.push("!" ++ key)
+        return Ok(self)
+    }
+
+    pub fn in_set(self, key: String, values: []String) -> Result[LabelSelector, K8sError] {
+        return self.set_op(key, "in", values)
+    }
+
+    pub fn not_in_set(self, key: String, values: []String) -> Result[LabelSelector, K8sError] {
+        return self.set_op(key, "notin", values)
+    }
+
+    fn set_op(self, key: String, op: String, values: []String) -> Result[LabelSelector, K8sError] {
+        if !k8s_valid_selector_token(key, true) || values.len == 0 {
+            return Err(K8sError.Invalid("invalid set-based label selector"))
+        }
+        let mut list = ""
+        for i in 0..values.len {
+            let v = values[i]
+            if v != "" && !k8s_valid_selector_token(v, false) {
+                return Err(K8sError.Invalid("invalid set-based label value"))
+            }
+            list = list ++ (if i == 0 { "" } else { "," }) ++ v
+        }
+        self.clauses.push(key ++ " " ++ op ++ " (" ++ list ++ ")")
+        return Ok(self)
+    }
+
+    pub fn encode(self) -> String {
+        return join(self.clauses, ",")
+    }
+}
+
+pub struct FieldSelector {
+    clauses: Vec[String],
+}
+
+impl FieldSelector {
+    pub fn create() -> FieldSelector {
+        return FieldSelector { clauses: Vec[String].create() }
+    }
+
+    pub fn destroy(self) -> void {
+        self.clauses.destroy()
+    }
+
+    pub fn eq(self, field_path: String, value: String) -> Result[FieldSelector, K8sError] {
+        if !k8s_valid_selector_token(field_path, false) || contains(value, ",") || contains(value, "=") {
+            return Err(K8sError.Invalid("invalid field selector"))
+        }
+        self.clauses.push(field_path ++ "=" ++ value)
+        return Ok(self)
+    }
+
+    pub fn not_eq(self, field_path: String, value: String) -> Result[FieldSelector, K8sError] {
+        if !k8s_valid_selector_token(field_path, false) || contains(value, ",") || contains(value, "=") {
+            return Err(K8sError.Invalid("invalid field selector"))
+        }
+        self.clauses.push(field_path ++ "!=" ++ value)
+        return Ok(self)
+    }
+
+    pub fn encode(self) -> String {
+        return join(self.clauses, ",")
+    }
+}

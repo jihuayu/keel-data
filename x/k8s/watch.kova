@@ -1,0 +1,287 @@
+//! Streaming Kubernetes Watch protocol (?watch=1), incremental chunked JSON frame decoder, Bookmarks, and 410 Gone handling.
+
+package x.k8s
+
+import std.bytes.{ByteBuffer}
+import std.collections.{Vec}
+import std.http.{header_value}
+import std.json.{json_get_raw, json_get_string, json_valid}
+import std.text.{to_lower, trim_ascii}
+import std.text.scan.{byte_len, byte_slice, find_byte_offset}
+
+pub enum WatchEventType {
+    Added,
+    Modified,
+    Deleted,
+    Bookmark,
+    Error,
+}
+
+pub struct WatchEvent {
+    pub kind: WatchEventType,
+    pub resource_version: String,
+    pub raw_object: String,
+    pub status: Option[K8sStatus],
+}
+
+impl WatchEvent {
+    pub fn is_bookmark(self) -> bool {
+        match self.kind {
+            WatchEventType.Bookmark => { return true },
+            _ => { return false },
+        }
+    }
+
+    pub fn is_gone(self) -> bool {
+        if let Some(st) = self.status {
+            return st.is_gone()
+        }
+        return false
+    }
+
+    pub fn decode_resource(self) -> Result[K8sResource, K8sError] {
+        match self.kind {
+            WatchEventType.Error => {
+                if let Some(st) = self.status { return Err(K8sError.Api(st)) }
+                return Err(K8sError.Protocol("cannot decode ERROR WatchEvent as K8sResource"))
+            },
+            _ => { return K8sResource.parse(self.raw_object) },
+        }
+    }
+}
+
+// Parse a single complete WatchEvent JSON frame {"type":"ADDED|MODIFIED|DELETED|BOOKMARK|ERROR","object":{...}}.
+pub fn parse_watch_event(frame: String) -> Result[WatchEvent, K8sError] {
+    let trimmed = trim_ascii(frame)
+    if !json_valid(trimmed) {
+        return Err(K8sError.Protocol("invalid WatchEvent JSON frame"))
+    }
+    let raw_type = (json_get_string(trimmed, "/type") catch |e| { return Err(K8sError.Json(e)) }) orelse {
+        return Err(K8sError.Protocol("WatchEvent missing 'type' field"))
+    }
+    let obj_raw = (json_get_raw(trimmed, "/object") catch |e| { return Err(K8sError.Json(e)) }) orelse {
+        return Err(K8sError.Protocol("WatchEvent missing 'object' field"))
+    }
+    if raw_type == "ERROR" {
+        let st = k8s_parse_status_body(500, obj_raw, 0)
+        return Ok(WatchEvent {
+            kind: WatchEventType.Error,
+            resource_version: "",
+            raw_object: obj_raw,
+            status: Some(st),
+        })
+    }
+    let kind = if raw_type == "ADDED" {
+        WatchEventType.Added
+    } else if raw_type == "MODIFIED" {
+        WatchEventType.Modified
+    } else if raw_type == "DELETED" {
+        WatchEventType.Deleted
+    } else if raw_type == "BOOKMARK" {
+        WatchEventType.Bookmark
+    } else {
+        return Err(K8sError.Protocol("unknown WatchEvent type: " ++ raw_type))
+    }
+    let rv = (json_get_string(obj_raw, "/metadata/resourceVersion") catch |e| { return Err(K8sError.Json(e)) }) orelse ""
+    return Ok(WatchEvent {
+        kind: kind,
+        resource_version: rv,
+        raw_object: obj_raw,
+        status: None,
+    })
+}
+
+pub struct WatchStream {
+    reader: K8sHttpReader,
+    chunked: bool,
+    chunk_remaining: i64,
+    eof: bool,
+    closed: bool,
+    max_event_bytes: i64,
+    last_rv: String,
+}
+
+impl WatchStream {
+    pub fn last_resource_version(self) -> String {
+        return self.last_rv
+    }
+
+    pub fn close(mut self) -> void {
+        if self.closed { return }
+        self.closed = true
+        self.eof = true
+        self.reader.close_all()
+    }
+
+    fn next_stream_byte(mut self) -> Result[Option[u8], K8sError] {
+        if self.eof || self.closed { return Ok(None) }
+        if !self.chunked {
+            let chunk = try self.reader.available()
+            if self.reader.offset >= chunk.len() {
+                self.eof = true
+                return Ok(None)
+            }
+            let b = chunk.at(self.reader.offset) orelse {
+                self.eof = true
+                return Ok(None)
+            }
+            self.reader.offset += 1
+            return Ok(Some(b))
+        }
+
+        while self.chunk_remaining == 0 {
+            let line = try self.reader.line_crlf()
+            let semi = find_byte_offset(line, ";", 0) orelse byte_len(line)
+            let size = try k8s_unsigned_number(trim_ascii(byte_slice(line, 0, semi)), 16)
+            if size == 0 {
+                let _trailers = try self.reader.headers()
+                self.eof = true
+                return Ok(None)
+            }
+            self.chunk_remaining = size
+        }
+
+        let chunk = try self.reader.available()
+        if self.reader.offset >= chunk.len() {
+            return Err(K8sError.Protocol("truncated HTTP chunk in WatchStream"))
+        }
+        let b = chunk.at(self.reader.offset) orelse {
+            return Err(K8sError.Protocol("truncated HTTP chunk in WatchStream"))
+        }
+        self.reader.offset += 1
+        self.chunk_remaining -= 1
+        if self.chunk_remaining == 0 {
+            if (try self.reader.line_crlf()) != "" {
+                return Err(K8sError.Protocol("invalid HTTP chunk delimiter in WatchStream"))
+            }
+        }
+        return Ok(Some(b))
+    }
+
+    // Read the next balanced JSON WatchEvent frame incrementally across TCP and HTTP chunk boundaries.
+    pub fn next_event(mut self) -> Result[Option[WatchEvent], K8sError] {
+        if self.eof || self.closed { return Ok(None) }
+        let mut first: u8 = 0
+        let mut found = false
+        while !found {
+            let next_b = try self.next_stream_byte()
+            if let Some(b) = next_b {
+                let ch = b as i64
+                if ch == 32 || ch == 9 || ch == 10 || ch == 13 {
+                    continue
+                }
+                if ch != 123 {
+                    return Err(K8sError.Protocol("expected '{' at start of WatchEvent JSON object"))
+                }
+                first = b
+                found = true
+            } else {
+                return Ok(None)
+            }
+        }
+
+        let frame = try k8s_buffer(256)
+        defer frame.destroy()
+        frame.push_byte(first) catch |e| { return Err(K8sError.Bytes(e)) }
+        let mut depth = 1
+        let mut in_str = false
+        let mut escaped = false
+
+        while depth > 0 {
+            if frame.len() >= self.max_event_bytes {
+                return Err(K8sError.Protocol("WatchEvent frame exceeds max_response_bytes"))
+            }
+            let next_b = try self.next_stream_byte()
+            let b = next_b orelse {
+                return Err(K8sError.Protocol("truncated WatchEvent JSON object"))
+            }
+            frame.push_byte(b) catch |e| { return Err(K8sError.Bytes(e)) }
+            let ch = b as i64
+            if in_str {
+                if escaped {
+                    escaped = false
+                } else if ch == 92 {
+                    escaped = true
+                } else if ch == 34 {
+                    in_str = false
+                }
+            } else {
+                if ch == 34 {
+                    in_str = true
+                } else if ch == 123 {
+                    depth += 1
+                } else if ch == 125 {
+                    depth -= 1
+                }
+            }
+        }
+
+        let raw = try k8s_buffer_text(frame)
+        let event = try parse_watch_event(raw)
+        if event.resource_version != "" {
+            self.last_rv = event.resource_version
+        }
+        return Ok(Some(event))
+    }
+}
+
+impl K8sClient {
+    // Open an incremental WatchStream on a resource collection (pass Some(ns) for a namespace).
+    pub fn watch(self, gvr: Gvr, namespace: Option[String], opts: ListOptions) -> Result[WatchStream, K8sError] {
+        let ns = self.resolve_ns(gvr, namespace)
+        return self.watch_internal(gvr, ns, opts)
+    }
+
+    pub fn watch_all_namespaces(self, gvr: Gvr, opts: ListOptions) -> Result[WatchStream, K8sError] {
+        return self.watch_internal(gvr, None, opts)
+    }
+
+    fn watch_internal(self, gvr: Gvr, namespace: Option[String], opts: ListOptions) -> Result[WatchStream, K8sError] {
+        let path = try gvr.collection_path(namespace)
+        let params = Vec[K8sQueryParam].create()
+        defer params.destroy()
+        try k8s_append_list_query(params, opts, true)
+        let socket = try self.open_socket()
+        let mut reader = K8sHttpReader { socket: socket, chunk: None, offset: 0 }
+        self.write_request(reader.socket, "GET", path, k8s_encode_query(params), "application/json", "", None) catch |e| {
+            reader.close_all()
+            return Err(e)
+        }
+        let (status, hdrs) = reader.read_status_and_headers() catch |e| {
+            reader.close_all()
+            return Err(e)
+        }
+        if status < 200 || status >= 300 {
+            let err_buf = k8s_buffer(0) catch |e| { reader.close_all(); return Err(e) }
+            defer err_buf.destroy()
+            reader.read_response_body(err_buf, hdrs, status, false, self.config.max_response_bytes) catch |e| {
+                reader.close_all()
+                return Err(e)
+            }
+            let text = k8s_buffer_text(err_buf) catch |_| { "" }
+            reader.close_all()
+            return Err(K8sError.Api(k8s_parse_status_body(status, text, k8s_retry_after_header(hdrs))))
+        }
+        let mut is_chunked = false
+        if let Some(te) = header_value(hdrs, "transfer-encoding") {
+            if to_lower(trim_ascii(te)) != "chunked" {
+                reader.close_all()
+                return Err(K8sError.Protocol("unsupported Watch Transfer-Encoding"))
+            }
+            if header_value(hdrs, "content-length") != None {
+                reader.close_all()
+                return Err(K8sError.Protocol("conflicting Content-Length and Transfer-Encoding on Watch"))
+            }
+            is_chunked = true
+        }
+        return Ok(WatchStream {
+            reader: reader,
+            chunked: is_chunked,
+            chunk_remaining: 0,
+            eof: false,
+            closed: false,
+            max_event_bytes: self.config.max_response_bytes,
+            last_rv: opts.resource_version,
+        })
+    }
+}
