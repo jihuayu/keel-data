@@ -228,6 +228,14 @@ fn verify_local_errors(mut client: BindingClient, empty: FieldTable) -> Result[v
         Err(AmqpTlsError.Invalid(_)) => {},
         _ => { fail[void]("oversized key reached the broker") },
     }
+    match client.queue_bind("", "events", "", false, empty) {
+        Err(AmqpTlsError.Invalid(_)) => {},
+        _ => { fail[void]("empty binding queue reached the broker") },
+    }
+    match client.queue_unbind("", "events", "", empty) {
+        Err(AmqpTlsError.Invalid(_)) => {},
+        _ => { fail[void]("empty unbind queue reached the broker") },
+    }
 
     let args = try FieldTable.create()
     defer args.destroy()
