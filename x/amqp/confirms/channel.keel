@@ -260,7 +260,11 @@ impl AmqpConfirmChannel {
             return Err(error)
         }
         if let Some(mut returning) = self.returning {
-            let remaining = try returning.content(frame)
+            let remaining = returning.content(frame) catch |e| {
+                returning.metadata.destroy()
+                self.returning = None
+                return Err(e)
+            }
             if remaining == 0 {
                 if !self.tracker.record_owned_return(returning.seqno, returning.metadata) {
                     return Err(ConfirmError.Protocol("Basic.Return has no matching mandatory publish"))
@@ -302,10 +306,17 @@ impl AmqpConfirmChannel {
         return Ok(void)
     }
 
+    fn clear_returning(mut self) -> void {
+        if let Some(returning) = self.returning {
+            returning.metadata.destroy()
+        }
+        self.returning = None
+    }
+
     fn fail(mut self, error: ConfirmError) -> void {
         if self.tracker.failure != None { return }
         self.tracker.fail(error)
-        self.returning = None
+        self.clear_returning()
         self.session.destroy()
     }
 
@@ -327,6 +338,7 @@ impl AmqpConfirmChannel {
 
     // Release the session, reader and any unread outcomes. Call once.
     pub fn destroy(mut self) -> void {
+        self.clear_returning()
         let reader = self.reader
         let tracker = self.tracker
         self.session.destroy()
