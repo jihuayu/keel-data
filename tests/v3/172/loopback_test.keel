@@ -5,7 +5,7 @@ import std.collections.{Vec}
 import std.fmt.{fmt_i64}
 import std.io.{Reactor}
 import std.mem.{ArenaMgr}
-import std.net.{TcpListener}
+import std.net.{TcpListener, TcpStream}
 import std.task.{TaskMgr, monotonic_now_ns}
 
 import interop.{EchoRequest, EchoResponse}
@@ -708,6 +708,40 @@ fn test_connect_deadline() -> void {
     require(tasks.join(monotonic_now_ns() + 2000000000), "connect-deadline server joined")
 }
 
+fn test_accept_handshake_cleanup() -> void {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| {
+        require(false, "handshake-cleanup listener")
+        return
+    }
+    let port = listener.port
+    let tasks = TaskMgr.isolated(1, 1)
+    defer tasks.destroy()
+    tasks.spawn(move || {
+        match Http2Transport.accept(listener, Http2Config.create()) {
+            Err(Http2Error.Protocol) => {},
+            _ => require(false, "invalid server preface was accepted"),
+        }
+        listener.close()
+    }) catch |_| {
+        require(false, "handshake-cleanup server spawn")
+        return
+    }
+    let mut client = TcpStream.connect("127.0.0.1", port) catch |_| {
+        require(false, "handshake-cleanup client")
+        return
+    }
+    let malformed = Bytes.owned_from_str("this is not an HTTP/2 preface") catch |_| {
+        require(false, "handshake-cleanup payload")
+        client.close()
+        return
+    }
+    let sent = client.send_bytes(malformed) catch |_| { -1 }
+    require(sent > 0, "handshake-cleanup send")
+    malformed.destroy()
+    client.close()
+    require(tasks.join(monotonic_now_ns() + 2000000000), "handshake-cleanup server joined")
+}
+
 fn main() -> i64 {
     let server = Server.bind("127.0.0.1", 0) catch |_| {
         require(false, "server bind")
@@ -731,6 +765,7 @@ fn main() -> i64 {
     require(tasks.join(monotonic_now_ns() + 10000000000), "server joined")
     test_missing_status_replay()
     test_connect_deadline()
+    test_accept_handshake_cleanup()
     println("DWU 172 gRPC loopback PASS (unary, 3 streaming shapes, deadline, cancel, backpressure, terminal)")
     return 0
 }

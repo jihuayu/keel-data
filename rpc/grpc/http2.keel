@@ -380,7 +380,7 @@ impl Http2Transport {
             return Err(error)
         }
         transport.start_server(0) catch |error| {
-            stream.close()
+            transport.close()
             return Err(error)
         }
         return Ok(transport)
@@ -410,16 +410,25 @@ impl Http2Transport {
                 if (frame.flags & http2_ack) != 0 {
                     payload.destroy()
                 } else {
-                    try self.apply_settings(payload)
+                    self.apply_settings(payload) catch |error| {
+                        payload.destroy()
+                        return Err(error)
+                    }
                     payload.destroy()
                     try self.send_ack()
                     acknowledged = true
                 }
             } else if frame.kind == http2_window_update_frame {
-                try self.apply_window_update(frame.stream_id, payload)
+                self.apply_window_update(frame.stream_id, payload) catch |error| {
+                    payload.destroy()
+                    return Err(error)
+                }
                 payload.destroy()
             } else if frame.kind == http2_ping_frame {
-                try self.answer_ping(frame.flags, payload)
+                self.answer_ping(frame.flags, payload) catch |error| {
+                    payload.destroy()
+                    return Err(error)
+                }
                 payload.destroy()
             } else if frame.kind == http2_goaway_frame {
                 payload.destroy()
@@ -445,17 +454,26 @@ impl Http2Transport {
             let frame = try http2_read_frame(self.stream, self.config.max_frame_size, deadline_ns)
             let payload = frame.payload
             if frame.kind == http2_settings_frame && (frame.flags & http2_ack) == 0 {
-                try self.apply_settings(payload)
+                self.apply_settings(payload) catch |error| {
+                    payload.destroy()
+                    return Err(error)
+                }
                 payload.destroy()
                 try self.send_ack()
                 received = true
             } else if frame.kind == http2_settings_frame {
                 payload.destroy()
             } else if frame.kind == http2_window_update_frame {
-                try self.apply_window_update(frame.stream_id, payload)
+                self.apply_window_update(frame.stream_id, payload) catch |error| {
+                    payload.destroy()
+                    return Err(error)
+                }
                 payload.destroy()
             } else if frame.kind == http2_ping_frame {
-                try self.answer_ping(frame.flags, payload)
+                self.answer_ping(frame.flags, payload) catch |error| {
+                    payload.destroy()
+                    return Err(error)
+                }
                 payload.destroy()
             } else {
                 payload.destroy()
