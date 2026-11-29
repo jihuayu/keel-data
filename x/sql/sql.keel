@@ -9,6 +9,7 @@ import hook
 import pool
 import pool_slots
 import retry
+import row_mapping
 import scanner
 import temporal
 import uuid

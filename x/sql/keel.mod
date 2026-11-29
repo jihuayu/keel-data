@@ -5,6 +5,6 @@
     keel: "0.1.0",
     paths: ["keel.mod", "build.keel", "sql.keel", "db_pool.keel", "dsn.keel", "hook.keel",
         "pool.keel", "pool_slots.keel", "pool_state.keel", "redact.keel", "retry.keel",
-        "decimal.keel", "scanner.keel", "temporal.keel", "uuid.keel", "native"],
+        "decimal.keel", "scanner.keel", "row_mapping.keel", "derive_sql_row.py", "temporal.keel", "uuid.keel", "native"],
     capabilities: [.ffi],
 }
