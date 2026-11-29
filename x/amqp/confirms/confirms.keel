@@ -1,0 +1,5 @@
+//! Publisher confirmations for AMQP 0-9-1.
+
+package x.amqp.confirms
+
+import tracker
