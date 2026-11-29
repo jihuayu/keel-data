@@ -118,10 +118,8 @@ impl DeliveryState {
         }
     }
 
-    fn release(self) -> void {
-        let pending = self.pending
-        let retired_sids = self.retired_sids
-        let scratch = self.scratch.get()
+    fn close_wire(mut self) -> void {
+        self.closed = true
         if let Some(wire) = self.wire {
             match wire {
                 DeliveryWire.Plain(stream) => {
@@ -131,6 +129,13 @@ impl DeliveryState {
                 DeliveryWire.Tls(stream) => stream.abort(),
             }
         }
+        self.wire = None
+    }
+
+    fn release(self) -> void {
+        let pending = self.pending
+        let retired_sids = self.retired_sids
+        let scratch = self.scratch.get()
         if let Some(chunk) = scratch.chunk { chunk.destroy() }
         if let Some(line) = scratch.line { line.destroy() }
         if let Some(frame) = scratch.frame { frame.destroy() }
@@ -877,9 +882,14 @@ impl DeliveryClient {
                         continue
                     },
                     Err(error) => {
-                        scratch = state.scratch.get()
-                        scratch.frame = Some(frame)
-                        state.scratch.set(scratch)
+                        if error == DeliveryError.TimedOut || error == DeliveryError.Canceled {
+                            scratch = state.scratch.get()
+                            scratch.frame = Some(frame)
+                            state.scratch.set(scratch)
+                        } else {
+                            frame.destroy()
+                            state.close_wire()
+                        }
                         return Err(error)
                     },
                 }
@@ -999,18 +1009,7 @@ impl DeliveryClient {
         defer self.io.release()
         let mut state = self.state.get()
         defer self.state.set(state)
-        if state.closed && state.wire == None { return }
-        state.closed = true
-        if let Some(wire) = state.wire {
-            match wire {
-                DeliveryWire.Plain(stream) => {
-                    let mut current = stream
-                    current.close()
-                },
-                DeliveryWire.Tls(stream) => stream.abort(),
-            }
-        }
-        state.wire = None
+        state.close_wire()
     }
 
     pub fn destroy(mut self) -> void {
@@ -1036,13 +1035,16 @@ fn complete_frame_locked(reader: TaskMgr, state: DeliveryState, frame: DeliveryF
     if frame.terminator.at(0) != Some(13 as u8) || frame.terminator.at(1) != Some(10 as u8) {
         return Err(DeliveryError.Protocol("invalid NATS payload delimiter"))
     }
-    return Ok(DeliveryMessage {
+    let terminator = frame.terminator
+    let message = DeliveryMessage {
         subject: frame.subject,
         sid: frame.sid,
         reply_to: frame.reply_to,
         headers: frame.headers,
         payload: frame.payload,
-    })
+    }
+    terminator.destroy()
+    return Ok(message)
 }
 
 fn message_sid_retired(state: DeliveryState, sid: i64) -> bool {

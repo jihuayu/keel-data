@@ -107,6 +107,7 @@ enum PushModeTest {
     Idle,
     Close,
     Ackless,
+    InvalidDelimiter,
     Tls,
     TlsError,
 }
@@ -362,6 +363,13 @@ fn broker_session(wire: TestWire, mode: PushModeTest) -> Result[void, NetErr] {
     if mode == PushModeTest.Idle { return idle_broker(wire) }
     if mode == PushModeTest.Close { return close_broker(wire) }
     if mode == PushModeTest.Ackless { return ackless_broker(wire) }
+    if mode == PushModeTest.InvalidDelimiter {
+        let subscription = try mock_subscription(wire)
+        try mock_send(wire, "MSG " ++ subscription.0 ++ " " ++ subscription.1 ++ " 1\r\nx!!")
+        let data = try wire.recv(1)
+        defer data.destroy()
+        require(data.is_empty(), "invalid delimiter closed the socket")
+    }
     if mode == PushModeTest.Tls { return tls_broker(wire) }
     return Ok(void)
 }
@@ -666,6 +674,44 @@ fn test_tls() -> void {
     broker_run.destroy()
 }
 
+fn test_invalid_delimiter() -> void {
+    let broker_run = start_broker(PushModeTest.InvalidDelimiter) catch |_| {
+        require(false, "start invalid delimiter broker")
+        return
+    }
+    defer broker_run.destroy()
+    let mut client = connect_plain(broker_run) catch |_| {
+        require(false, "connect invalid delimiter client")
+        return
+    }
+    defer client.destroy()
+    let sid = client.subscribe(PUSH_SUBJECT, None) catch |_| {
+        require(false, "subscribe invalid delimiter client")
+        return
+    }
+    let deadline = monotonic_now_ns() + 1000000000
+    match client.receive_for(sid, deadline) {
+        Ok(message) => {
+            message.destroy()
+            require(false, "accepted invalid delimiter")
+        },
+        Err(error) => {
+            require(error == DeliveryError.Protocol("invalid NATS payload delimiter"),
+                "invalid delimiter error: " ++ error_label(error),
+            )
+        },
+    }
+    require(!client.is_open(), "invalid delimiter closed the client")
+    match client.receive_for(sid, deadline) {
+        Ok(message) => {
+            message.destroy()
+            require(false, "received from closed client")
+        },
+        Err(error) => { require(error == DeliveryError.Closed, "receive after invalid delimiter") },
+    }
+    broker_run.scope.join()
+}
+
 fn test_tls_error() -> void {
     if !backend_available() { return }
     let mut broker_run = start_broker(PushModeTest.TlsError) catch |_| {
@@ -693,6 +739,7 @@ fn main() -> i64 {
     test_idle()
     test_close_during_receive()
     test_ackless()
+    test_invalid_delimiter()
     test_tls()
     test_tls_error()
     println("DWU 119 push delivery PASS")
