@@ -140,7 +140,13 @@ fn binding_ca_env(name: String) -> Option[String] {
 
 @cfg(target_os: "linux")
 fn binding_openssl(deadline_ns: i64) -> Result[String, AmqpTlsError] {
-    return Ok("/usr/bin/openssl")
+    let args = Vec[String].create()
+    defer args.destroy()
+    args.push("-c")
+    args.push("if [ -x /usr/bin/openssl ]; then printf '%s' /usr/bin/openssl; fi")
+    let path = try binding_ca_capture("/bin/sh", args, 4096, deadline_ns)
+    defer path.destroy()
+    return Ok(path.to_str() catch |e| { return Err(binding_bytes_error(e)) })
 }
 
 @cfg(target_os: "macos")
@@ -156,6 +162,24 @@ fn binding_openssl(deadline_ns: i64) -> Result[String, AmqpTlsError] {
     let path = try binding_ca_capture("/bin/sh", args, 4096, deadline_ns)
     defer path.destroy()
     return Ok(path.to_str() catch |e| { return Err(binding_bytes_error(e)) })
+}
+
+fn binding_linux_ca_bundle(file: Option[String], deadline_ns: i64) -> Result[ByteBuffer, AmqpTlsError] {
+    if let Some(path) = file {
+        if path == "" { return binding_buffer(0) }
+        return binding_ca_file(path, true, BINDING_CA_MAX_BYTES, deadline_ns)
+    }
+    let args = Vec[String].create()
+    defer args.destroy()
+    args.push("-c")
+    args.push("for path in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt " ++
+        "/etc/ssl/ca-bundle.pem /etc/pki/tls/cacert.pem /etc/ssl/cert.pem " ++
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem; do\n" ++
+        "    if [ -f \"$path\" ] && [ -s \"$path\" ]; then exec /usr/bin/head -c \"$1\" \"$path\"; fi\n" ++
+        "done")
+    args.push("amqp-system-ca")
+    args.push(fmt_i64(BINDING_CA_MAX_BYTES + 1))
+    return binding_ca_capture("/bin/sh", args, BINDING_CA_MAX_BYTES, deadline_ns)
 }
 
 fn binding_openssl_dir(openssl: String, deadline_ns: i64) -> Result[String, AmqpTlsError] {
@@ -258,6 +282,11 @@ fn binding_default_ca_cert(bundle: ByteBuffer, openssl: String, path: String, de
 fn binding_default_ca(deadline_ns: i64) -> Result[ByteBuffer, AmqpTlsError] {
     let openssl = try binding_openssl(deadline_ns)
     let file = binding_ca_env("SSL_CERT_FILE")
+    if openssl == "" {
+        // Linux containers can have libssl and system roots without the CLI
+        // needed to discover OPENSSLDIR and verify hash-directory entries.
+        return binding_linux_ca_bundle(file, deadline_ns)
+    }
     let dirs = binding_ca_env("SSL_CERT_DIR")
     let base = if file == None || dirs == None { try binding_openssl_dir(openssl, deadline_ns) } else { "" }
     let bundle = try binding_buffer(0)
