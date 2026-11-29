@@ -1010,15 +1010,13 @@ fn conn_runtime_destroy_transport(reference: ArenaRef[ConnRuntime]) -> void {
     let mut runtime = conn_runtime_load(reference)
     runtime.broken = true
     for index in 0..runtime.channels.len() {
-        let entry = runtime.channels.index_get(index)
-        channel_tracker_destroy(entry.runtime)
+        let mut entry = runtime.channels.index_get(index)
+        if entry.phase != ChannelPhase.Vacant {
+            channel_tracker_destroy(entry.runtime)
+            entry.phase = ChannelPhase.Vacant
+            runtime.channels.set(index, entry)
+        }
     }
-    let channels = runtime.channels
-    runtime.channels = Vec[ChannelEntry].try_owned_with_capacity(0) orelse {
-        assert_msg(false, "AMQP pool channel vector allocation failed")
-        return
-    }
-    channels.destroy()
     if runtime.secure {
         if let Some(session) = runtime.tls {
             let mut owned = session
@@ -1046,19 +1044,16 @@ fn channel_tracker_destroy(reference: ArenaRef[ChannelRuntime]) -> void {
     channel_runtime_store(reference, runtime)
 }
 
-fn pool_initialize_runtime(reference: ArenaRef[ConnRuntime], secure: bool,
-    plain: Option[PlainSession], tls: Option[AmqpTlsSession], frame_max: i64,
-    channel_max: i64, heartbeat_secs: u16,
-) -> Result[void, AmqpPoolError] {
-    let channels = Vec[ChannelEntry].try_owned_with_capacity(0) orelse {
-        return Err(AmqpPoolError.OutOfMemory)
+// Keep channel slots owned by the pool slot across socket generations.
+fn pool_install_runtime(reference: ArenaRef[ConnRuntime], mut runtime: ConnRuntime,
+    replacing: bool,
+) -> void {
+    if replacing {
+        let unused = runtime.channels
+        unused.destroy()
+        runtime.channels = conn_runtime_load(reference).channels
     }
-    conn_runtime_store(reference, ConnRuntime {
-        secure: secure, plain: plain, tls: tls, frame_max: frame_max,
-        channel_max: channel_max, heartbeat_secs: heartbeat_secs,
-        last_activity_ns: monotonic_now_ns(), broken: false, channels: channels,
-    })
-    return Ok(void)
+    conn_runtime_store(reference, runtime)
 }
 
 fn pool_dial(config: AmqpPoolConfig, endpoint: AmqpEndpoint,
@@ -1502,7 +1497,8 @@ fn pool_next_channel_id(runtime: ConnRuntime, limit: i64) -> Option[u16] {
     for candidate in 1..(limit + 1) {
         let mut used = false
         for index in 0..runtime.channels.len() {
-            if runtime.channels.index_get(index).id as i64 == candidate {
+            let entry = runtime.channels.index_get(index)
+            if entry.phase != ChannelPhase.Vacant && entry.id as i64 == candidate {
                 used = true
                 break
             }
@@ -1521,23 +1517,29 @@ fn pool_reserve_channel(state: AmqpPoolState, connection_slot: i64, confirms: bo
     if runtime.broken { return Err(AmqpPoolError.Closed) }
     let limit = pool_conn_channel_limit(state, runtime)
     if pool_conn_open_channels(runtime) >= limit { return Err(AmqpPoolError.Exhausted) }
+    let id = pool_next_channel_id(runtime, limit) orelse { return Err(AmqpPoolError.Exhausted) }
+    let channel = ChannelRuntime {
+        id: id, active: true, confirm: false, tracker: None, returning: 0, return_remaining: 0,
+    }
     for index in 0..runtime.channels.len() {
         let mut entry = runtime.channels.index_get(index)
         if entry.phase == ChannelPhase.Vacant {
             entry.phase = ChannelPhase.Opening
+            entry.id = id
             entry.generation = entry.generation.wrapping_add(1)
+            channel_runtime_store(entry.runtime, channel)
             runtime.channels.set(index, entry)
             conn_runtime_store(reference, runtime)
             return Ok(state)
         }
     }
-    let id = pool_next_channel_id(runtime, limit) orelse { return Err(AmqpPoolError.Exhausted) }
+    if !runtime.channels.try_reserve(runtime.channels.len() + 1) {
+        return Err(AmqpPoolError.OutOfMemory)
+    }
     let channel_reference = ArenaRef[ChannelRuntime].try_alloc(state.arena) orelse {
         return Err(AmqpPoolError.OutOfMemory)
     }
-    channel_runtime_store(channel_reference, ChannelRuntime {
-        id: id, active: true, confirm: false, tracker: None, returning: 0, return_remaining: 0,
-    })
+    channel_runtime_store(channel_reference, channel)
     runtime.channels.push(ChannelEntry {
         runtime: channel_reference, id: id, generation: 1, phase: ChannelPhase.Opening,
     })
@@ -2043,7 +2045,7 @@ impl AmqpPool {
                         allocated
                     },
                 }
-                conn_runtime_store(reference, runtime)
+                pool_install_runtime(reference, runtime, entry.runtime != None)
                 entry.runtime = Some(reference)
                 entry.phase = ConnPhase.Exclusive
                 entry.connection_id = state.next_connection_id
@@ -2522,7 +2524,7 @@ impl AmqpPool {
                         allocated
                     },
                 }
-                conn_runtime_store(reference, runtime)
+                pool_install_runtime(reference, runtime, entry.runtime != None)
                 entry.runtime = Some(reference)
                 entry.phase = ConnPhase.Active
                 entry.connection_id = state.next_connection_id
@@ -2721,10 +2723,9 @@ fn pool_fail_channel_tracker(reference: ArenaRef[ChannelRuntime]) -> void {
     let mut channel = channel_runtime_load(reference)
     if let Some(mut tracker) = channel.tracker {
         tracker.fail(ConfirmError.Reset)
+        channel.tracker = Some(tracker)
+        channel_runtime_store(reference, channel)
     }
-    channel.tracker = None
-    channel.confirm = false
-    channel_runtime_store(reference, channel)
 }
 
 fn pool_poll_frame(mut state: AmqpPoolState, connection_slot: i64,
