@@ -15,6 +15,7 @@ extern "c" fn keel_atomic_i64_fetch_add(address: usize, delta: i64, order: i32) 
 // Memory ordering constants from rt_coro.h.
 const POOL_ACQUIRE_ORDER: i32 = 1
 const POOL_ACQ_REL_ORDER: i32 = 3
+const SQL_CLEANUP_TIMEOUT_NS: u64 = 2000000000
 
 const NO_SLOT: i64 = -1
 const WAITING: i64 = -1
@@ -83,6 +84,15 @@ struct SqlPoolState[C, E] {
     manager: ManagerOps[C, E],
     slots: Vec[PoolSlot[C]],
     waiters: Vec[PoolWaiter],
+}
+
+fn sql_begin_cleanup() -> Option[u64] {
+    if !is_canceled() { return None }
+    return Some(unsafe { keel_cancel_shield_enter(SQL_CLEANUP_TIMEOUT_NS) })
+}
+
+fn sql_end_cleanup(previous: Option[u64]) -> void {
+    if let Some(deadline) = previous { unsafe { keel_cancel_shield_leave(deadline) } }
 }
 
 fn pool_ns(ms: i64) -> i64 { return ms.saturating_mul(1000000) }
