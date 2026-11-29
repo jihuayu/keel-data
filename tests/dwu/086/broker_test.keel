@@ -297,9 +297,12 @@ fn mode_timeout(stream: TcpStream, prefix: String) -> Result[void, NetErr] {
 }
 
 fn mode_disconnect(stream: TcpStream, prefix: String) -> Result[void, NetErr] {
-    let publish = try mock_publish(stream)
-    defer publish.destroy()
-    expect_inbox(publish, prefix, 1, "disconnect inbox")
+    let first = try mock_publish(stream)
+    defer first.destroy()
+    let second = try mock_publish(stream)
+    defer second.destroy()
+    expect_inbox(first, prefix, 1, "disconnect first inbox")
+    expect_inbox(second, prefix, 2, "disconnect second inbox")
     let mut socket = stream
     socket.close()
     return Ok(void)
@@ -535,14 +538,21 @@ fn timeout_client(port: i64) -> Result[void, PubAckError] {
 }
 
 fn disconnect_client(port: i64) -> Result[void, PubAckError] {
-    let mut client = try JetStreamPublisher.connect("127.0.0.1", port, NatsConfig.create())
+    let mut client = try JetStreamPublisher.connect_with_window("127.0.0.1", port,
+        NatsConfig.create(), 2,
+    )
     defer client.destroy()
     let data = payload("d")
     defer data.destroy()
-    let token = try client.publish("events.disconnect", data, PublishOptions.create())
-    match client.wait_for(token, deadline_ms(5000)) {
+    let first = try client.publish("events.disconnect", data, PublishOptions.create())
+    let second = try client.publish("events.disconnect", data, PublishOptions.create())
+    match client.wait_for(first, deadline_ms(5000)) {
         Ok(_) => { return Err(PubAckError.Protocol("socket close returned an ack")) },
-        Err(error) => { require(error == PubAckError.Closed, "pending ack fails on socket close") },
+        Err(error) => { require(error == PubAckError.Closed, "first pending ack fails on close") },
+    }
+    match client.wait_for(second, deadline_ms(5000)) {
+        Ok(_) => { return Err(PubAckError.Protocol("second socket close returned an ack")) },
+        Err(error) => { require(error == PubAckError.Closed, "second pending ack fails on close") },
     }
     require(!client.is_open(), "socket close marks publisher closed")
     match client.publish("events.disconnect", data, PublishOptions.create()) {
