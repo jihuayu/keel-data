@@ -337,7 +337,7 @@ static int64_t import_batch(struct ArrowSchema *schema, struct ArrowArray *array
     return (int64_t)(intptr_t)batch;
 }
 
-int64_t keel_col_import(struct ArrowSchema *schema, struct ArrowArray *array) {
+int64_t keel_col_import_trusted(struct ArrowSchema *schema, struct ArrowArray *array) {
     return import_batch(schema, array, NULL);
 }
 
@@ -346,6 +346,11 @@ int64_t keel_col_import_checked(struct ArrowSchema *schema, struct ArrowArray *a
     if (n_sizes < 1 || !address_ok(sizes, n_sizes, sizeof(int64_t), _Alignof(int64_t))) return COL_ARROW;
     Bounds bounds = {sizes, n_sizes};
     return import_batch(schema, array, &bounds);
+}
+
+int64_t keel_col_import(struct ArrowSchema *schema, struct ArrowArray *array,
+                        const int64_t *sizes, int64_t n_sizes) {
+    return keel_col_import_checked(schema, array, sizes, n_sizes);
 }
 
 typedef struct {

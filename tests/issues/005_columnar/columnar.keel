@@ -1,6 +1,6 @@
 import x.columnar.{ArrowArray, ArrowPair, ArrowSchema, Column, ColumnData, ColumnInput, ColumnType,
     ColumnValue, ColumnarError, Decimal128, DecimalType, FieldSpec, RecordBatch, Schema, View,
-    ViewData, export_batch, import_batch}
+    ViewData, export_batch, import_batch_trusted}
 import std.bytes.{ByteBuffer, Bytes}
 import std.collections.{Vec}
 
@@ -42,7 +42,7 @@ fn round_trip(batch: RecordBatch) -> Result[RecordBatch, ColumnarError] {
     let pair = try ArrowPair.create()
     defer pair.destroy()
     try export_batch(batch, pair.schema(), pair.array())
-    return import_batch(pair.schema(), pair.array())
+    return import_batch_trusted(pair.schema(), pair.array())
 }
 
 fn check_types() -> Result[void, ColumnarError] {
@@ -165,7 +165,7 @@ fn check_bitmap(rows: i64) -> Result[void, ColumnarError] {
     let child = unsafe { **(*pair.array()).children }
     assert(child.null_count == (rows + 1) / 2)
     assert(child.length == rows)
-    let restored = try import_batch(pair.schema(), pair.array())
+    let restored = try import_batch_trusted(pair.schema(), pair.array())
     defer restored.destroy()
     let values = try column(restored, 0)
     assert(values.field().nullable)
@@ -242,9 +242,9 @@ fn check_selection_and_errors() -> Result[void, ColumnarError] {
     let mut invalid = original
     invalid.length = -1
     unsafe { *raw = invalid }
-    assert(match import_batch(pair.schema(), raw) { Err(ColumnarError.InvalidArrow) => true, _ => false })
+    assert(match import_batch_trusted(pair.schema(), raw) { Err(ColumnarError.InvalidArrow) => true, _ => false })
     unsafe { *raw = original }
-    let restored = try import_batch(pair.schema(), raw)
+    let restored = try import_batch_trusted(pair.schema(), raw)
     defer restored.destroy()
     assert(restored.num_rows() == 3 && restored.num_columns() == 0)
     return Ok(void)

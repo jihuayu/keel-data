@@ -445,9 +445,9 @@ pub struct ArrowArray {
 }
 
 extern "c" fn keel_col_export(batch: i64, schema: *mut ArrowSchema, array: *mut ArrowArray) -> i64
-extern "c" fn keel_col_import(schema: *mut ArrowSchema, array: *mut ArrowArray) -> i64
-extern "c" fn keel_col_import_checked(schema: *mut ArrowSchema, array: *mut ArrowArray,
+extern "c" fn keel_col_import(schema: *mut ArrowSchema, array: *mut ArrowArray,
     sizes: *mut i64, n_sizes: i64) -> i64
+extern "c" fn keel_col_import_trusted(schema: *mut ArrowSchema, array: *mut ArrowArray) -> i64
 extern "c" fn keel_col_pair_create() -> i64
 extern "c" fn keel_col_pair_schema(handle: i64) -> *mut ArrowSchema
 extern "c" fn keel_col_pair_array(handle: i64) -> *mut ArrowArray
@@ -464,18 +464,25 @@ pub fn export_batch(batch: RecordBatch, schema: *mut ArrowSchema, array: *mut Ar
 
 // On success, releases the schema and moves the array into the batch. The
 // array callback runs when its last dependent batch or export is released.
-// On error, both descriptors still belong to the caller. C Data producers
-// must supply readable descriptors, pointer tables, strings and buffers.
-pub fn import_batch(schema: *mut ArrowSchema, array: *mut ArrowArray) -> Result[RecordBatch, ColumnarError] {
-    return col_batch(unsafe { keel_col_import(schema, array) })
+// On error, both descriptors still belong to the caller. Supply readable
+// descriptors, pointer tables and strings, and actual buffer capacities in
+// bytes (zero for NULL), starting with root validity and then each child's
+// buffers in order, including the variadic lengths buffer.
+pub fn import_batch(schema: *mut ArrowSchema, array: *mut ArrowArray, sizes: *mut i64,
+    n_sizes: i64) -> Result[RecordBatch, ColumnarError] {
+    return col_batch(unsafe { keel_col_import(schema, array, sizes, n_sizes) })
 }
 
-// Also check known buffer capacities in bytes (0 for NULL), starting with
-// the root validity buffer and then each child array's buffers in order.
-// Supply the actual capacities, including for the variadic lengths buffer.
+// Equivalent to import_batch.
 pub fn import_batch_checked(schema: *mut ArrowSchema, array: *mut ArrowArray, sizes: *mut i64,
     n_sizes: i64) -> Result[RecordBatch, ColumnarError] {
-    return col_batch(unsafe { keel_col_import_checked(schema, array, sizes, n_sizes) })
+    return import_batch(schema, array, sizes, n_sizes)
+}
+
+// Same ownership as import_batch. The producer must guarantee readable
+// descriptors, pointer tables, strings and buffers of the declared sizes.
+pub fn import_batch_trusted(schema: *mut ArrowSchema, array: *mut ArrowArray) -> Result[RecordBatch, ColumnarError] {
+    return col_batch(unsafe { keel_col_import_trusted(schema, array) })
 }
 
 // Owns zero-initialized base descriptors for use with C Data producers and

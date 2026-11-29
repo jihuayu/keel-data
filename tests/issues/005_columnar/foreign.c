@@ -181,6 +181,28 @@ static void check_negative(void) {
     printf("columnar C malformed imports PASS (%u cases)\n", cases + 1);
 }
 
+static void check_truncated_bitmap(void) {
+    Foreign f;
+    setup(&f);
+    const uint8_t bitmap[] = {0xff};
+    const int64_t values[9] = {0};
+    const int64_t capacities[] = {0, sizeof(bitmap), sizeof(values)};
+    f.array.length = 9;
+    f.field.format = "l";
+    f.column.length = 9;
+    f.column.n_buffers = 2;
+    f.column.null_count = 1;
+    f.column_buffers[0] = bitmap;
+    f.column_buffers[1] = values;
+
+    assert(keel_col_import(&f.schema, &f.array, capacities, 3) == COL_BITMAP);
+    assert_pending(&f);
+    f.schema.release(&f.schema);
+    f.array.release(&f.array);
+    assert_released(&f);
+    puts("columnar C truncated validity bitmap PASS");
+}
+
 static void check_moves(void) {
     Foreign f;
     setup(&f);
@@ -265,7 +287,7 @@ static void check_oom(void) {
         assert(budget < 16);
         setup(&f);
         allocations_left = budget;
-        batch = keel_col_import(&f.schema, &f.array);
+        batch = keel_col_import(&f.schema, &f.array, f.capacities, 5);
         if (batch > 0) break;
         assert(batch == COL_OOM && live_bytes == 0);
         assert_pending(&f);
@@ -306,6 +328,7 @@ static void check_oom(void) {
 
 int main(void) {
     check_negative();
+    check_truncated_bitmap();
     check_moves();
     check_oom();
     return 0;
