@@ -202,7 +202,7 @@ impl JetStreamAdmin {
     pub fn consumer_list(mut self, stream: String, offset: i64) -> Result[JsPage[ConsumerInfo], JsError] {
         let subject = try js_consumer_subject("LIST", stream, None)
         let response = try self.request(subject, try js_page_request(offset))
-        let page = try js_read_page(response, "consumers", offset, js_read_consumer_info, js_release_consumer)
+        let page = try js_read_page(response, "consumers", offset, js_read_consumer_info_page, js_release_consumer)
         errdefer page.destroy()
         for i in 0..page.items.len() {
             if page.items.iter_get(i).stream_name != stream {

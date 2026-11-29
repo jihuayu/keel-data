@@ -3,7 +3,17 @@
 package x.nats.jetstream_admin
 
 import std.collections.{Vec}
-import std.json.{JsonBuilder, JsonCursor}
+import std.json.{JsonBuilder, JsonCursor, json_get_raw}
+import std.text.{replace_all}
+import std.text.scan.{byte_at, byte_len, byte_slice}
+
+const JS_UNMODELED_FIELDS_LIMIT: i64 = 64
+const JS_UNMODELED_BYTES_LIMIT: i64 = 1048576
+
+struct JsRawField {
+    name: String,
+    value: String,
+}
 
 pub enum RetentionPolicy { Limits, Interest, WorkQueue }
 pub enum StorageType { File, Memory }
@@ -23,6 +33,7 @@ pub struct StreamConfig {
     pub max_msg_size: i64,
     pub replicas: i64,
     pub duplicate_window_ns: i64,
+    unmodeled_fields: Vec[JsRawField],
 }
 
 impl StreamConfig {
@@ -31,10 +42,16 @@ impl StreamConfig {
             name: name, subjects: try js_vec[String](), retention: RetentionPolicy.Limits,
             storage: StorageType.File, discard: DiscardPolicy.Old, max_msgs: -1,
             max_bytes: -1, max_age_ns: 0, max_msg_size: -1, replicas: 1, duplicate_window_ns: 0,
+            unmodeled_fields: try js_vec[JsRawField](),
         })
     }
 
-    pub fn destroy(self) -> void { self.subjects.destroy() }
+    pub fn destroy(self) -> void {
+        let subjects = self.subjects
+        let unmodeled = self.unmodeled_fields
+        subjects.destroy()
+        unmodeled.destroy()
+    }
 
     pub fn validate(self) -> Result[void, JsError] {
         if !js_name_valid(self.name) { return Err(JsError.Invalid("invalid stream name")) }
@@ -68,13 +85,17 @@ impl StreamConfig {
         out.field_i64("max_msg_size", self.max_msg_size)
         out.field_i64("num_replicas", self.replicas)
         if self.duplicate_window_ns != 0 { out.field_i64("duplicate_window", self.duplicate_window_ns) }
+        for i in 0..self.unmodeled_fields.len() {
+            let field = self.unmodeled_fields.iter_get(i)
+            out.field_raw(field.name, field.value)
+        }
         out.end_object()
         return Ok(out.finish())
     }
 
     pub fn from_json(source: String) -> Result[StreamConfig, JsError] {
         let cursor = try js_json(source)
-        let config = try js_read_stream_config(cursor)
+        let config = try js_read_stream_config(cursor, source, "")
         errdefer config.destroy()
         try js_end(cursor)
         return Ok(config)
@@ -106,7 +127,167 @@ fn js_discard(value: String) -> Result[DiscardPolicy, JsError] {
     return Err(JsError.InvalidResponse("invalid discard policy"))
 }
 
-fn js_read_stream_config(cursor: JsonCursor) -> Result[StreamConfig, JsError] {
+fn js_pointer_escape(value: String) -> String {
+    return replace_all(replace_all(value, "~", "~0"), "/", "~1")
+}
+
+fn js_pointer_child(prefix: String, key: String) -> String {
+    let escaped = js_pointer_escape(key)
+    return if prefix == "" { "/" ++ escaped } else { prefix ++ "/" ++ escaped }
+}
+
+fn js_modeled_stream_field(key: String) -> bool {
+    return key == "name" || key == "subjects" || key == "retention" ||
+        key == "storage" || key == "discard" || key == "max_msgs" ||
+        key == "max_bytes" || key == "max_age" || key == "max_msg_size" ||
+        key == "num_replicas" || key == "duplicate_window"
+}
+
+fn js_raw_space(raw: String, mut pos: i64) -> i64 {
+    let size = byte_len(raw)
+    while pos < size {
+        let ch = byte_at(raw, pos)
+        if ch != 32 && ch != 9 && ch != 10 && ch != 13 { break }
+        pos += 1
+    }
+    return pos
+}
+
+fn js_raw_string_stop(raw: String, start: i64) -> Result[i64, JsError] {
+    let size = byte_len(raw)
+    let mut pos = start + 1
+    while pos < size {
+        let ch = byte_at(raw, pos)
+        if ch == 34 { return Ok(pos + 1) }
+        if ch == 92 {
+            pos += 2
+        } else {
+            pos += 1
+        }
+    }
+    return Err(JsError.InvalidResponse("unterminated raw stream config string"))
+}
+
+fn js_raw_value_stop(raw: String, start: i64) -> Result[i64, JsError] {
+    let size = byte_len(raw)
+    if start >= size { return Err(JsError.InvalidResponse("missing raw stream config value")) }
+    let first = byte_at(raw, start)
+    if first == 34 { return js_raw_string_stop(raw, start) }
+    if first == 123 || first == 91 {
+        let mut pos = start
+        let mut depth = 0
+        while pos < size {
+            let ch = byte_at(raw, pos)
+            if ch == 34 {
+                pos = try js_raw_string_stop(raw, pos)
+                continue
+            }
+            if ch == 123 || ch == 91 {
+                depth += 1
+            } else if ch == 125 || ch == 93 {
+                depth -= 1
+                if depth == 0 { return Ok(pos + 1) }
+            }
+            pos += 1
+        }
+        return Err(JsError.InvalidResponse("unterminated raw stream config container"))
+    }
+    let mut pos = start
+    while pos < size {
+        let ch = byte_at(raw, pos)
+        if ch == 44 || ch == 125 || ch == 93 || ch == 32 || ch == 9 || ch == 10 || ch == 13 {
+            return Ok(pos)
+        }
+        pos += 1
+    }
+    return Ok(pos)
+}
+
+fn js_decode_raw_key(token: String) -> Result[String, JsError] {
+    let size = byte_len(token)
+    let mut pos = 1
+    let mut escaped = false
+    while pos < size - 1 {
+        if byte_at(token, pos) == 92 {
+            escaped = true
+            break
+        }
+        pos += 1
+    }
+    if !escaped { return Ok(byte_slice(token, 1, size - 1)) }
+    let cursor = JsonCursor.create(token)
+    let key = cursor.read_string() catch |error| { return Err(JsError.Json(error)) }
+    cursor.expect_eof() catch |error| { return Err(JsError.Json(error)) }
+    return Ok(key)
+}
+
+fn js_read_unmodeled_stream_fields(raw: String) -> Result[Vec[JsRawField], JsError] {
+    let fields = try js_vec[JsRawField]()
+    errdefer fields.destroy()
+    let size = byte_len(raw)
+    let mut pos = js_raw_space(raw, 0)
+    if pos >= size || byte_at(raw, pos) != 123 {
+        return Err(JsError.InvalidResponse("invalid raw stream config object"))
+    }
+    pos += 1
+    let mut total = 0
+    while true {
+        pos = js_raw_space(raw, pos)
+        if pos >= size { return Err(JsError.InvalidResponse("unterminated raw stream config object")) }
+        if byte_at(raw, pos) == 125 {
+            pos += 1
+            break
+        }
+        if byte_at(raw, pos) != 34 {
+            return Err(JsError.InvalidResponse("invalid raw stream config field"))
+        }
+        let key_end = try js_raw_string_stop(raw, pos)
+        let key = try js_decode_raw_key(byte_slice(raw, pos, key_end))
+        pos = js_raw_space(raw, key_end)
+        if pos >= size || byte_at(raw, pos) != 58 {
+            return Err(JsError.InvalidResponse("invalid raw stream config separator"))
+        }
+        pos = js_raw_space(raw, pos + 1)
+        let value_start = pos
+        let value_end = try js_raw_value_stop(raw, pos)
+        if !js_modeled_stream_field(key) {
+            let value_size = value_end - value_start
+            if fields.len() >= JS_UNMODELED_FIELDS_LIMIT ||
+                value_size > JS_UNMODELED_BYTES_LIMIT - total {
+                return Err(JsError.InvalidResponse("unmodeled stream config fields exceed limit"))
+            }
+            total += value_size
+            try js_push(fields, JsRawField {
+                name: key, value: byte_slice(raw, value_start, value_end),
+            })
+        }
+        pos = js_raw_space(raw, value_end)
+        if pos >= size { return Err(JsError.InvalidResponse("unterminated raw stream config object")) }
+        let delimiter = byte_at(raw, pos)
+        if delimiter == 44 {
+            pos += 1
+        } else if delimiter == 125 {
+            pos += 1
+            break
+        } else {
+            return Err(JsError.InvalidResponse("invalid raw stream config delimiter"))
+        }
+    }
+    if js_raw_space(raw, pos) != size {
+        return Err(JsError.InvalidResponse("trailing raw stream config data"))
+    }
+    return Ok(fields)
+}
+
+fn js_read_stream_config(cursor: JsonCursor, source: String,
+    path: String,
+) -> Result[StreamConfig, JsError] {
+    let raw = json_get_raw(source, path) catch |error| { return Err(JsError.Json(error)) }
+    let raw_config = raw orelse {
+        return Err(JsError.InvalidResponse("missing raw stream config"))
+    }
+    let unmodeled = try js_read_unmodeled_stream_fields(raw_config)
+    errdefer unmodeled.destroy()
     let object = try JsObject.read(cursor)
     defer object.destroy()
     let mut config = try StreamConfig.create("")
@@ -137,6 +318,9 @@ fn js_read_stream_config(cursor: JsonCursor) -> Result[StreamConfig, JsError] {
         } else { try js_skip(cursor) }
     }
     config.validate() catch |error| { return Err(js_config_response_error(error)) }
+    let empty = config.unmodeled_fields
+    empty.destroy()
+    config.unmodeled_fields = unmodeled
     return Ok(config)
 }
 
@@ -204,14 +388,14 @@ impl StreamInfo {
 
     pub fn from_json(source: String) -> Result[StreamInfo, JsError] {
         let cursor = try js_response(source)
-        let info = try js_read_stream_info(cursor)
+        let info = try js_read_stream_info(cursor, source, "")
         errdefer info.destroy()
         try js_end(cursor)
         return Ok(info)
     }
 }
 
-fn js_read_stream_info(cursor: JsonCursor) -> Result[StreamInfo, JsError] {
+fn js_read_stream_info(cursor: JsonCursor, source: String, path: String) -> Result[StreamInfo, JsError] {
     let object = try JsObject.read(cursor)
     defer object.destroy()
     let mut config: Option[StreamConfig] = None
@@ -220,7 +404,7 @@ fn js_read_stream_info(cursor: JsonCursor) -> Result[StreamInfo, JsError] {
     let mut created: Option[String] = None
     while let Some(key) = try object.next(cursor) {
         if key == "config" {
-            config = Some(try js_read_stream_config(cursor))
+            config = Some(try js_read_stream_config(cursor, source, js_pointer_child(path, "config")))
         } else if key == "state" {
             state = Some(try js_read_stream_state(cursor))
         } else if key == "created" {

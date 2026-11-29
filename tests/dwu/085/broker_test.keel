@@ -8,7 +8,7 @@ import x.nats.jetstream_admin.{
 import x.nats.tls.{NatsTlsConfig}
 import std.bytes.{Bytes, ByteBuffer}
 import std.fmt.{fmt_i64}
-import std.json.{json_get_raw, json_get_string}
+import std.json.{json_get_i64, json_get_raw, json_get_string}
 import std.net.{NetErr, TcpListener, TcpStream, tcp_listen_loopback}
 import std.sync.{Completion}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
@@ -19,7 +19,7 @@ import std.tls.{TlsServerConfig, TlsStream, backend_available}
 const CERTS: String = "tests/dwu/058/certs/"
 const ACCOUNT: String = "{\"memory\":512,\"storage\":2048,\"reserved_memory\":1024,\"streams\":3,\"consumers\":2,\"api\":{\"total\":25,\"errors\":1},\"domain\":\"local\"}"
 const STREAM_STATE: String = ",\"state\":{\"messages\":7,\"bytes\":300,\"first_seq\":2,\"last_seq\":8}}"
-const STREAM: String = "{\"config\":{\"name\":\"ORDERS\",\"subjects\":[\"orders.*\"]},\"state\":{\"messages\":7,\"bytes\":300,\"first_seq\":2,\"last_seq\":8}}"
+const STREAM: String = "{\"config\":{\"name\":\"ORDERS\",\"subjects\":[\"orders.*\"],\"max_msgs_per_subject\":7},\"state\":{\"messages\":7,\"bytes\":300,\"first_seq\":2,\"last_seq\":8}}"
 const ARCHIVE: String = "{\"config\":{\"name\":\"ARCHIVE\"},\"state\":{\"messages\":7,\"bytes\":300,\"first_seq\":2,\"last_seq\":8}}"
 const CONSUMER_STATE: String = ",\"delivered\":{\"consumer_seq\":3,\"stream_seq\":7},\"ack_floor\":{\"consumer_seq\":2,\"stream_seq\":6},\"num_pending\":1}"
 const CONSUMER: String = "{\"stream_name\":\"ORDERS\",\"name\":\"worker\",\"config\":{\"durable_name\":\"worker\",\"ack_policy\":\"explicit\"},\"delivered\":{\"consumer_seq\":3,\"stream_seq\":7},\"ack_floor\":{\"consumer_seq\":2,\"stream_seq\":6},\"num_pending\":1}"
@@ -30,6 +30,10 @@ const INVALID_CONFIG: String = "{\"error\":{\"code\":400,\"err_code\":10052,\"de
 fn require(condition: bool, label: String) -> void {
     if !condition { println("FAIL: " ++ label) }
     assert_eq(if condition { 1 } else { 0 }, 1)
+}
+
+fn raw_i64(source: String, path: String) -> Option[i64] {
+    return json_get_i64(source, path) catch |_| { None }
 }
 
 fn error_label(error: JsError) -> String {
@@ -168,7 +172,8 @@ fn stream_broker(wire: BrokerWire, info: BrokerRequest) -> Result[void, NetErr] 
     let update = try read_request(wire, "$JS.API.STREAM.UPDATE.ORDERS", 3)
     let updated = StreamConfig.from_json(update.body) catch |_| { return Err(NetErr.IoFailed) }
     defer updated.destroy()
-    require(updated.name == "ORDERS" && updated.max_msgs == 200, "stream update JSON")
+    require(updated.name == "ORDERS" && updated.max_msgs == 200 &&
+        raw_i64(update.body, "$.max_msgs_per_subject") == Some(7), "stream update JSON")
     try reply(wire, update, "{\"config\":" ++ update.body ++ STREAM_STATE)
     try reply_to(wire, "$JS.API.STREAM.INFO.ORDERS", 4, "", STREAM)
     try reply_to(wire, "$JS.API.STREAM.INFO.MISSING", 5, "", STREAM_NOT_FOUND)
@@ -311,13 +316,17 @@ impl ManagementFixture {
         let created = try self.admin.create_stream(stream)
         defer created.destroy()
         require(created.config.max_msgs == 100 && created.state.messages == 7, "created stream")
-        stream.max_msgs = 200
-        let updated = try self.admin.update_stream(stream)
+        let mut decoded = try StreamConfig.from_json("{\"name\":\"ORDERS\",\"max_msgs\":200," ++
+            "\"max_msgs_per_subject\":7}")
+        defer decoded.destroy()
+        let updated = try self.admin.update_stream(decoded)
         defer updated.destroy()
         require(updated.config.max_msgs == 200, "updated stream")
         let info = try self.admin.stream_info("ORDERS")
         defer info.destroy()
         require(info.state.first_seq == 2 && info.state.last_seq == 8, "stream info")
+        let preserved = try info.config.to_json()
+        require(raw_i64(preserved, "$.max_msgs_per_subject") == Some(7), "stream info preserves unmodeled config")
         require(api_kind(self.admin.stream_info("MISSING")) == JsApiErrorKind.StreamNotFound, "stream not found")
         require(match self.admin.stream_info("bad.*") { Err(JsError.Invalid(_)) => true, _ => false }, "invalid name before I/O")
 

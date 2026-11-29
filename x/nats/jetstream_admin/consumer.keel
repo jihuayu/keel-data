@@ -275,3 +275,9 @@ fn js_read_consumer_info(cursor: JsonCursor) -> Result[ConsumerInfo, JsError] {
         num_waiting: num_waiting, num_pending: num_pending,
     })
 }
+
+fn js_read_consumer_info_page(cursor: JsonCursor, _source: String,
+    _path: String,
+) -> Result[ConsumerInfo, JsError] {
+    return js_read_consumer_info(cursor)
+}

@@ -6,6 +6,8 @@ import x.nats.jetstream_admin.{
     StreamConfig, StreamInfo, parse_js_api_error,
 }
 import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.json.{json_get_bool, json_get_i64, json_get_raw, json_get_string}
 
 fn require(condition: bool, label: String) -> void {
     if !condition { println("FAIL: " ++ label) }
@@ -14,6 +16,18 @@ fn require(condition: bool, label: String) -> void {
 
 fn rejects[T](result: Result[T, JsError], label: String) -> void {
     require(match result { Ok(_) => false, Err(_) => true }, label)
+}
+
+fn raw_i64(source: String, path: String) -> Option[i64] {
+    return json_get_i64(source, path) catch |_| { None }
+}
+
+fn raw_bool(source: String, path: String) -> Option[bool] {
+    return json_get_bool(source, path) catch |_| { None }
+}
+
+fn raw_string(source: String, path: String) -> Option[String] {
+    return json_get_string(source, path) catch |_| { None }
 }
 
 fn stream_codec() -> Result[void, JsError] {
@@ -66,6 +80,36 @@ fn stream_codec() -> Result[void, JsError] {
     rejects(StreamConfig.from_json("{\"name\":\"S\",\"max_age\":2,\"duplicate_window\":3}"), "duplicate window bound")
     rejects(StreamConfig.from_json(json ++ "false"), "trailing document")
     rejects(StreamInfo.from_json("{\"config\":" ++ json ++ ",\"state\":{}}"), "incomplete stream state")
+    return Ok(void)
+}
+
+fn stream_preservation() -> Result[void, JsError] {
+    let source = "{\"name\":\"ORDERS\",\"subjects\":[\"orders.*\"],\"max_msgs\":10," ++
+        "\"max_msgs_per_subject\":7,\"max_consumers\":9,\"no_ack\":true," ++
+        "\"metadata\":{\"owner\":\"ops\",\"ratio\":0.25}," ++
+        "\"subject_transform\":{\"src\":\">\",\"dest\":\"$1\"}}"
+    let mut config = try StreamConfig.from_json(source)
+    defer config.destroy()
+    config.max_msgs = 55
+    let encoded = try config.to_json()
+    require(raw_i64(encoded, "$.max_msgs") == Some(55) &&
+        raw_i64(encoded, "$.max_msgs_per_subject") == Some(7) &&
+        raw_i64(encoded, "$.max_consumers") == Some(9) &&
+        raw_bool(encoded, "$.no_ack") == Some(true), "unmodeled stream config round trip")
+    require(json_get_raw(encoded, "$.metadata") catch |_| { None } ==
+        Some("{\"owner\":\"ops\",\"ratio\":0.25}") &&
+        raw_string(encoded, "$.subject_transform.src") == Some(">"), "nested stream config round trip")
+
+    let info = try StreamInfo.from_json("{\"config\":" ++ source ++
+        ",\"state\":{\"messages\":1,\"bytes\":2,\"first_seq\":1,\"last_seq\":1}}")
+    defer info.destroy()
+    let info_json = try info.config.to_json()
+    require(raw_i64(info_json, "$.max_msgs_per_subject") == Some(7), "stream info keeps config fields")
+
+    let mut oversized = "{\"name\":\"S\""
+    for i in 0..65 { oversized = oversized ++ ",\"field" ++ fmt_i64(i) ++ "\":0" }
+    oversized = oversized ++ "}"
+    rejects(StreamConfig.from_json(oversized), "unmodeled stream field bound")
     return Ok(void)
 }
 
@@ -156,6 +200,7 @@ fn purge_and_errors() -> Result[void, JsError] {
 
 fn main() -> i32 {
     stream_codec() catch |_| { require(false, "stream codec") }
+    stream_preservation() catch |_| { require(false, "stream preservation") }
     consumer_codec() catch |_| { require(false, "consumer codec") }
     purge_and_errors() catch |_| { require(false, "purge and errors") }
     println("DWU 085 JetStream codec OK")
