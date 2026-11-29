@@ -73,10 +73,36 @@ fn retry_and_rate_policy() -> void {
     assert_eq(stats.active, 0)
 }
 
+fn bandwidth_policy() -> void {
+    let mem = MemBlob.create()
+    defer mem.destroy()
+    let data = Bytes.owned_from_str("abc") catch |_| { assert_msg(false, "input"); return }
+    defer data.destroy()
+    let mut config = BlobPolicyConfig.create()
+    config.byte_burst = 5
+    let policy = BlobPolicy.create(mem, config)
+    defer policy.destroy()
+
+    let _ = policy.put("object", data) catch |_| { assert_msg(false, "three-byte write"); return }
+    let dst: []mut u8 = [0, 0, 0]
+    match policy.read_range_into("object", 0, dst) {
+        Err(BlobErr.RateLimited) => assert_eq(dst[0] as i64, 0),
+        _ => assert_msg(false, "read exceeded remaining bandwidth"),
+    }
+    let bytes = policy.read_range("object", 1, 2) catch |_| { assert_msg(false, "two-byte read"); return }
+    defer bytes.destroy()
+    assert_eq(bytes.to_str() catch |_| { "" }, "bc")
+    let _ = policy.stat("object") catch |_| { assert_msg(false, "metadata transfer"); return }
+    assert_eq(policy.stats().throttled, 1)
+}
+
 fn main() -> void {
     hedge_policy()
     retry_and_rate_policy()
+    bandwidth_policy()
 }
 
 test "tail-cut hedged read" { hedge_policy() }
 test "bounded retries and token bucket" { retry_and_rate_policy() }
+
+test "byte bandwidth admission" { bandwidth_policy() }
