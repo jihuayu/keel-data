@@ -5,3 +5,4 @@ package x.blob
 import operator
 import mem
 import fs
+import chaos
