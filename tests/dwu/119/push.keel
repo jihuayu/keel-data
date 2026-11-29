@@ -808,3 +808,7 @@ fn main() -> i64 {
     println("DWU 119 push delivery PASS")
     return 0
 }
+
+test "DWU 119 push delivery" {
+    assert_eq(main(), 0)
+}

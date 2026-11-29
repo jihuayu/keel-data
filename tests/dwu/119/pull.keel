@@ -628,3 +628,7 @@ fn main() -> i64 {
     println("DWU 119 pull delivery PASS")
     return 0
 }
+
+test "DWU 119 pull delivery" {
+    assert_eq(main(), 0)
+}

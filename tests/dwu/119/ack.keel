@@ -643,3 +643,7 @@ fn main() -> i64 {
     println("DWU 119 delivery metadata and ack PASS")
     return 0
 }
+
+test "DWU 119 delivery metadata and ACK" {
+    assert_eq(main(), 0)
+}
