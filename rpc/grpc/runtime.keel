@@ -163,7 +163,7 @@ impl Client {
             send_closed: false,
             data_ended: false,
             finished: false,
-            missing_status: false,
+            terminal_error: None,
             locally_cancelled: false,
             status: StatusCode.Ok,
             message: "",
@@ -244,7 +244,7 @@ pub struct Call {
     send_closed: bool,
     data_ended: bool,
     finished: bool,
-    missing_status: bool,
+    terminal_error: Option[GrpcError],
     locally_cancelled: bool,
     status: StatusCode,
     message: String,
@@ -264,7 +264,7 @@ impl Call {
     }
 
     fn outcome(self) -> Result[Option[ByteBuffer], GrpcError] {
-        if self.missing_status { return Err(GrpcError.MissingStatus) }
+        if let Some(error) = self.terminal_error { return Err(error) }
         if self.status == StatusCode.Ok { return Ok(None) }
         if self.locally_cancelled { return Err(GrpcError.Cancelled) }
         return Err(GrpcError.Remote(self.status, self.message))
@@ -280,19 +280,23 @@ impl Call {
         if status == StatusCode.Cancelled { self.locally_cancelled = true }
     }
 
+    fn record_terminal_error(mut self, error: GrpcError) -> GrpcError {
+        self.finished = true
+        self.terminal_error = Some(error)
+        return error
+    }
+
     fn apply_trailers(mut self, headers: Vec[Metadata]) -> Result[void, GrpcError] {
         let trailers = parse_trailers(headers) catch |error| {
             headers.destroy()
-            self.finished = true
-            return Err(grpc_metadata_error(error))
+            return Err(self.record_terminal_error(grpc_metadata_error(error)))
         }
         headers.destroy()
         self.status = trailers.status
         self.message = trailers.message
         trailers.destroy()
         self.decoder.finish() catch |error| {
-            self.finished = true
-            return Err(grpc_frame_error(error))
+            return Err(self.record_terminal_error(grpc_frame_error(error)))
         }
         self.finished = true
         return Ok(void)
@@ -313,9 +317,7 @@ impl Call {
             }
             if self.finished { return self.outcome() }
             if self.data_ended {
-                self.finished = true
-                self.missing_status = true
-                return Err(GrpcError.MissingStatus)
+                return Err(self.record_terminal_error(GrpcError.MissingStatus))
             }
             let event = self.transport.recv_event() catch |error| {
                 return Err(grpc_http2_error(error))
@@ -326,16 +328,14 @@ impl Call {
                         if end_stream && grpc_has_header(headers, "grpc-status") {
                             validate_trailers_only(headers) catch |error| {
                                 headers.destroy()
-                                self.finished = true
-                                return Err(grpc_metadata_error(error))
+                                return Err(self.record_terminal_error(grpc_metadata_error(error)))
                             }
                             try self.apply_trailers(headers)
                             return self.outcome()
                         }
                         let response = parse_response_headers(headers) catch |error| {
                             headers.destroy()
-                            self.finished = true
-                            return Err(grpc_metadata_error(error))
+                            return Err(self.record_terminal_error(grpc_metadata_error(error)))
                         }
                         headers.destroy()
                         self.response_headers_seen = true
@@ -348,15 +348,12 @@ impl Call {
                         }
                         response.destroy()
                         if end_stream {
-                            self.finished = true
-                            self.missing_status = true
-                            return Err(GrpcError.MissingStatus)
+                            return Err(self.record_terminal_error(GrpcError.MissingStatus))
                         }
                     } else {
                         try self.apply_trailers(headers)
                         if !end_stream {
-                            self.finished = true
-                            return Err(GrpcError.Protocol)
+                            return Err(self.record_terminal_error(GrpcError.Protocol))
                         }
                         return self.outcome()
                     }
@@ -369,8 +366,7 @@ impl Call {
                     data.destroy()
                     if end_stream {
                         self.decoder.finish() catch |error| {
-                            self.finished = true
-                            return Err(grpc_frame_error(error))
+                            return Err(self.record_terminal_error(grpc_frame_error(error)))
                         }
                         self.data_ended = true
                     }
