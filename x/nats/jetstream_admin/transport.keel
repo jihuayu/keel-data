@@ -12,23 +12,23 @@ import x.nats.{NatsClient, NatsConfig, NatsError}
 import x.nats.tls.{NatsTlsClient, NatsTlsConfig, NatsTlsError}
 
 enum JsTransport {
-    Core(NatsClient),
-    Tls(NatsTlsClient),
+    Core(JsCoreConnection),
+    Tls(JsTlsConnection),
 }
 
 impl JsTransport {
     fn close(self, graceful: bool) -> Result[void, JsError] {
         match self {
             JsTransport.Core(core) => {
-                let mut client = core
-                client.close()
+                let mut connection = core
+                connection.client.close()
             },
             JsTransport.Tls(tls) => {
-                let mut client = tls
+                let mut connection = tls
                 if graceful {
-                    client.close() catch |error| { return Err(js_tls_error(error)) }
+                    connection.client.close() catch |error| { return Err(js_tls_error(error)) }
                 } else {
-                    client.abort()
+                    connection.client.abort()
                 }
             },
         }
@@ -40,14 +40,14 @@ impl JsTransport {
     ) -> JsExchange {
         return match self {
             JsTransport.Core(core) => {
-                let mut client = core
-                let response = js_core_request(client, subject, inbox, payload, deadline_ns)
-                JsExchange { transport: JsTransport.Core(client), response: move response }
+                let mut connection = core
+                let response = connection.request(subject, inbox, payload, deadline_ns)
+                JsExchange { transport: JsTransport.Core(connection), response: move response }
             },
             JsTransport.Tls(tls) => {
-                let mut client = tls
-                let response = js_tls_request(client, subject, inbox, payload, deadline_ns)
-                JsExchange { transport: JsTransport.Tls(client), response: move response }
+                let mut connection = tls
+                let response = connection.request(subject, inbox, payload, deadline_ns)
+                JsExchange { transport: JsTransport.Tls(connection), response: move response }
             },
         }
     }
@@ -102,36 +102,48 @@ fn js_take_reply(payload: ByteBuffer, headers: Option[ByteBuffer]) -> Result[Byt
     return Ok(payload)
 }
 
-fn js_core_request(mut client: NatsClient, subject: String, inbox: String, payload: ByteBuffer,
-    deadline_ns: i64,
-) -> Result[ByteBuffer, JsError] {
-    try js_check_wait(deadline_ns)
-    let sid = client.subscribe(inbox, None) catch |error| { return Err(js_core_error(error)) }
-    client.unsubscribe(sid, Some(1)) catch |error| { return Err(js_core_error(error)) }
-    client.publish_with_reply(subject, inbox, payload) catch |error| { return Err(js_core_error(error)) }
-    while true {
-        try js_check_wait(deadline_ns)
-        let reply = client.next_message() catch |error| { return Err(js_core_error(error)) }
-        if reply.sid == sid && reply.subject == inbox { return js_take_reply(reply.payload, reply.headers) }
-        reply.destroy()
-    }
-    return Err(JsError.Closed)
+struct JsCoreConnection {
+    client: NatsClient,
 }
 
-fn js_tls_request(mut client: NatsTlsClient, subject: String, inbox: String, payload: ByteBuffer,
-    deadline_ns: i64,
-) -> Result[ByteBuffer, JsError] {
-    try js_check_wait(deadline_ns)
-    let sid = client.subscribe(inbox, None) catch |error| { return Err(js_tls_error(error)) }
-    client.unsubscribe(sid, Some(1)) catch |error| { return Err(js_tls_error(error)) }
-    client.publish_with_reply(subject, Some(inbox), payload) catch |error| { return Err(js_tls_error(error)) }
-    while true {
+impl JsCoreConnection {
+    fn request(mut self, subject: String, inbox: String, payload: ByteBuffer,
+        deadline_ns: i64,
+    ) -> Result[ByteBuffer, JsError] {
         try js_check_wait(deadline_ns)
-        let reply = client.next_message() catch |error| { return Err(js_tls_error(error)) }
-        if reply.sid == sid && reply.subject == inbox { return js_take_reply(reply.payload, reply.headers) }
-        reply.destroy()
+        let sid = self.client.subscribe(inbox, None) catch |error| { return Err(js_core_error(error)) }
+        self.client.unsubscribe(sid, Some(1)) catch |error| { return Err(js_core_error(error)) }
+        self.client.publish_with_reply(subject, inbox, payload) catch |error| { return Err(js_core_error(error)) }
+        while true {
+            try js_check_wait(deadline_ns)
+            let reply = self.client.next_message() catch |error| { return Err(js_core_error(error)) }
+            if reply.sid == sid && reply.subject == inbox { return js_take_reply(reply.payload, reply.headers) }
+            reply.destroy()
+        }
+        return Err(JsError.Closed)
     }
-    return Err(JsError.Closed)
+}
+
+struct JsTlsConnection {
+    client: NatsTlsClient,
+}
+
+impl JsTlsConnection {
+    fn request(mut self, subject: String, inbox: String, payload: ByteBuffer,
+        deadline_ns: i64,
+    ) -> Result[ByteBuffer, JsError] {
+        try js_check_wait(deadline_ns)
+        let sid = self.client.subscribe(inbox, None) catch |error| { return Err(js_tls_error(error)) }
+        self.client.unsubscribe(sid, Some(1)) catch |error| { return Err(js_tls_error(error)) }
+        self.client.publish_with_reply(subject, Some(inbox), payload) catch |error| { return Err(js_tls_error(error)) }
+        while true {
+            try js_check_wait(deadline_ns)
+            let reply = self.client.next_message() catch |error| { return Err(js_tls_error(error)) }
+            if reply.sid == sid && reply.subject == inbox { return js_take_reply(reply.payload, reply.headers) }
+            reply.destroy()
+        }
+        return Err(JsError.Closed)
+    }
 }
 
 // Owns its connection. Call methods from a single task and destroy the
@@ -160,7 +172,7 @@ impl JetStreamAdmin {
         try js_validate_timeout(config.request_timeout_ms)
         if is_canceled() { return Err(JsError.Canceled) }
         let client = NatsClient.connect(host, port, config) catch |error| { return Err(js_core_error(error)) }
-        return Ok(JetStreamAdmin.create(JsTransport.Core(client), config.request_timeout_ms))
+        return Ok(JetStreamAdmin.create(JsTransport.Core(JsCoreConnection { client: client }), config.request_timeout_ms))
     }
 
     pub fn connect_tls(host: String, port: i64, config: NatsConfig,
@@ -169,7 +181,7 @@ impl JetStreamAdmin {
         try js_validate_timeout(config.request_timeout_ms)
         if is_canceled() { return Err(JsError.Canceled) }
         let client = NatsTlsClient.connect(host, port, config, tls) catch |error| { return Err(js_tls_error(error)) }
-        return Ok(JetStreamAdmin.create(JsTransport.Tls(client), config.request_timeout_ms))
+        return Ok(JetStreamAdmin.create(JsTransport.Tls(JsTlsConnection { client: client }), config.request_timeout_ms))
     }
 
     pub fn is_open(self) -> bool { return self.transport != None }
