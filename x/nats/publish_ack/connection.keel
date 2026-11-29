@@ -666,7 +666,7 @@ impl JsConnection {
         return Ok(void)
     }
 
-    fn send_part_until(self, data: ByteBuffer,
+    fn send_part_until(mut self, data: ByteBuffer,
         deadline_ns: i64,
     ) -> Result[i64, PubAckError] {
         try self.check_write_deadline(deadline_ns)
@@ -684,10 +684,13 @@ impl JsConnection {
             let count = unsafe {
                 keel_tls_send_buffer(stream.runtime_handle(), data.runtime_handle(), deadline_ns as u64)
             }
+            if count >= 0 { return Ok(count) }
+            // The TLS runtime invalidates the stream on a failed transfer,
+            // even if it did not report any bytes written.
+            self.release(false)
             if count == -7 { return Err(PubAckError.TimedOut) }
             if count == -6 { return Err(PubAckError.Tls(TlsErr.Canceled)) }
-            if count < 0 { return Err(PubAckError.Tls(TlsErr.IoFailed)) }
-            return Ok(count)
+            return Err(PubAckError.Tls(TlsErr.IoFailed))
         }
         return Err(PubAckError.Closed)
     }

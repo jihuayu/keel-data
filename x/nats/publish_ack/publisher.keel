@@ -95,7 +95,7 @@ impl JetStreamPublisher {
             return Err(error)
         }
         self.connection.write_publish(subject, inbox, payload, options, deadline_ns) catch |error| {
-            if js_release_interrupted_reservation(error) &&
+            if self.connection.is_open() && js_release_interrupted_reservation(error) &&
             self.connection.write_progress() == 0 {
                 self.tracker.release(seq, inbox) catch |release_error| {
                     self.fail(release_error)
