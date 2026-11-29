@@ -3,6 +3,7 @@
 import x.nats.publish_ack.{
     JetStreamPublisher,
     PubAckError,
+    PubAckOutcome,
     PublishOptions,
 }
 import x.nats.tls.{NatsTlsConfig}
@@ -251,18 +252,18 @@ fn client(port: i64) -> Result[void, PubAckError] {
     let stalled = try publisher.publish("events.tls", payload,
         PublishOptions.create().with_msg_id("tls-2"),
     )
-    match publisher.wait_all(monotonic_now_ns() + 100000000) {
-        Ok(results) => {
-            results.destroy()
-            return Err(PubAckError.Protocol("TLS wait_all timeout returned results"))
+    let timed_out = publisher.wait_all(monotonic_now_ns() + 100000000) catch |_| {
+        return Err(PubAckError.Protocol("TLS wait_all returned a wait error"))
+    }
+    defer timed_out.destroy()
+    require(timed_out.len() == 1, "TLS wait_all timeout result count")
+    match timed_out.iter_get(0).outcome {
+        PubAckOutcome.Failed(error) => {
+            require(error == PubAckError.TimedOut, "TLS wait_all timeout outcome")
         },
-        Err(error) => { require(error == PubAckError.TimedOut, "TLS wait_all timeout") },
+        _ => { return Err(PubAckError.Protocol("TLS wait_all timeout returned an ack")) },
     }
     require(!publisher.is_open(), "TLS wait_all timeout fails pending publishes")
-    match publisher.wait_for(stalled, monotonic_now_ns() + 5000000000) {
-        Ok(_) => { return Err(PubAckError.Protocol("TLS timed-out publish returned an ack")) },
-        Err(error) => { require(error == PubAckError.TimedOut, "TLS pending timeout outcome") },
-    }
     return Ok(void)
 }
 

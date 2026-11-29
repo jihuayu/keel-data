@@ -93,6 +93,8 @@ impl JetStreamPublisher {
         return Ok(PublishToken { seq: seq, inbox: inbox })
     }
 
+    // deadline_ns is absolute monotonic time in nanoseconds; zero waits
+    // without a deadline.
     pub fn publish_sync(mut self, subject: String, payload: ByteBuffer,
         options: PublishOptions, deadline_ns: i64,
     ) -> Result[PubAck, PubAckError] {
@@ -101,7 +103,8 @@ impl JetStreamPublisher {
     }
 
     // Read one server event. An expired deadline before the next frame leaves
-    // every pending correlation in place, so a later wait can resume.
+    // every pending correlation in place, so a later wait can resume. A zero
+    // deadline reads without a time limit.
     pub fn poll(mut self, deadline_ns: i64) -> Result[void, PubAckError] {
         if let Some(error) = self.tracker.failure() { return Err(error) }
         try js_check_deadline(deadline_ns)
@@ -147,6 +150,8 @@ impl JetStreamPublisher {
         return Ok(void)
     }
 
+    // deadline_ns is absolute monotonic time in nanoseconds; zero waits
+    // without a deadline. The token stays pending across a TimedOut result.
     pub fn wait_for(mut self, token: PublishToken,
         deadline_ns: i64,
     ) -> Result[PubAck, PubAckError] {
@@ -166,16 +171,15 @@ impl JetStreamPublisher {
     }
 
     // Drain every unconsumed outcome in publish order. Per-publish API errors
-    // remain typed in the returned outcomes; a deadline or transport failure
-    // returns an error while pending entries are still outstanding.
+    // and terminal transport failures remain typed in the returned outcomes.
+    // An error is returned only while entries are still pending. A zero
+    // deadline waits without a time limit.
     pub fn wait_all(mut self,
         deadline_ns: i64,
     ) -> Result[Vec[TrackedPubAck], PubAckError] {
         while self.tracker.inflight() > 0 {
             self.poll(deadline_ns) catch |error| {
-                if self.tracker.inflight() > 0 || self.tracker.failure() != None {
-                    return Err(error)
-                }
+                if self.tracker.inflight() > 0 { return Err(error) }
             }
         }
         return self.tracker.take_all()
