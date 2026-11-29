@@ -178,6 +178,66 @@ fn truncated_recovery(truncate_header: bool) -> Result[void, KvErr] {
     return Ok(void)
 }
 
+fn aborted_reuse_after_fallback() -> Result[void, KvErr] {
+    let fs = OsFs.open(".") catch |_| { return Err(KvErr.Io) }
+    defer fs.destroy()
+    let dir = fs.temp_dir() catch |_| { return Err(KvErr.Io) }
+    defer { fs.remove(dir) catch |_| {} }
+    let path = dir ++ "/store"
+    defer { fs.remove(path) catch |_| {} }
+    let key = Bytes.owned_from_str("key") catch |_| { return Err(KvErr.OutOfMemory) }
+    defer key.destroy()
+    let previous = Bytes.owned_from_str("previous") catch |_| { return Err(KvErr.OutOfMemory) }
+    defer previous.destroy()
+    let updated = Bytes.owned_from_str("new") catch |_| { return Err(KvErr.OutOfMemory) }
+    defer updated.destroy()
+    let aborted = Bytes.owned_from_str("aborted") catch |_| { return Err(KvErr.OutOfMemory) }
+    defer aborted.destroy()
+    {
+        let db = try Database.open(path)
+        defer db.destroy()
+        {
+            using let mut writer = try db.begin_write()
+            try writer.put(key, previous)
+            assert_eq(try writer.commit(), 1)
+        }
+        using let mut writer = try db.begin_write()
+        try writer.put(key, updated)
+        assert_eq(try writer.commit(), 2)
+    }
+    let image = fs.read_bytes(path, FILE_LIMIT) catch |_| { return Err(KvErr.Io) }
+    defer image.destroy()
+    check_crc(image, 0)
+    let rejected_root = uint(image, 24, 8) * PAGE_SIZE
+    assert(rejected_root != uint(image, PAGE_SIZE + 24, 8) * PAGE_SIZE)
+    check_crc(image, rejected_root)
+    try flip(image, rejected_root + 32)
+    fs.write_bytes_atomic(path, image) catch |_| { return Err(KvErr.Io) }
+
+    {
+        let db = try Database.open(path)
+        defer db.destroy()
+        using let reader = try db.begin_read()
+        assert_eq(reader.root_tx_id(), 1)
+        using let mut writer = try db.begin_write()
+        try writer.put(key, aborted)
+        writer.abort()
+    }
+    // The aborted write left a valid leaf at the rejected root's page ID.
+    let after_abort = fs.read_bytes(path, FILE_LIMIT) catch |_| { return Err(KvErr.Io) }
+    defer after_abort.destroy()
+    check_crc(after_abort, rejected_root)
+
+    let db = try Database.open(path)
+    defer db.destroy()
+    using let reader = try db.begin_read()
+    assert_msg(reader.root_tx_id() == 1, "reopen selected the rejected transaction")
+    let found = (try reader.get(key)) orelse { return Err(KvErr.Corrupt) }
+    defer found.destroy()
+    assert(found.eq(previous))
+    return Ok(void)
+}
+
 test "recovers the previous snapshot after newest superblock CRC damage" {
     branch_recovery(false) catch |_| { assert_msg(false, "superblock CRC recovery failed") }
 }
@@ -191,10 +251,15 @@ test "recovers after truncation inside a superblock or newest data page" {
     truncated_recovery(false) catch |_| { assert_msg(false, "truncated leaf recovery failed") }
 }
 
+test "aborted reuse of a rejected root page stays invisible after reopen" {
+    aborted_reuse_after_fallback() catch |_| { assert_msg(false, "recovery exposed an aborted write") }
+}
+
 fn main() -> void {
     branch_recovery(false) catch |_| { assert_msg(false, "superblock CRC recovery failed") }
     branch_recovery(true) catch |_| { assert_msg(false, "leaf CRC recovery failed") }
     truncated_recovery(true) catch |_| { assert_msg(false, "truncated superblock recovery failed") }
     truncated_recovery(false) catch |_| { assert_msg(false, "truncated leaf recovery failed") }
+    aborted_reuse_after_fallback() catch |_| { assert_msg(false, "recovery exposed an aborted write") }
     println("corrupt and truncated commit recovery PASS")
 }
