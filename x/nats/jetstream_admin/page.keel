@@ -124,8 +124,9 @@ fn js_read_page[T](source: String, key: String, requested: i64,
     }
     let expected = if requested > total { total } else { requested }
     let scanned = names.len()
-    if offset != expected || items.len() > limit || scanned > total - offset ||
-        (scanned == 0 && offset < total) {
+    let empty_terminal = scanned == 0 && total == 0
+    if !empty_terminal && (offset != expected || items.len() > limit || scanned > total - offset ||
+        (scanned == 0 && offset < total)) {
         return Err(JsError.InvalidResponse("inconsistent JetStream pagination"))
     }
     return Ok(JsPage[T] {

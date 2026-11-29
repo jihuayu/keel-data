@@ -258,6 +258,10 @@ fn full_broker(wire: BrokerWire) -> Result[void, NetErr] {
         "],\"missing\":[\"ephemeral\"]}")
     try reply_to(wire, "$JS.API.CONSUMER.LIST.ORDERS", 33, "{\"offset\":0}",
         "{\"total\":1,\"offset\":0,\"limit\":1,\"consumers\":[" ++ CONSUMER ++ "],\"missing\":[\"worker\"]}")
+    try reply_to(wire, "$JS.API.STREAM.LIST", 34, "{\"offset\":5}",
+        "{\"total\":0,\"offset\":5,\"limit\":2,\"streams\":[],\"missing\":[]}")
+    try reply_to(wire, "$JS.API.CONSUMER.LIST.ORDERS", 35, "{\"offset\":5}",
+        "{\"total\":0,\"offset\":5,\"limit\":2,\"consumers\":[],\"missing\":[]}")
     return Ok(void)
 }
 
@@ -441,6 +445,16 @@ impl ManagementFixture {
         let last = try self.admin.consumer_list("ORDERS", 0)
         defer last.destroy()
         require(last.total == 1 && last.next_offset() == None, "consumer duplicate fits total")
+        let empty_streams = try self.admin.stream_list(5)
+        defer empty_streams.destroy()
+        require(empty_streams.total == 0 && empty_streams.offset == 5 &&
+            empty_streams.items.is_empty() && empty_streams.missing.is_empty() &&
+            empty_streams.next_offset() == None, "empty terminal stream page")
+        let empty_consumers = try self.admin.consumer_list("ORDERS", 5)
+        defer empty_consumers.destroy()
+        require(empty_consumers.total == 0 && empty_consumers.offset == 5 &&
+            empty_consumers.items.is_empty() && empty_consumers.missing.is_empty() &&
+            empty_consumers.next_offset() == None, "empty terminal consumer page")
         return Ok(void)
     }
 }
