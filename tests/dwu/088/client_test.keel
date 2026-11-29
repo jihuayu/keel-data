@@ -5,8 +5,9 @@ import x.amqp.tls.{AmqpTlsConfig, AmqpTlsError, AmqpTlsSession}
 import std.bytes.{ByteBuffer}
 import std.encoding.{hex_decode}
 import std.fmt.{fmt_i64}
-import std.fs.{OsFs}
+import std.fs.{OsFs, ScopedTempFile}
 import std.net.{NetErr, TcpListener}
+import std.os.{env_get}
 import std.sync.{Channel}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns, with_cancel_shield}
 import std.tls.{TlsErr, TlsServerConfig, TlsStream, backend_available}
@@ -16,6 +17,9 @@ extern "c" fn keel_net_egress_pop(policy: *mut EgressPolicy) -> void
 extern "c" fn mkfifo(path: String, mode: u32) -> i32
 extern "c" fn open(path: String, flags: i32) -> i32
 extern "c" fn close(fd: i32) -> i32
+extern "c" fn truncate(path: String, length: i64) -> i32
+extern "c" fn setenv(name: String, value: String, overwrite: i32) -> i32
+extern "c" fn unsetenv(name: String) -> i32
 extern "c" fn unlink(path: String) -> i32
 extern "c" fn accept(fd: i32, address: usize, length: usize) -> i32
 extern "c" fn waitpid(pid: i32, status: usize, options: i32) -> i32
@@ -520,6 +524,53 @@ fn expect_ca_timeout(url: String, fifo: String, connect_deadline: i64) -> void {
     }
 }
 
+fn expect_oversized_ca_rejected(path: String) -> void {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| {
+        return fail[void]("bind oversized CA test listener")
+    }
+    defer listener.close()
+    let url = "amqps://127.0.0.1:" ++ fmt_i64(listener.port)
+    match BindingClient.connect(url, Some(AmqpTlsConfig.create(path).with_deadline_ns(deadline() as u64)), 7, 0) {
+        Err(AmqpTlsError.Tls(TlsErr.BadConfig)) => {},
+        Ok(client) => { client.destroy(); fail[void]("oversized CA connected") },
+        Err(_) => { fail[void]("oversized CA returned the wrong error") },
+    }
+    let peer = unsafe { accept(listener.fd as i32, 0, 0) }
+    if peer >= 0 {
+        let _ = unsafe { close(peer) }
+        fail[void]("oversized CA opened a TCP connection")
+    }
+}
+
+fn verify_oversized_ca() -> void {
+    let root = "tests/dwu/088"
+    let file = ScopedTempFile.create(root) catch |_| { return fail[void]("create oversized CA fixture") }
+    defer file.close()
+    let path = root ++ "/" ++ file.relative_path()
+    assert_eq(unsafe { truncate(path, 16 * 1024 * 1024 + 1) }, 0)
+    expect_oversized_ca_rejected(path)
+    verify_ca_capture_with_diagnostics(path)
+}
+
+@cfg(target_os: "linux")
+fn verify_ca_capture_with_diagnostics(path: String) -> void {
+    // glibc reports a missing preload on stderr and still runs head successfully.
+    // That diagnostic shares the capture budget with the extra stdout byte.
+    let previous = env_get("LD_PRELOAD")
+    defer {
+        if let Some(value) = previous {
+            assert_eq(unsafe { setenv("LD_PRELOAD", value, 1) }, 0)
+        } else {
+            assert_eq(unsafe { unsetenv("LD_PRELOAD") }, 0)
+        }
+    }
+    assert_eq(unsafe { setenv("LD_PRELOAD", "/nonexistent/amqp-ca-fixture.so", 1) }, 0)
+    expect_oversized_ca_rejected(path)
+}
+
+@cfg(target_os: "macos")
+fn verify_ca_capture_with_diagnostics(path: String) -> void {}
+
 fn main() -> i64 {
     assert_msg(backend_available(), "OpenSSL 3 backend available for the AMQPS fixture")
     verify_connect_egress()
@@ -527,6 +578,7 @@ fn main() -> i64 {
     defer mgr.destroy()
     verify_tls_shield_deadline(mgr)
     verify_blocked_ca_deadline(mgr)
+    verify_oversized_ca()
     let ready = Channel.create(1)
     defer ready.destroy()
     for mode in SUCCESS..(STALLED_CONNECT + 1) {

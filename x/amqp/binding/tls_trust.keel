@@ -75,7 +75,9 @@ fn binding_tls_trust(ca_file: String, deadline_ns: i64) -> Result[BindingTlsTrus
         return Err(AmqpTlsError.Tls(TlsErr.TimedOut))
     }
     let size = output.stdout.len()
-    if output.signaled || output.exit_code != 0 || size == 0 || size > BINDING_CA_MAX_BYTES {
+    // Stderr shares the capture budget and can consume the overflow byte.
+    if output.signaled || output.exit_code != 0 || !output.stderr.is_empty() ||
+        size == 0 || size > BINDING_CA_MAX_BYTES {
         return Err(AmqpTlsError.Tls(TlsErr.BadConfig))
     }
 
