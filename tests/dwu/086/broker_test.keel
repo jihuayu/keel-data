@@ -242,7 +242,7 @@ fn mode_happy(stream: TcpStream, prefix: String) -> Result[void, NetErr] {
     defer rejected.destroy()
     expect_inbox(rejected, prefix, 4, "rejected inbox")
     try mock_send_ack(stream, rejected.inbox,
-        "{\"error\":{\"code\":400,\"err_code\":10058,\"description\":\"wrong last sequence\"}}",
+        "{\"error\":{\"code\":400,\"err_code\":10071,\"description\":\"wrong last sequence\"}}",
     )
 
     let stream_mismatch = try mock_publish(stream)
@@ -409,7 +409,7 @@ fn happy_client(port: i64) -> Result[void, PubAckError] {
     match client.wait_for(rejected, deadline_ms(5000)) {
         Ok(_) => { return Err(PubAckError.Protocol("API error returned an ack")) },
         Err(error) => {
-            require(error == PubAckError.Api(400, 10058, "wrong last sequence"),
+            require(error == PubAckError.Api(400, 10071, "wrong last sequence"),
                 "API error is typed",
             )
             require(error.is_wrong_last_sequence(), "wrong last sequence helper")

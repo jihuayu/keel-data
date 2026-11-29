@@ -41,10 +41,12 @@ impl PubAckError {
         }
     }
 
-    // 10058 is the JetStream "wrong last sequence" optimistic-concurrency error.
+    // 10071 is the JetStream "wrong last sequence" optimistic-concurrency
+    // error; 10164 is the replicated-stream CAS variant.
     pub fn is_wrong_last_sequence(self) -> bool {
         return match self {
-            PubAckError.Api(_, 10058, _) => true,
+            PubAckError.Api(_, 10071, _) => true,
+            PubAckError.Api(_, 10164, _) => true,
             _ => false,
         }
     }

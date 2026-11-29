@@ -50,15 +50,35 @@ fn test_success_acks() -> void {
 
 fn test_api_errors() -> void {
     let wrong_seq = parse_pub_ack(
-        "{\"error\":{\"code\":400,\"err_code\":10058,\"description\":\"wrong last sequence\"}}",
+        "{\"error\":{\"code\":400,\"err_code\":10071,\"description\":\"wrong last sequence\"}}",
     )
     match wrong_seq {
         Ok(_) => { assert_msg(false, "wrong last sequence was accepted") },
         Err(error) => {
-            assert_msg(error == PubAckError.Api(400, 10058, "wrong last sequence"),
+            assert_msg(error == PubAckError.Api(400, 10071, "wrong last sequence"),
                 "wrong last sequence API error",
             )
             assert_msg(error.is_api() && error.is_wrong_last_sequence(), "wrong sequence helpers")
+        },
+    }
+
+    match parse_pub_ack(
+        "{\"error\":{\"code\":400,\"err_code\":10164,\"description\":\"wrong last sequence\"}}",
+    ) {
+        Ok(_) => { assert_msg(false, "replicated wrong last sequence was accepted") },
+        Err(error) => {
+            assert_msg(error.is_wrong_last_sequence(), "replicated wrong sequence helper")
+        },
+    }
+
+    match parse_pub_ack(
+        "{\"error\":{\"code\":400,\"err_code\":10058,\"description\":\"stream name already in use\"}}",
+    ) {
+        Ok(_) => { assert_msg(false, "stream name conflict was accepted") },
+        Err(error) => {
+            assert_msg(error.is_api() && !error.is_wrong_last_sequence(),
+                "unrelated API error is not a sequence conflict",
+            )
         },
     }
 

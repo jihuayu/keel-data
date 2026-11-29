@@ -130,11 +130,11 @@ fn test_validation() -> void {
     assert_msg(reservation(state.reserve("_INBOX.b.5", PubAckExpectation.none())) == 5,
         "reserve API error publish",
     )
-    state.settle_error("_INBOX.b.5", PubAckError.Api(400, 10058, "wrong last sequence")) catch |_| {
+    state.settle_error("_INBOX.b.5", PubAckError.Api(400, 10071, "wrong last sequence")) catch |_| {
         fail[void]("settle API error")
     }
     assert_msg(take(state, 5) == PubAckOutcome.Failed(
-        PubAckError.Api(400, 10058, "wrong last sequence"),
+        PubAckError.Api(400, 10071, "wrong last sequence"),
     ), "API error is retained as a typed outcome",
     )
 
