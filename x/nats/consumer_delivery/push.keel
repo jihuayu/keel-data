@@ -10,7 +10,7 @@ import transport
 
 import std.bytes.{Bytes, ByteBuffer}
 import std.sync.{Mutex}
-import std.task.{monotonic_now_ns}
+import std.task.{is_canceled, monotonic_now_ns}
 import std.text.scan.{byte_at, byte_len, starts_with}
 
 const PUSH_POLL_NS: i64 = 20000000
@@ -252,6 +252,10 @@ impl PushSubscription {
                 return Err(control.failure orelse DeliveryError.Closed)
             }
             if control.closed { return Err(DeliveryError.Closed) }
+            if is_canceled() {
+                self.fail(DeliveryError.Canceled)
+                return Err(DeliveryError.Canceled)
+            }
             let now = monotonic_now_ns()
             let idle_deadline = push_idle_deadline(self)
             if idle_deadline > 0 && now >= idle_deadline {

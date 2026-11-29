@@ -90,7 +90,7 @@ fn test_metadata() -> void {
         basic.pending == 5 && basic.domain == None && basic.account_hash == None,
         "basic ACK metadata",
     )
-    require(basic.timestamp() == basic.timestamp_ns, "ACK timestamp helper")
+    require(basic.timestamp == basic.timestamp_ns, "ACK timestamp fields")
 
     let extended = parse_delivery_meta(
         "$JS.ACK.edge.ABC123.ORDERS.worker.4.43.8.1700000000000000001.4",
@@ -114,11 +114,21 @@ fn test_metadata() -> void {
         "extended ACK placeholders",
     )
 
+    let trailing = parse_delivery_meta(
+        "$JS.ACK.edge.ABC.ORDERS.worker.4.43.8.1700000000000000001.4.extra",
+    ) catch |error| {
+        require(false, "parse ACK trailing token: " ++ error_label(error))
+        return
+    }
+    require(trailing.stream == "ORDERS" && trailing.consumer == "worker" &&
+        trailing.num_delivered == 4 && trailing.pending == 4,
+        "extended ACK trailing token",
+    )
+
     let invalid = [
         "",
         "$JS.ACK",
         "$JS.ACK.S.C.1.2.3.4",
-        "$JS.ACK.S.C.1.2.3.4.5.6.7.8",
         "$JS.ACK.S.C.1.2.3.4.5.6",
         "$JS.ACK.S..1.2.3.4.5",
         "$JS.ACK.S.C.0.2.3.4.5",

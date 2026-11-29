@@ -10,7 +10,7 @@ import std.bytes.{Bytes, ByteBuffer}
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
 import std.sync.{CoMutex}
-import std.task.{monotonic_now_ns}
+import std.task.{is_canceled, monotonic_now_ns}
 import std.text.scan.{starts_with}
 
 const ACK_PENDING: i64 = 0
@@ -140,6 +140,7 @@ impl Delivery {
     }
 
     pub fn in_progress(mut self) -> Result[void, DeliveryError] {
+        if is_canceled() { return Err(DeliveryError.Canceled) }
         let reply = self.reply_subject orelse { return Err(DeliveryError.NoReplySubject) }
         let mut client = self.client orelse {
             return Err(DeliveryError.Unsupported("delivery has no connection"))
@@ -165,6 +166,7 @@ impl Delivery {
     fn terminal(mut self, block: ByteBuffer, reserved: i64, final_state: i64,
         confirm: bool,
     ) -> Result[void, DeliveryError] {
+        if is_canceled() { return Err(DeliveryError.Canceled) }
         let reply = self.reply_subject orelse { return Err(DeliveryError.NoReplySubject) }
         let mut client = self.client orelse {
             return Err(DeliveryError.Unsupported("delivery has no connection"))

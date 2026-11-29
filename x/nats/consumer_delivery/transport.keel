@@ -940,35 +940,45 @@ impl DeliveryClient {
             self.retire(sid)
             return ControlStatus.Indeterminate(DeliveryError.TimedOut)
         }
-        let response = self.receive_for(sid, deadline_ns)
-        self.retire(sid)
-        match response {
-            Ok(message) => {
-                let status = message.headers
-                let no_responders = match status {
-                    Some(block) => {
-                        let status_value = delivery_status(block) catch |_| { None }
-                        match status_value {
-                            Some(value) => value.code == 503,
-                            None => false,
-                        }
-                    },
-                    None => false,
-                }
-                message.destroy()
-                if no_responders { return ControlStatus.NotSent(DeliveryError.NoResponders) }
-                return ControlStatus.Sent
-            },
-            Err(DeliveryError.TimedOut) => {
+        while true {
+            let now = monotonic_now_ns()
+            if delivery_wait_expired(deadline_ns) {
+                self.retire(sid)
                 return ControlStatus.Indeterminate(DeliveryError.TimedOut)
-            },
-            Err(DeliveryError.Canceled) => {
-                return ControlStatus.Indeterminate(DeliveryError.Canceled)
-            },
-            Err(error) => {
-                return ControlStatus.Indeterminate(error)
-            },
+            }
+            let mut slice = now.saturating_add(DELIVERY_POLL_NS)
+            if deadline_ns > 0 && deadline_ns < slice { slice = deadline_ns }
+            let response = self.receive_for(sid, slice)
+            match response {
+                Ok(message) => {
+                    let status = message.headers
+                    let no_responders = match status {
+                        Some(block) => {
+                            let status_value = delivery_status(block) catch |_| { None }
+                            match status_value {
+                                Some(value) => value.code == 503,
+                                None => false,
+                            }
+                        },
+                        None => false,
+                    }
+                    message.destroy()
+                    self.retire(sid)
+                    if no_responders { return ControlStatus.NotSent(DeliveryError.NoResponders) }
+                    return ControlStatus.Sent
+                },
+                Err(DeliveryError.TimedOut) => { continue },
+                Err(DeliveryError.Canceled) => {
+                    self.retire(sid)
+                    return ControlStatus.Indeterminate(DeliveryError.Canceled)
+                },
+                Err(error) => {
+                    self.retire(sid)
+                    return ControlStatus.Indeterminate(error)
+                },
+            }
         }
+        self.retire(sid)
         return ControlStatus.Indeterminate(DeliveryError.Closed)
     }
 

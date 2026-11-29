@@ -14,16 +14,11 @@ pub struct DeliveryMeta {
     pub num_delivered: i64,
     pub stream_seq: i64,
     pub consumer_seq: i64,
+    pub timestamp: i64,
     pub timestamp_ns: i64,
     pub pending: i64,
     pub domain: Option[String],
     pub account_hash: Option[String],
-}
-
-impl DeliveryMeta {
-    pub fn timestamp(self) -> i64 {
-        return self.timestamp_ns
-    }
 }
 
 fn meta_token(value: String) -> bool {
@@ -58,23 +53,25 @@ fn meta_reject_empty(tokens: Vec[String]) -> bool {
     return false
 }
 
-// Parses both the six-field ACK subject and the domain/account extended form:
+// Parses both the v1 ACK subject and the domain/account extended v2 form:
 // $JS.ACK.<stream>.<consumer>.<delivered>.<sseq>.<cseq>.<timestamp>.<pending>
-// Extended subjects add domain and account hash immediately after ACK.
+// v2 subjects add domain and account hash after ACK and may carry extra
+// bounded trailing tokens after the pending count.
 pub fn parse_delivery_meta(subject: String) -> Result[DeliveryMeta, DeliveryError] {
     let tokens = split_vec(subject, ".")
     defer tokens.destroy()
     let count = tokens.len()
-    if count != 9 && count != 11 {
+    if count != 9 && count < 11 {
         return Err(DeliveryError.Invalid("invalid JetStream ACK subject token count"))
     }
     if meta_reject_empty(tokens) || tokens.iter_get(0) != "$JS" || tokens.iter_get(1) != "ACK" {
         return Err(DeliveryError.Invalid("invalid JetStream ACK subject prefix"))
     }
 
-    let numeric = count - 5
-    let stream_index = numeric - 2
-    let consumer_index = numeric - 1
+    let extended = count >= 11
+    let numeric = if extended { 6 } else { 4 }
+    let stream_index = if extended { 4 } else { 2 }
+    let consumer_index = if extended { 5 } else { 3 }
     let stream = tokens.iter_get(stream_index)
     let consumer = tokens.iter_get(consumer_index)
     if !meta_token(stream) || !meta_token(consumer) {
@@ -93,7 +90,7 @@ pub fn parse_delivery_meta(subject: String) -> Result[DeliveryMeta, DeliveryErro
 
     let mut domain: Option[String] = None
     let mut account_hash: Option[String] = None
-    if count == 11 {
+    if extended {
         if tokens.iter_get(2) != "_" {
             domain = meta_optional_token(tokens.iter_get(2))
             if domain == None {
@@ -114,6 +111,7 @@ pub fn parse_delivery_meta(subject: String) -> Result[DeliveryMeta, DeliveryErro
         num_delivered: num_delivered,
         stream_seq: stream_seq,
         consumer_seq: consumer_seq,
+        timestamp: timestamp_ns,
         timestamp_ns: timestamp_ns,
         pending: pending,
         domain: domain,

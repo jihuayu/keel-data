@@ -11,7 +11,7 @@ import transport
 import std.bytes.{Bytes, ByteBuffer}
 import std.fmt.{fmt_i64}
 import std.sync.{Mutex}
-import std.task.{monotonic_now_ns}
+import std.task.{is_canceled, monotonic_now_ns}
 import std.text.scan.{byte_at, byte_len, starts_with}
 
 const PULL_POLL_NS: i64 = 20000000
@@ -207,6 +207,10 @@ impl PullSubscription {
             let control = pull_control(self)
             if control.closed { return Err(DeliveryError.Closed) }
             if control.canceled { return Err(DeliveryError.Canceled) }
+            if is_canceled() {
+                self.cancel()
+                return Err(DeliveryError.Canceled)
+            }
             if control.terminal != None {
                 return Err(control.terminal orelse DeliveryError.Closed)
             }
