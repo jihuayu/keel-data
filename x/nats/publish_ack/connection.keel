@@ -161,7 +161,7 @@ impl JsConnection {
         if !backend_available() {
             return Err(PubAckError.Tls(TlsErr.BackendUnavailable))
         }
-        let mut stream = self.plain orelse { return Err(PubAckError.Closed) }
+        let stream = self.plain orelse { return Err(PubAckError.Closed) }
         let info_line = js_read_info_line(stream, client_config.deadline_ns) catch |error| {
             return Err(error)
         }
@@ -179,7 +179,6 @@ impl JsConnection {
             return Err(PubAckError.Protocol("NATS server did not advertise TLS"))
         }
         let tls = TlsStream.connect(stream, client_config) catch |error| {
-            stream.close()
             if error == TlsErr.OutOfMemory { return Err(PubAckError.OutOfMemory) }
             return Err(PubAckError.Tls(error))
         }
@@ -365,10 +364,14 @@ impl JsConnection {
         (has_reply && !js_subject(byte_slice(line, reply_field.first, reply_field.last))) {
             return Err(PubAckError.Protocol("invalid NATS message metadata"))
         }
-        let headers: Option[ByteBuffer] = if hmsg { Some(try self.bytes(
-            head_size,
-            deadline_ns,
-        )) } else { None }
+        let headers: Option[ByteBuffer] = if hmsg {
+            Some(self.bytes(head_size, deadline_ns) catch |error| {
+                self.release(false)
+                return Err(if error == PubAckError.TimedOut { PubAckError.Closed } else { error })
+            })
+        } else {
+            None
+        }
         let payload = self.bytes(total - head_size, deadline_ns) catch |error| {
             if let Some(bytes) = headers { bytes.destroy() }
             self.release(false)
