@@ -434,11 +434,16 @@ impl Call {
         let result = self.transport.send_data(encoded, false)
         self.transport.set_io_deadline(0)
         result catch |error| {
-            let mapped = grpc_http2_error(error)
-            if match mapped { GrpcError.DeadlineExceeded => true, _ => false } {
-                self.finish_local(StatusCode.DeadlineExceeded, "deadline exceeded", true)
+            match error {
+                Http2Error.Timeout => {
+                    self.finish_local(StatusCode.DeadlineExceeded, "deadline exceeded", true)
+                },
+                Http2Error.RecvBackpressure => {
+                    self.finish_local(StatusCode.Cancelled, "receive event queue full", false)
+                },
+                _ => {},
             }
-            return Err(mapped)
+            return Err(grpc_http2_error(error))
         }
         return Ok(void)
     }
@@ -759,12 +764,19 @@ impl ServerCall {
         let result = self.transport.send_data(encoded, false)
         self.transport.set_io_deadline(0)
         result catch |error| {
-            let mapped = grpc_http2_error(error)
-            if match mapped { GrpcError.DeadlineExceeded => true, _ => false } {
-                self.status = StatusCode.DeadlineExceeded
-                self.message = "deadline exceeded"
+            match error {
+                Http2Error.Timeout => {
+                    self.status = StatusCode.DeadlineExceeded
+                    self.message = "deadline exceeded"
+                },
+                Http2Error.RecvBackpressure => {
+                    self.reset_seen = true
+                    self.status = StatusCode.Cancelled
+                    self.message = "receive event queue full"
+                },
+                _ => {},
             }
-            return Err(mapped)
+            return Err(grpc_http2_error(error))
         }
         return Ok(void)
     }

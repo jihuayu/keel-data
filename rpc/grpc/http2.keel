@@ -8,6 +8,7 @@ import metadata.{Metadata}
 import std.bytes.{ByteBuffer, Bytes}
 import std.collections.{Vec}
 import std.net.{TcpListener, TcpStream}
+import std.task.{monotonic_now_ns}
 
 extern "c" fn keel_default_reactor() -> i64
 extern "c" fn keel_cancel_current() -> i64
@@ -620,9 +621,33 @@ impl Http2Transport {
         return Ok(void)
     }
 
-    fn queue_event(self, event: Http2Event) -> Result[void, Http2Error] {
-        if self.pending.len() >= self.config.max_pending_events {
+    fn discard_pending(self) -> void {
+        let mut pending = self.pending
+        while pending.len() > 0 {
+            let event = pending.pop() orelse { break }
             http2_event_destroy(event)
+        }
+    }
+
+    fn queue_event(mut self, event: Http2Event) -> Result[void, Http2Error] {
+        if self.pending.len() >= self.config.max_pending_events {
+            // The peer may already have a partial gRPC message. End the
+            // stream before discarding data or allowing another send.
+            if self.reset_seen {
+                http2_event_destroy(event)
+                return Err(Http2Error.StreamReset)
+            }
+            self.reset_seen = true
+            self.reset_code = http2_cancel
+            let deadline = self.io_deadline_ns
+            let reset_deadline = monotonic_now_ns().saturating_add(50000000)
+            if deadline <= 0 || reset_deadline < deadline {
+                self.io_deadline_ns = reset_deadline
+            }
+            self.send_reset(http2_cancel) catch |_| {}
+            self.io_deadline_ns = deadline
+            http2_event_destroy(event)
+            self.discard_pending()
             return Err(Http2Error.RecvBackpressure)
         }
         self.pending.push(event)
@@ -686,6 +711,7 @@ impl Http2Transport {
     }
 
     pub fn grant_stream_window(mut self, increment: i64) -> Result[void, Http2Error] {
+        if self.closed || self.reset_seen { return Err(Http2Error.StreamReset) }
         if increment <= 0 || increment > 2147483647 ||
         self.recv_stream_window > 2147483647 - increment {
             return Err(Http2Error.Protocol)
@@ -845,6 +871,7 @@ impl Http2Transport {
                 let event = self.pending.remove(0) orelse { continue }
                 return Ok(event)
             }
+            if self.reset_seen { return Err(Http2Error.StreamReset) }
             let maybe = try self.recv_one()
             if let Some(event) = maybe { return Ok(event) }
         }
@@ -857,16 +884,13 @@ impl Http2Transport {
 
     pub fn close(mut self) -> void {
         self.closed = true
+        self.discard_pending()
         let mut stream = self.stream
-        let mut pending = self.pending
+        let pending = self.pending
         let hpack = self.hpack
         let frame_bytes = self.frame_bytes
         let header_block = self.header_block
         stream.close()
-        while pending.len() > 0 {
-            let event = pending.pop() orelse { break }
-            http2_event_destroy(event)
-        }
         pending.destroy()
         hpack.destroy()
         frame_bytes.destroy()

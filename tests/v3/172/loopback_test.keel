@@ -14,7 +14,7 @@ import protobuf.{ProtoError, ProtoString}
 import rpc.grpc.{
     Client, ClientConfig, GrpcError, Metadata, MetadataError, Server, ServerCall, StatusCode,
     Http2Config, Http2Error, Http2Event, Http2Transport, binary_metadata, metadata, status_name,
-    hpack_encode, http2_continuation_frame, http2_end_headers, http2_end_stream,
+    hpack_encode, http2_cancel, http2_continuation_frame, http2_end_headers, http2_end_stream,
     http2_headers_frame, http2_settings_frame,
 }
 
@@ -736,6 +736,93 @@ fn test_receive_timeout_preserves_fragments() -> void {
     require(tasks.join(monotonic_now_ns() + 2000000000), "fragmented peer joined")
 }
 
+fn serve_full_receive_queue(mut listener: TcpListener) -> void {
+    defer listener.close()
+    let mut config = Http2Config.create()
+    config.initial_stream_window = 3
+    config.auto_stream_window = false
+    let mut transport = Http2Transport.accept(listener, config) catch |_| {
+        require(false, "queue overflow peer accept")
+        return
+    }
+    defer transport.close()
+    transport.set_io_deadline(monotonic_now_ns() + 5000000000)
+    match transport.recv_event() {
+        Ok(Http2Event.Headers(headers, _)) => headers.destroy(),
+        _ => require(false, "queue overflow request HEADERS"),
+    }
+    match transport.recv_event() {
+        Ok(Http2Event.Data(data, end_stream)) => {
+            require(data.len() == 3 && !end_stream, "peer received only a partial gRPC prefix")
+            data.destroy()
+        },
+        _ => require(false, "queue overflow request DATA"),
+    }
+
+    let headers = Vec[Metadata].create()
+    defer headers.destroy()
+    headers.push(Metadata { name: ":status", value: "200" })
+    headers.push(Metadata { name: "content-type", value: "application/grpc" })
+    transport.send_headers(headers, false) catch |_| {
+        require(false, "queue overflow response HEADERS")
+    }
+    let chunk = Bytes.owned_from_str("x") catch |_| {
+        require(false, "queue overflow response chunk")
+        return
+    }
+    defer chunk.destroy()
+    for _ in 0..64 {
+        transport.send_data(chunk, false) catch |_| {
+            require(false, "queue overflow response DATA")
+        }
+    }
+    match transport.recv_event() {
+        Ok(Http2Event.Reset(code)) => require(code == http2_cancel, "queue overflow reset code"),
+        _ => require(false, "peer must receive RST_STREAM after queue overflow"),
+    }
+}
+
+fn test_send_queue_overflow_resets_call() -> void {
+    let listener = TcpListener.bind("127.0.0.1", 0) catch |_| {
+        require(false, "queue overflow listen")
+        return
+    }
+    let port = listener.port
+    let tasks = TaskMgr.isolated(1, 1)
+    defer tasks.destroy()
+    tasks.spawn(move || { serve_full_receive_queue(listener) }) catch |_| {
+        require(false, "queue overflow spawn")
+    }
+    let client = Client.connect("127.0.0.1", port) catch |_| {
+        require(false, "queue overflow client")
+        return
+    }
+    let mut call = client.start_call(BIDI_STREAM, 5000000000, Vec[Metadata].create()) catch |_| {
+        require(false, "queue overflow call")
+        return
+    }
+    defer call.close()
+    let request = Bytes.owned_from_str("request") catch |_| {
+        require(false, "queue overflow request")
+        return
+    }
+    defer request.destroy()
+    match call.send(request) {
+        Err(GrpcError.Http2(Http2Error.RecvBackpressure)) => {},
+        _ => require(false, "full queue must fail the blocked send"),
+    }
+    require(call.is_finished(), "queue overflow must end the call")
+    match call.send(request) {
+        Err(GrpcError.Closed) => {},
+        _ => require(false, "retry must fail without sending another prefix"),
+    }
+    match call.recv() {
+        Err(GrpcError.Cancelled) => {},
+        _ => require(false, "queue overflow receive must report cancellation"),
+    }
+    require(tasks.join(monotonic_now_ns() + 2000000000), "queue overflow peer joined")
+}
+
 fn serve_missing_status(mut listener: TcpListener) -> void {
     let mut transport = Http2Transport.accept(listener, Http2Config.create()) catch |_| {
         listener.close()
@@ -902,6 +989,7 @@ fn main() -> i64 {
     require(tasks.join(monotonic_now_ns() + 10000000000), "server joined")
     test_missing_status_replay()
     test_receive_timeout_preserves_fragments()
+    test_send_queue_overflow_resets_call()
     test_connect_deadline()
     test_accept_handshake_cleanup()
     println("DWU 172 gRPC loopback PASS (unary, 3 streaming shapes, deadline, cancel, backpressure, terminal)")
