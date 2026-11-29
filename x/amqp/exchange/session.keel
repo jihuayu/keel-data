@@ -6,7 +6,7 @@ import arguments
 import fields
 import wire
 import std.bytes.{ByteBuffer}
-import std.mem.{UnsafeCell}
+import std.mem.{ArenaMgr, ArenaRef}
 import std.task.{TaskMgr, TaskScope, is_canceled, monotonic_now_ns}
 import std.tls.{TlsErr}
 import x.amqp.tls.{AmqpTlsConfig, AmqpTlsError, AmqpTlsFrame, AmqpTlsSession}
@@ -58,11 +58,12 @@ impl[T] ExchangeSlot[T] {
     fn destroy(self) -> void { self.storage.destroy() }
 }
 
-// Keep mutable state at a stable address so an operation closure cannot copy
-// the session and leave the caller's channel state stale.
+// Keep mutable state in an arena owned by the session so it has a stable
+// address and a generation-checked liveness token. Copies share the session;
+// destroying it invalidates all of them.
 pub struct ExchangeSession {
-    state: ByteBuffer,
-    destroyed: UnsafeCell[bool],
+    state: ArenaRef[ExchangeSessionState],
+    arena: ArenaMgr,
     operation_timeout_ms: i64,
 }
 
@@ -78,33 +79,43 @@ impl ExchangeSession {
         if timeout_ms < 1 || timeout_ms > 2147483647 {
             return Err(AmqpTlsError.Invalid("invalid AMQP exchange operation timeout"))
         }
-        let state = try exchange_buffer(sizeof[ExchangeSessionState]())
+        let arena = ArenaMgr.try_create(4096) orelse {
+            return Err(AmqpTlsError.OutOfMemory)
+        }
+        let state = ArenaRef[ExchangeSessionState].try_alloc(arena) orelse {
+            arena.destroy()
+            return Err(AmqpTlsError.OutOfMemory)
+        }
         let tls = AmqpTlsSession.connect(url, config) catch |e| {
-            state.destroy()
+            arena.destroy()
             return Err(e)
         }
         exchange_state_store(state, ExchangeSessionState { tls: tls, channel: None })
         return Ok(ExchangeSession {
-            state: state, destroyed: UnsafeCell[bool].create(false), operation_timeout_ms: timeout_ms,
+            state: state, arena: arena, operation_timeout_ms: timeout_ms,
         })
     }
 
     pub fn is_open(self) -> bool {
+        if !self.state.is_valid() { return false }
         let state = exchange_state_load(self.state)
         return state.tls.is_open()
     }
 
     pub fn channel_id(self) -> Option[u16] {
+        if !self.state.is_valid() { return None }
         let state = exchange_state_load(self.state)
         return state.channel
     }
 
     pub fn heartbeat_secs(self) -> u16 {
+        if !self.state.is_valid() { return 0 }
         let state = exchange_state_load(self.state)
         return state.tls.heartbeat_secs()
     }
 
     pub fn channel_open(self, channel: u16) -> Result[void, AmqpTlsError] {
+        if !self.state.is_valid() { return Err(AmqpTlsError.Closed) }
         let slot = self.state
         return exchange_operation(self.operation_timeout_ms, || {
             let mut state = exchange_state_load(slot)
@@ -114,6 +125,7 @@ impl ExchangeSession {
     }
 
     pub fn channel_close(self) -> Result[void, AmqpTlsError] {
+        if !self.state.is_valid() { return Err(AmqpTlsError.Closed) }
         let slot = self.state
         return exchange_operation(self.operation_timeout_ms, || {
             let mut state = exchange_state_load(slot)
@@ -123,6 +135,7 @@ impl ExchangeSession {
     }
 
     pub fn close(self) -> Result[void, AmqpTlsError] {
+        if !self.state.is_valid() { return Err(AmqpTlsError.Closed) }
         let slot = self.state
         return exchange_operation(self.operation_timeout_ms, || {
             let mut state = exchange_state_load(slot)
@@ -132,15 +145,15 @@ impl ExchangeSession {
     }
 
     pub fn destroy(self) -> void {
-        if self.destroyed.get() { return }
-        self.destroyed.set(true)
+        if !self.state.is_valid() { return }
         let mut state = exchange_state_load(self.state)
         state.destroy()
-        self.state.destroy()
+        self.arena.destroy()
     }
 
     // Send at the negotiated interval when the connection is idle.
     pub fn heartbeat(self) -> Result[void, AmqpTlsError] {
+        if !self.state.is_valid() { return Err(AmqpTlsError.Closed) }
         let slot = self.state
         return exchange_operation(self.operation_timeout_ms, || {
             let mut state = exchange_state_load(slot)
@@ -175,6 +188,7 @@ impl ExchangeSession {
     // For nowait methods, success means the frame was sent. A broker error
     // from that request can surface at the next reply, including channel_close.
     fn rpc(self, request: ExchangeRequest) -> Result[void, AmqpTlsError] {
+        if !self.state.is_valid() { return Err(AmqpTlsError.Closed) }
         let slot = self.state
         return exchange_operation(self.operation_timeout_ms, || {
             let mut state = exchange_state_load(slot)
@@ -339,14 +353,12 @@ impl ExchangeSessionState {
     }
 }
 
-fn exchange_state_load(slot: ByteBuffer) -> ExchangeSessionState {
-    let address = unsafe { slot.as_mut_ptr() as *mut ExchangeSessionState }
-    return unsafe { *address }
+fn exchange_state_load(slot: ArenaRef[ExchangeSessionState]) -> ExchangeSessionState {
+    return unsafe { ptr_load[ExchangeSessionState](slot.address() as i64, 0) }
 }
 
-fn exchange_state_store(slot: ByteBuffer, state: ExchangeSessionState) -> void {
-    let address = unsafe { slot.as_mut_ptr() as *mut ExchangeSessionState }
-    unsafe { *address = state }
+fn exchange_state_store(slot: ArenaRef[ExchangeSessionState], state: ExchangeSessionState) -> void {
+    unsafe { ptr_store[ExchangeSessionState](slot.address() as i64, 0, state) }
 }
 
 fn exchange_caller_deadline_ns() -> i64 {

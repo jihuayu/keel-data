@@ -3,6 +3,7 @@
 import std.bytes.{ByteBuffer, Bytes}
 import std.encoding.{hex_decode}
 import std.fmt.{fmt_i64}
+import std.mem.{ArenaMgr}
 import std.net.{TcpListener}
 import std.sync.{Channel}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns, with_cancel_shield}
@@ -496,6 +497,18 @@ fn exercise_double_destroy(mgr: TaskMgr, ready: Channel) -> void {
     assert_msg(broker.join() == 0, "broker observed the first destroy")
 }
 
+fn exercise_double_destroy_across_scope(mgr: TaskMgr, ready: Channel) -> void {
+    let broker = launch(mgr, ready, DESTROY_SESSION)
+    defer broker.destroy()
+    let scope = ArenaMgr.create(65536)
+    let session = with (mem: scope) { dial(ready) }
+    let alias = session
+    session.destroy()
+    scope.destroy()
+    alias.destroy()
+    assert_msg(broker.join() == 0, "broker observed destroy across memory scopes")
+}
+
 fn exercise_caller_deadline(mgr: TaskMgr, ready: Channel, broker_mode: i64, client_mode: i64) -> void {
     let broker = launch(mgr, ready, broker_mode)
     defer broker.destroy()
@@ -558,6 +571,7 @@ fn main() -> i64 {
     exercise_stall_without_task(mgr, ready, STALL_DECLARE)
     exercise_stall_without_task(mgr, ready, STALL_CLOSE)
     exercise_double_destroy(mgr, ready)
+    exercise_double_destroy_across_scope(mgr, ready)
     exercise_caller_deadline(mgr, ready, STALL_DECLARE, DEADLINE_CLIENT_DECLARE)
     exercise_caller_deadline(mgr, ready, STALL_CLOSE, DEADLINE_CLIENT_CLOSE)
     exercise_caller_cancel(mgr, ready)
