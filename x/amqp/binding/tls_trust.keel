@@ -83,7 +83,7 @@ impl BindingTlsTrust {
     }
 }
 
-fn binding_ca_capture(program: String, args: Vec[String], limit: i64, deadline_ns: i64) -> Result[ByteBuffer, AmqpTlsError] {
+fn binding_ca_capture(program: String, args: Vec[String], limit: i64, deadline_ns: i64, skip_rejected_cert: bool) -> Result[ByteBuffer, AmqpTlsError] {
     let remaining = deadline_ns - monotonic_now_ns()
     if remaining <= 0 { return Err(AmqpTlsError.Tls(TlsErr.TimedOut)) }
     let output = run_process(program, args, limit + 1, remaining) catch |e| {
@@ -101,6 +101,11 @@ fn binding_ca_capture(program: String, args: Vec[String], limit: i64, deadline_n
     errdefer stdout.destroy()
     if output.timed_out || monotonic_now_ns() >= deadline_ns {
         return Err(AmqpTlsError.Tls(TlsErr.TimedOut))
+    }
+    // openssl x509 exits with status 1 when it cannot load a certificate.
+    if skip_rejected_cert && !output.signaled && output.exit_code == 1 {
+        stdout.clear()
+        return Ok(stdout)
     }
     // Stderr shares the capture budget and can consume the overflow byte.
     if output.signaled || output.exit_code != 0 || !stderr.is_empty() || stdout.len() > limit {
@@ -122,7 +127,7 @@ fn binding_ca_file(path: String, optional: bool, limit: i64, deadline_ns: i64) -
     args.push(fmt_i64(limit + 1))
     // Prefix relative paths so head treats even a path named '-' as a file.
     args.push(if byte_at(path, 0) == 47 { path } else { "./" ++ path })
-    return binding_ca_capture(if optional { "/bin/sh" } else { "/usr/bin/head" }, args, limit, deadline_ns)
+    return binding_ca_capture(if optional { "/bin/sh" } else { "/usr/bin/head" }, args, limit, deadline_ns, false)
 }
 
 @cfg(target_os: "linux")
@@ -144,7 +149,7 @@ fn binding_openssl(deadline_ns: i64) -> Result[String, AmqpTlsError] {
     defer args.destroy()
     args.push("-c")
     args.push("if [ -x /usr/bin/openssl ]; then printf '%s' /usr/bin/openssl; fi")
-    let path = try binding_ca_capture("/bin/sh", args, 4096, deadline_ns)
+    let path = try binding_ca_capture("/bin/sh", args, 4096, deadline_ns, false)
     defer path.destroy()
     return Ok(path.to_str() catch |e| { return Err(binding_bytes_error(e)) })
 }
@@ -159,7 +164,7 @@ fn binding_openssl(deadline_ns: i64) -> Result[String, AmqpTlsError] {
         "    if [ -x \"$prefix/bin/openssl\" ]; then printf '%s' \"$prefix/bin/openssl\"; exit; fi\n" ++
         "done\n" ++
         "printf '%s' /usr/bin/openssl")
-    let path = try binding_ca_capture("/bin/sh", args, 4096, deadline_ns)
+    let path = try binding_ca_capture("/bin/sh", args, 4096, deadline_ns, false)
     defer path.destroy()
     return Ok(path.to_str() catch |e| { return Err(binding_bytes_error(e)) })
 }
@@ -179,7 +184,7 @@ fn binding_linux_ca_bundle(file: Option[String], deadline_ns: i64) -> Result[Byt
         "done")
     args.push("amqp-system-ca")
     args.push(fmt_i64(BINDING_CA_MAX_BYTES + 1))
-    return binding_ca_capture("/bin/sh", args, BINDING_CA_MAX_BYTES, deadline_ns)
+    return binding_ca_capture("/bin/sh", args, BINDING_CA_MAX_BYTES, deadline_ns, false)
 }
 
 fn binding_openssl_dir(openssl: String, deadline_ns: i64) -> Result[String, AmqpTlsError] {
@@ -187,7 +192,7 @@ fn binding_openssl_dir(openssl: String, deadline_ns: i64) -> Result[String, Amqp
     defer args.destroy()
     args.push("version")
     args.push("-d")
-    let data = try binding_ca_capture(openssl, args, 4096, deadline_ns)
+    let data = try binding_ca_capture(openssl, args, 4096, deadline_ns, false)
     defer data.destroy()
     let line = data.to_str() catch |e| { return Err(binding_bytes_error(e)) }
     let prefix = "OPENSSLDIR: \""
@@ -239,7 +244,7 @@ fn binding_default_ca_dir(bundle: ByteBuffer, openssl: String, dirs: String, dea
         "done")
     args.push("amqp-ca-dir")
     args.push(dirs)
-    let paths = try binding_ca_capture("/bin/sh", args, BINDING_CA_PATH_LIST_MAX_BYTES, deadline_ns)
+    let paths = try binding_ca_capture("/bin/sh", args, BINDING_CA_PATH_LIST_MAX_BYTES, deadline_ns, false)
     defer paths.destroy()
     let mut start = 0
     while start < paths.len() {
@@ -264,8 +269,10 @@ fn binding_default_ca_cert(bundle: ByteBuffer, openssl: String, path: String, de
     args.push("-subject_hash")
     args.push("-trustout")
     let hash_line_size = 9
-    let data = try binding_ca_capture(openssl, args, BINDING_CA_MAX_BYTES - bundle.len() + hash_line_size, deadline_ns)
+    // An entry OpenSSL rejects might never be queried during verification.
+    let data = try binding_ca_capture(openssl, args, BINDING_CA_MAX_BYTES - bundle.len() + hash_line_size, deadline_ns, true)
     defer data.destroy()
+    if data.is_empty() { return Ok(void) }
     let hash_line = data.slice_owned(0, hash_line_size) catch |e| { return Err(binding_bytes_error(e)) }
     defer hash_line.destroy()
     let prefix = hash_line.to_str() catch |e| { return Err(binding_bytes_error(e)) }
