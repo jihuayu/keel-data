@@ -23,6 +23,7 @@ struct ConfirmWrite {
 pub struct AmqpConfirmChannel {
     session: AmqpTlsSession,
     channel: u16,
+    active: bool,
     tracker: ConfirmTracker,
     returning: Option[PendingReturn],
     reader: TaskMgr,
@@ -40,7 +41,7 @@ impl AmqpConfirmChannel {
         }
         let tracker = ConfirmTracker.create(max_inflight) catch |e| { session.destroy(); return Err(e) }
         let mut publisher = AmqpConfirmChannel {
-            session: session, channel: channel, tracker: tracker, returning: None,
+            session: session, channel: channel, active: true, tracker: tracker, returning: None,
             reader: TaskMgr.isolated(1, 0),
         }
         publisher.select(nowait, deadline_ns) catch |e| { publisher.destroy(); return Err(e) }
@@ -50,6 +51,7 @@ impl AmqpConfirmChannel {
     pub fn next_publish_seqno(self) -> u64 { return self.tracker.next_publish_seqno() }
     pub fn inflight(self) -> i64 { return self.tracker.inflight() }
     pub fn is_open(self) -> bool { return self.tracker.failure == None }
+    pub fn is_active(self) -> bool { return self.active }
 
     fn send(mut self, kind: i64, channel: u16, payload: ByteBuffer, deadline_ns: i64) -> Result[void, ConfirmError] {
         try check_confirm_deadline(deadline_ns)
@@ -131,6 +133,8 @@ impl AmqpConfirmChannel {
     pub fn publish(mut self, exchange: String, routing_key: String, body: ByteBuffer, content_type: String,
         mandatory: bool,
     ) -> Result[u64, ConfirmError] {
+        if let Some(error) = self.tracker.failure { return Err(error) }
+        if !self.active { return Err(ConfirmError.ChannelPaused) }
         try self.tracker.check_capacity()
         let method = try confirm_buffer(32)
         defer method.destroy()
@@ -246,6 +250,7 @@ impl AmqpConfirmChannel {
     fn dispatch(mut self, frame: AmqpTlsFrame, deadline_ns: i64) -> Result[void, ConfirmError] {
         if frame.kind == 8 { return self.send(8, 0, frame.payload, deadline_ns) }
         if frame.channel != self.channel { return Err(ConfirmError.Protocol("unexpected AMQP channel")) }
+        if frame.is_method(20, 20) { return self.channel_flow(frame, deadline_ns) }
         if frame.is_method(20, 40) {
             let error = try confirm_broker_close(frame)
             let reply = try confirm_buffer(4)
@@ -280,6 +285,20 @@ impl AmqpConfirmChannel {
             return Err(ConfirmError.Protocol("invalid AMQP publisher confirmation flags"))
         }
         self.tracker.settle(tag, (flags & 1) != 0, ack)
+        return Ok(void)
+    }
+
+    fn channel_flow(mut self, frame: AmqpTlsFrame, deadline_ns: i64) -> Result[void, ConfirmError] {
+        let mut fields = ConfirmFields { data: frame.payload, pos: 4 }
+        let enabled = try fields.number(1)
+        try fields.done()
+        if enabled > 1 { return Err(ConfirmError.Protocol("invalid Channel.Flow flag")) }
+        let reply = try confirm_buffer(4)
+        defer reply.destroy()
+        try confirm_method(reply, 20, 21)
+        try confirm_write(reply, enabled, 1)
+        try self.send(1, self.channel, reply, deadline_ns)
+        self.active = enabled == 1
         return Ok(void)
     }
 

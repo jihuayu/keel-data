@@ -14,6 +14,7 @@ pub enum ConfirmError {
     OutOfMemory,
     WindowFull,
     ResultsFull,
+    ChannelPaused,
     UnknownSequence,
     SequenceExhausted,
     TimedOut,

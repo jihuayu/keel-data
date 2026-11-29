@@ -21,9 +21,15 @@ const RESET: i64 = 6
 const BAD_RETURN: i64 = 7
 const CONNECTION_CLOSE: i64 = 8
 const OWNED_RETURN: i64 = 9
+const FLOW: i64 = 10
 const HEARTBEAT: String = "08000000000000ce"
 const ACK_ONE: String = "0100070000000d003c0050000000000000000100ce"
+const ACK_TWO: String = "0100070000000d003c0050000000000000000200ce"
 const RETURN: String = "01000700000014003c00320138084e4f5f524f55544500036b6579ce"
+const FLOW_OFF: String = "010007000000050014001400ce"
+const FLOW_ON: String = "010007000000050014001401ce"
+const FLOW_OK_OFF: String = "010007000000050014001500ce"
+const FLOW_OK_ON: String = "010007000000050014001501ce"
 
 fn fail[T](message: String) -> T {
     assert_msg(false, message)
@@ -185,6 +191,17 @@ fn broker_owned_return(stream: TlsStream) -> void {
     broker_close(stream)
 }
 
+fn broker_flow(stream: TlsStream) -> void {
+    expect_publish(stream)
+    send_hex(stream, FLOW_OFF)
+    expect_bytes(stream, FLOW_OK_OFF, "Channel.Flow-Ok pauses the channel")
+    send_hex(stream, ACK_ONE ++ FLOW_ON)
+    expect_bytes(stream, FLOW_OK_ON, "Channel.Flow-Ok resumes the channel")
+    expect_publish(stream)
+    send_hex(stream, ACK_TWO)
+    broker_close(stream)
+}
+
 fn keel_vthread_entry(mode: i64, arg: i64) -> void {
     let ready = Channel.from_task_arg(arg) orelse { return fail[void]("borrow broker port channel") }
     let mut listener = TcpListener.bind("127.0.0.1", 0) catch |_| { return fail[void]("bind local broker") }
@@ -214,6 +231,8 @@ fn keel_vthread_entry(mode: i64, arg: i64) -> void {
         broker_close(stream)
     } else if mode == OWNED_RETURN {
         broker_owned_return(stream)
+    } else if mode == FLOW {
+        broker_flow(stream)
     } else { broker_fault(stream, mode) }
 }
 
@@ -359,6 +378,33 @@ fn test_owned_return(mgr: TaskMgr, ready: Channel) -> void {
     assert_msg(scope.join() == 0, "broker completed owned-return exchange")
 }
 
+fn test_flow(mgr: TaskMgr, ready: Channel) -> void {
+    let scope = launch(mgr, ready, FLOW)
+    defer scope.destroy()
+    let mut channel = open_channel(ready, 2, false)
+    defer channel.destroy()
+    let body = from_hex("78")
+    defer body.destroy()
+    let first = sequence(channel.publish("", "key", body, "", false))
+
+    // Wait-for-seqno processes Channel.Flow before the settlement arrives.
+    let ack = confirmation(channel.wait_for_seqno(first, deadline()))
+    assert_msg(ack.outcome == ConfirmOutcome.Ack, "settlement is processed while paused")
+    assert_msg(!channel.is_active(), "broker paused the confirms channel")
+    assert_msg(channel.publish("", "key", body, "", false) == Err(ConfirmError.ChannelPaused),
+        "paused channel rejects new publishes")
+    assert_msg(channel.next_publish_seqno() == 2 && channel.inflight() == 0,
+        "paused publish makes no sequence changes")
+
+    channel.poll(deadline()) catch |_| { return fail[void]("poll Channel.Flow active") }
+    assert_msg(channel.is_active(), "broker resumed the confirms channel")
+    let second = sequence(channel.publish("", "key", body, "", false))
+    let resumed = confirmation(channel.wait_for_seqno(second, deadline()))
+    assert_msg(resumed.outcome == ConfirmOutcome.Ack, "publish succeeds after Channel.Flow resumes")
+    channel.close() catch |_| { return fail[void]("close flow connection") }
+    assert_msg(scope.join() == 0, "broker completed Channel.Flow exchange")
+}
+
 fn test_failure(mgr: TaskMgr, ready: Channel, mode: i64, expected: ConfirmError) -> void {
     let scope = launch(mgr, ready, mode)
     defer scope.destroy()
@@ -392,6 +438,7 @@ fn main() -> void {
     test_ack(mgr, ready)
     test_batch(mgr, ready)
     test_owned_return(mgr, ready)
+    test_flow(mgr, ready)
     test_timeout(mgr, ready)
     test_failure(mgr, ready, CHANNEL_CLOSE, ConfirmError.Transport(AmqpTlsError.Broker(7, 404, "NOT_FOUND", 60, 40)))
     test_failure(mgr, ready, CONNECTION_CLOSE, ConfirmError.Transport(AmqpTlsError.Broker(0, 320, "SHUTDOWN", 0, 0)))
