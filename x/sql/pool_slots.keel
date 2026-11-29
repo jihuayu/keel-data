@@ -106,6 +106,15 @@ impl[C, E] SqlPoolState[C, E] {
         let _ = self.slots.set(index, slot)
     }
 
+    // Only the exclusive checkout can change the exchange state.
+    fn set_wire(self, index: i64, in_flight_wire: bool) -> void {
+        self.lock()
+        defer self.unlock()
+        let mut slot = self.slots.index_get(index)
+        slot.in_flight_wire = in_flight_wire
+        let _updated = self.slots.set(index, slot)
+    }
+
     fn finish(self, index: i64, slot: PoolSlot[C], mut reason: SqlRecycleReason) -> void {
         let conn = slot.conn orelse {
             assert_msg(false, "reserved connection missing")
@@ -113,7 +122,9 @@ impl[C, E] SqlPoolState[C, E] {
         }
         let ops = self.manager
         if reason == SqlRecycleReason.Returned {
-            if monotonic_now_ns() >= slot.expires_at_ns {
+            if slot.in_flight_wire {
+                reason = SqlRecycleReason.WireTainted
+            } else if monotonic_now_ns() >= slot.expires_at_ns {
                 reason = SqlRecycleReason.Lifetime
             } else if ops.is_broken(ops.context, conn) {
                 reason = SqlRecycleReason.Broken
