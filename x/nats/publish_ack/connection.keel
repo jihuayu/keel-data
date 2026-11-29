@@ -148,6 +148,7 @@ pub struct JsConnection {
     inbox_prefix: String,
     next_inbox: i64,
     reader: TaskMgr,
+    write_progress: i64,
     closed: bool,
 }
 
@@ -206,7 +207,7 @@ impl JsConnection {
             plain: Some(stream), tls: None, chunk: None, line_buf: None, frame: None, offset: 0,
             max_message_bytes: config.max_message_bytes,
             server_max_payload: 1048576, headers: false, sid: 1,
-            inbox_prefix: "", next_inbox: 1, reader: reader, closed: false,
+            inbox_prefix: "", next_inbox: 1, reader: reader, write_progress: 0, closed: false,
         }
         if let Some(client_config) = tls_config {
             connection.upgrade_tls(client_config) catch |error| {
@@ -319,6 +320,7 @@ impl JsConnection {
 
     pub fn is_open(self) -> bool { return !self.closed && (self.plain != None || self.tls != None) }
     pub fn inbox_prefix(self) -> String { return self.inbox_prefix }
+    pub fn write_progress(self) -> i64 { return self.write_progress }
 
     pub fn next_inbox_subject(mut self) -> Result[String, PubAckError] {
         if self.next_inbox == 9223372036854775807 {
@@ -356,6 +358,7 @@ impl JsConnection {
     pub fn write_publish(mut self, subject: String, reply: String,
         payload: ByteBuffer, options: PublishOptions, deadline_ns: i64,
     ) -> Result[void, PubAckError] {
+        self.write_progress = 0
         if options.is_empty() {
             let command = "PUB " ++ subject ++ " " ++ reply ++ " " ++ fmt_i64(payload.len()) ++ "\r\n"
             try self.send_text_until(command, deadline_ns)
@@ -643,6 +646,7 @@ impl JsConnection {
             let count = self.send_part_until(part, deadline_ns) catch |error| { return Err(error) }
             if count <= 0 { return Err(PubAckError.Closed) }
             sent += count
+            self.write_progress += count
         }
         return Ok(void)
     }

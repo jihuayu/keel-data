@@ -103,6 +103,26 @@ impl PubAckTracker {
         return Ok(seq)
     }
 
+    // Drop a reservation whose publish emitted no bytes. The connection stays
+    // usable and every other pending publish keeps its correlation state.
+    pub fn release(mut self, seq: i64, inbox: String) -> Result[void, PubAckError] {
+        if let Some(error) = self.failure { return Err(error) }
+        let index = self.index_of_seq(seq) orelse {
+            return Err(PubAckError.UnknownSequence(seq))
+        }
+        let entry = self.entries.iter_get(index)
+        if entry.inbox != inbox {
+            return Err(PubAckError.UnknownInbox(inbox))
+        }
+        if entry.outcome != None {
+            return Err(PubAckError.Protocol("JetStream publish reservation already settled"))
+        }
+        self.entries.remove(index)
+        self.pending -= 1
+        if self.next_seq == seq + 1 { self.next_seq = seq }
+        return Ok(void)
+    }
+
     fn index_of(self, inbox: String) -> Option[i64] {
         for i in 0..self.entries.len() {
             if self.entries.iter_get(i).inbox == inbox { return Some(i) }

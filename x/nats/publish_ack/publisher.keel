@@ -13,8 +13,9 @@ import x.nats.{NatsConfig}
 
 import std.bytes.{BytesErr, ByteBuffer}
 import std.collections.{Vec}
-import std.task.{monotonic_now_ns}
+import std.task.{is_canceled, monotonic_now_ns}
 import std.text.scan.{byte_at, byte_len}
+import std.tls.{TlsErr}
 
 pub struct PublishToken {
     pub seq: i64,
@@ -94,6 +95,14 @@ impl JetStreamPublisher {
             return Err(error)
         }
         self.connection.write_publish(subject, inbox, payload, options, deadline_ns) catch |error| {
+            if js_release_interrupted_reservation(error) &&
+            self.connection.write_progress() == 0 {
+                self.tracker.release(seq, inbox) catch |release_error| {
+                    self.fail(release_error)
+                    return Err(release_error)
+                }
+                return Err(error)
+            }
             self.fail(error)
             return Err(error)
         }
@@ -244,6 +253,15 @@ fn js_check_deadline(deadline_ns: i64) -> Result[void, PubAckError] {
         return Err(PubAckError.TimedOut)
     }
     return Ok(void)
+}
+
+fn js_release_interrupted_reservation(error: PubAckError) -> bool {
+    return match error {
+        PubAckError.TimedOut => true,
+        PubAckError.Tls(TlsErr.Canceled) => true,
+        PubAckError.Network(_) => is_canceled(),
+        _ => false,
+    }
 }
 
 fn js_outcome(outcome: PubAckOutcome) -> Result[PubAck, PubAckError] {
