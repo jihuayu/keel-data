@@ -9,12 +9,14 @@ import x.nats.{NatsConfig}
 
 import std.bytes.{Bytes, ByteBuffer}
 import std.fmt.{fmt_i64}
+import std.io.{Reactor}
 import std.net.{NetErr, TcpListener, TcpStream, tcp_listen_loopback}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
 import std.text.{parse_i64, split_vec}
 import std.text.scan.{byte_len, contains, starts_with}
 
 const BUCKET_STATUS: String = "{\"config\":{\"name\":\"KV_alpha\",\"subjects\":[\"$KV.alpha.>\"],\"storage\":\"memory\",\"discard\":\"new\",\"max_age\":0,\"max_msgs_per_subject\":4,\"num_replicas\":1,\"allow_rollup_hdrs\":true,\"deny_delete\":true,\"allow_direct\":true},\"state\":{\"messages\":0,\"bytes\":0,\"first_seq\":0,\"last_seq\":0,\"num_subjects\":0,\"consumer_count\":0}}"
+const LARGE_VALUE_SIZE: i64 = 16777216
 const TIMESTAMP: String = "2026-11-29T09:00:00.000000000Z"
 
 fn require(condition: bool, label: String) -> void {
@@ -119,7 +121,7 @@ fn eof(stream: TcpStream, label: String) -> Result[void, NetErr] {
 
 fn handshake(stream: TcpStream) -> Result[void, NetErr] {
     try send(stream, "INFO {\"server_id\":\"kv-entry\",\"headers\":true," ++
-        "\"max_payload\":1048576,\"tls_required\":false}\r\n",
+        "\"max_payload\":33554432,\"tls_required\":false}\r\n",
     )
     require(starts_with(try line(stream), "CONNECT {"), "NATS CONNECT")
     require(try line(stream) == "PING", "client handshake PING")
@@ -248,6 +250,25 @@ fn mutation(stream: TcpStream) -> Result[Request, NetErr] {
         "mutation expects the bucket stream",
     )
     return Ok(publish)
+}
+
+fn interrupt_publish(stream: TcpStream) -> Result[void, NetErr] {
+    let command = try line(stream)
+    require(starts_with(command, "HPUB $KV.alpha.blocked "), "interrupted publish control line")
+
+    // Keep the client backpressured until its publish deadline has elapsed.
+    let reactor = Reactor.create()
+    defer reactor.destroy()
+    reactor.sleep_ns(1300000000) catch |_| { return Err(NetErr.IoFailed) }
+    let mut received = 0
+    while true {
+        let part = try stream.recv_owned_bytes(32768)
+        defer part.destroy()
+        if part.is_empty() { break }
+        received += part.len()
+    }
+    require(received < LARGE_VALUE_SIZE, "publish stopped before sending all of its payload")
+    return Ok(void)
 }
 
 fn broker(listener: TcpListener) -> Result[void, NetErr] {
@@ -402,7 +423,7 @@ fn broker(listener: TcpListener) -> Result[void, NetErr] {
     try reply_message(data, wrong_stream.inbox, "{\"stream\":\"OTHER\",\"seq\":15}")
     wrong_stream.destroy()
 
-    try eof(data, "data connection released")
+    try interrupt_publish(data)
     return Ok(void)
 }
 
@@ -435,7 +456,9 @@ fn fixture() -> void {
         return
     }
 
-    let mut admin = KeyValueManager.connect("127.0.0.1", port, NatsConfig.create()) catch |_| {
+    let mut config = NatsConfig.create()
+    config.request_timeout_ms = 1000
+    let mut admin = KeyValueManager.connect("127.0.0.1", port, config) catch |_| {
         require(false, "connect manager")
         return
     }
@@ -519,6 +542,22 @@ fn fixture() -> void {
         Err(KvError.InvalidResponse(_)) => true,
         _ => false,
     }, "wrong PubAck stream is rejected")
+
+    let large = Bytes.owned_with_capacity(LARGE_VALUE_SIZE) catch |_| {
+        require(false, "large value allocation")
+        return
+    }
+    defer large.destroy()
+    large.set_len(LARGE_VALUE_SIZE)
+    require(match kv.put("blocked", large) {
+        Err(KvError.Timeout) => true,
+        _ => false,
+    }, "write times out after starting a publish")
+    require(!kv.is_open(), "interrupted publish closes the data connection")
+    require(match kv.put("foo", v1) {
+        Err(KvError.Closed) => true,
+        _ => false,
+    }, "publish after interruption returns Closed")
 
     kv.close()
     require(scope.join() == 0, "entry broker joined")
