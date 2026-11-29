@@ -22,3 +22,21 @@ in some primary keys. Basic index and schema declarations are accepted
 because they leave table column metadata intact. Use DDL-only up files and
 explicit column definitions. Unsupported statements, such as
 `CREATE TABLE AS SELECT`, fail snapshot generation.
+
+Use `schema.verify_query(query)` for a `sql"…"` value, or
+`schema.verify_row[Model](query)` to also check the generated row fields
+against the result names and nullability. For raw SQL and driver-specific
+bindings, use `verify_sql(statement, arity)` or
+`verify_row_sql[Model](statement, arity)`. These checks can run in a local
+build or test step without a database connection.
+
+The verifier covers SELECT, INSERT … VALUES, UPDATE and DELETE. It handles
+schema-qualified names, aliases, star projections, explicit joins and common
+expressions. It counts `?` placeholders or checks contiguous `$1` through
+`$N` markers, including repeated and reordered markers. It ignores markers
+inside quoted strings and supported comments. An outer join makes projected
+columns from the unmatched side nullable. Computed expressions are generally
+treated as nullable, and a WHERE filter does not narrow a nullable column's
+type. Give computed result fields explicit aliases. CTEs, subqueries, set
+operations and dialect-specific statement forms are outside the supported
+grammar.

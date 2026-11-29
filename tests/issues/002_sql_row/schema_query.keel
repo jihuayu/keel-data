@@ -1,0 +1,100 @@
+package issue_002_rows
+
+import models
+
+import std.fs.{OsFs}
+import x.migrate.{MigrateDialect, build_sql_schema}
+import x.sql.{SqlSchema, SqlSchemaErr}
+
+fn check_queries(schema: SqlSchema) -> Result[void, SqlSchemaErr] {
+    let id = 4
+    let query = sql"SELECT id AS account_id, note, payload AS required, payload AS detail, payload AS metadata, id AS rank FROM app.accounts WHERE id = {id}"
+    try schema.verify_row[Model](query)
+    try schema.verify_row_sql[Model]("SELECT a.id AS account_id, b.note, a.payload AS required, b.payload AS detail, b.payload AS metadata, a.id AS rank FROM accounts a LEFT JOIN accounts b ON a.id = b.id", 0)
+    try schema.verify_sql("SELECT a.* FROM app.accounts AS a WHERE a.id = ANY($2) OR (a.id = $1 AND id = $1)", 2)
+    try schema.verify_sql("SELECT id FROM accounts WHERE label = '?' OR id = ? /* $9 */; -- ?\n", 1)
+    try schema.verify_sql("SELECT id AS selected FROM accounts ORDER BY selected DESC LIMIT ?", 1)
+    try schema.verify_sql("INSERT INTO accounts (id, label) VALUES (?, ?) RETURNING id", 2)
+    try schema.verify_sql("UPDATE app.accounts AS a SET label = ?, note = DEFAULT WHERE a.id = ?", 2)
+    try schema.verify_sql("DELETE FROM app.accounts WHERE id = $1 RETURNING id", 1)
+
+    match schema.verify_sql("SELECT id FROM temporary", 0) {
+        Err(SqlSchemaErr.UnknownTable(name)) => assert_eq(name, "temporary"),
+        _ => assert(false),
+    }
+    match schema.verify_sql("SELECT old_name FROM accounts", 0) {
+        Err(SqlSchemaErr.UnknownColumn(name)) => assert_eq(name, "old_name"),
+        _ => assert(false),
+    }
+    match schema.verify_sql("SELECT id FROM accounts WHERE removed = ?", 1) {
+        Err(SqlSchemaErr.UnknownColumn(name)) => assert_eq(name, "removed"),
+        _ => assert(false),
+    }
+    match schema.verify_sql("UPDATE accounts SET unused = ?", 1) {
+        Err(SqlSchemaErr.UnknownColumn(name)) => assert_eq(name, "unused"),
+        _ => assert(false),
+    }
+    match schema.verify_sql("SELECT id FROM accounts WHERE id = $1", 2) {
+        Err(SqlSchemaErr.ParameterArity(expected, supplied)) => {
+            assert_eq(expected, 1)
+            assert_eq(supplied, 2)
+        },
+        _ => assert(false),
+    }
+    match schema.verify_sql("SELECT id FROM accounts WHERE id = $2", 2) {
+        Err(SqlSchemaErr.PlaceholderGap) => {},
+        _ => assert(false),
+    }
+    match schema.verify_sql("SELECT id FROM accounts WHERE id = $1 OR label = ?", 2) {
+        Err(SqlSchemaErr.MixedPlaceholders) => {},
+        _ => assert(false),
+    }
+    match schema.verify_sql("SELECT id FROM accounts WHERE id = ?", 0) {
+        Err(SqlSchemaErr.ParameterArity(expected, supplied)) => {
+            assert_eq(expected, 1)
+            assert_eq(supplied, 0)
+        },
+        _ => assert(false),
+    }
+
+    match schema.verify_row_sql[Model]("SELECT id AS account_id, note, note AS required, payload AS detail, payload AS metadata, id AS rank FROM accounts", 0) {
+        Err(SqlSchemaErr.NullableColumn(name)) => assert_eq(name, "required"),
+        _ => assert(false),
+    }
+    match schema.verify_row_sql[Model]("SELECT b.id AS account_id, a.note, a.payload AS required, b.payload AS detail, b.payload AS metadata, a.id AS rank FROM accounts a LEFT JOIN accounts b ON a.id = b.id", 0) {
+        Err(SqlSchemaErr.NullableColumn(name)) => assert_eq(name, "account_id"),
+        _ => assert(false),
+    }
+    match schema.verify_sql("SELECT id FROM app.accounts a JOIN app.accounts b ON a.id = b.id", 0) {
+        Err(SqlSchemaErr.AmbiguousColumn(name)) => assert_eq(name, "id"),
+        _ => assert(false),
+    }
+    match schema.verify_sql("SELECT a.id FROM app.accounts a JOIN app.accounts b ON a.id = b.absent", 0) {
+        Err(SqlSchemaErr.UnknownColumn(name)) => assert_eq(name, "absent"),
+        _ => assert(false),
+    }
+    match schema.verify_sql("SELECT id AS a, label AS a FROM accounts ORDER BY a", 0) {
+        Err(SqlSchemaErr.AmbiguousColumn(name)) => assert_eq(name, "a"),
+        _ => assert(false),
+    }
+    match schema.verify_sql("SELECT id FROM accounts; DROP TABLE accounts", 0) {
+        Err(SqlSchemaErr.Unsupported(_)) => {},
+        _ => assert(false),
+    }
+    return Ok(void)
+}
+
+fn offline(fs: OsFs) -> Result[void, SqlSchemaErr] {
+    let paths = ["001_schema.sql", "002_schema.sql"]
+    let schema = try build_sql_schema(fs, paths[0..2], 8192, MigrateDialect.Postgres)
+    defer schema.destroy()
+    let loaded = try SqlSchema.from_json(schema.to_json())
+    defer loaded.destroy()
+    return check_queries(loaded)
+}
+
+test "checks queries against local migration metadata" {
+    let fs = OsFs.open("tests/issues/002_sql_row") catch |_| { assert(false); return }
+    defer fs.destroy()
+    offline(fs) catch |_| { assert(false) }
+}
