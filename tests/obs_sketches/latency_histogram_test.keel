@@ -1,7 +1,8 @@
 //! Unit, accuracy, merge, footprint, and allocation checks for LatencyHistogram.
 
-import x.obs.latency_histogram
 import std.fmt.{fmt_i64}
+
+import x.obs.latency_histogram
 
 extern "c" fn keel_rt_audit_alloc_total() -> i64
 
@@ -62,7 +63,18 @@ test "quantile rank boundaries do not round across an integer rank" {
 
     require_error(histogram.quantile(1.0 / 3.0), 1, "exact one-third rank")
     require_error(histogram.quantile(0.33333333333333337), 1_000,
-        "rank just above one third")
+        "rank just above one third",
+    )
+}
+
+test "binary64 quantile above an exact rank boundary selects the next bucket" {
+    let mut histogram = LatencyHistogram.create()
+    for _ in 0..7 { histogram.observe_us(1) }
+    for _ in 0..18 { histogram.observe_us(1_000) }
+
+    // Binary64 0.28 is strictly above the exact 7/25 boundary, so rank 8 is
+    // the first sample at 1,000 us rather than the seventh 1 us sample.
+    require_error(histogram.quantile(0.28), 1_000, "binary64 rank above 7/25")
 }
 
 test "tail quantiles across orders of magnitude" {

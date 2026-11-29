@@ -114,12 +114,7 @@ impl LatencyHistogram {
         if total == 0 { return 0 }
         let extra_each: u64 = if capped == 0 { 0 } else { self.overflow / capped }
         let extra_remainder: u64 = if capped == 0 { 0 } else { self.overflow % capped }
-        let scaled = q * total as f64
-        let mut rank = scaled as u64
-        // Compare against the rank boundary instead of trusting a product
-        // that may have rounded exactly to an integer. This advances values
-        // just above n/stored while keeping exact integer ranks unchanged.
-        if q > (rank as f64) / (total as f64) { rank = rank.saturating_add(1) }
+        let mut rank = latency_rank(q, total)
         if rank == 0 { rank = 1 }
         if rank > total { rank = total }
 
@@ -192,6 +187,28 @@ impl LatencyHistogram {
         }
         return LATENCY_HISTOGRAM_BUCKETS - 1
     }
+}
+
+// Returns ceil(q * total) exactly for 0 < q < 1 by using the binary64
+// mantissa and exponent. A floating-point ratio cannot distinguish values
+// that round to the same binary64, such as 7/25 and the next representable
+// value above it.
+@no_alloc fn latency_rank(q: f64, total: u64) -> u64 {
+    let mut scaled = q
+    let mut shift: i64 = 52
+    while scaled < 1.0 {
+        scaled *= 2.0
+        shift += 1
+    }
+    let mantissa = (scaled * 4_503_599_627_370_496.0) as u128
+    let product = mantissa * total as u128
+    if shift >= 128 { return 1 }
+    let shift_bits = shift as u128
+    let quotient = product >> shift_bits
+    if (quotient << shift_bits) != product {
+        return (quotient as u64).saturating_add(1)
+    }
+    return quotient as u64
 }
 
 @no_alloc fn latency_representative(lower: i64) -> i64 {
