@@ -178,11 +178,13 @@ fn nats_tls_recv_info(stream: TcpStream, deadline_ns: u64) -> Result[ByteBuffer,
     }
 
     let chunk = Bytes.owned_with_capacity(32768) catch |_| { return Err(NatsTlsError.OutOfMemory) }
-    errdefer chunk.destroy()
     let data = chunk.as_mut_ptr()
     let capacity = chunk.capacity()
     while true {
-        try nats_tls_wait_for_info(stream, deadline_ns)
+        nats_tls_wait_for_info(stream, deadline_ns) catch |error| {
+            chunk.destroy()
+            return Err(error)
+        }
         // TcpStream sockets are nonblocking. Retry readiness with the same
         // deadline if the native read would block after the reactor wakes us.
         let count = nats_tls_recv_once(stream.fd, data, capacity)
@@ -190,7 +192,10 @@ fn nats_tls_recv_info(stream: TcpStream, deadline_ns: u64) -> Result[ByteBuffer,
             chunk.set_len(count)
             return Ok(chunk)
         }
-        if !nats_tls_recv_retryable() { return Err(NatsTlsError.Network(NetErr.IoFailed)) }
+        if !nats_tls_recv_retryable() {
+            chunk.destroy()
+            return Err(NatsTlsError.Network(NetErr.IoFailed))
+        }
     }
 }
 
