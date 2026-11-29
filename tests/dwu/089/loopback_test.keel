@@ -22,11 +22,13 @@ const BAD_RETURN: i64 = 7
 const CONNECTION_CLOSE: i64 = 8
 const OWNED_RETURN: i64 = 9
 const FLOW: i64 = 10
+const TRUNCATED_RETURN: i64 = 11
 const HEARTBEAT: String = "08000000000000ce"
 const ACK_ONE: String = "0100070000000d003c0050000000000000000100ce"
 const ACK_TWO: String = "0100070000000d003c0050000000000000000200ce"
 const RETURN: String = "01000700000014003c00320138084e4f5f524f55544500036b6579ce"
 const LONG_RETURN: String = "0100070000003d003c00320138184e4f5f524f5554455f4c4f4e475f5245504c595f544558540c72657475726e732e6c6f6e67106c6f6e672e726f7574696e672e6b6579ce"
+const TRUNCATED_RETURN_FRAME: String = "01000700000004003c0032ce"
 const FLOW_OFF: String = "010007000000050014001400ce"
 const FLOW_ON: String = "010007000000050014001401ce"
 const FLOW_OK_OFF: String = "010007000000050014001500ce"
@@ -152,6 +154,12 @@ fn broker_fault(stream: TlsStream, mode: i64) -> void {
     if mode == BAD_RETURN {
         expect_mandatory(stream, "02000700000010003c0000000000000000000100800131ce", "0300070000000178ce")
         send_hex(stream, RETURN ++ "0200070000000e003c000000000000000000010000ce" ++ ACK_ONE)
+        expect_client_abort(stream)
+        return
+    }
+    if mode == TRUNCATED_RETURN {
+        expect_mandatory(stream, "02000700000010003c0000000000000000000100800131ce", "0300070000000178ce")
+        send_hex(stream, TRUNCATED_RETURN_FRAME)
         expect_client_abort(stream)
         return
     }
@@ -421,7 +429,7 @@ fn test_failure(mgr: TaskMgr, ready: Channel, mode: i64, expected: ConfirmError)
     defer channel.destroy()
     let body = from_hex("78")
     defer body.destroy()
-    let mandatory = mode == BAD_RETURN
+    let mandatory = mode == BAD_RETURN || mode == TRUNCATED_RETURN
     let mut seqno = sequence(channel.publish("", "key", body, "", mandatory))
     if mode == CHANNEL_CLOSE || mode == DISCONNECT || mode == CONNECTION_CLOSE {
         seqno = sequence(channel.publish("", "key", body, "", false))
@@ -454,4 +462,5 @@ fn main() -> void {
     test_failure(mgr, ready, DISCONNECT, ConfirmError.Transport(AmqpTlsError.Tls(TlsErr.IoFailed)))
     test_failure(mgr, ready, RESET, ConfirmError.Reset)
     test_failure(mgr, ready, BAD_RETURN, ConfirmError.Protocol("invalid Basic.Return content header"))
+    test_failure(mgr, ready, TRUNCATED_RETURN, ConfirmError.Protocol("truncated AMQP fields"))
 }

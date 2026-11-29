@@ -148,24 +148,13 @@ impl OwnedReturn {
         // Reserve the whole frame before taking borrowed text views so the
         // three short-string appends cannot relocate their storage.
         let storage = try confirm_buffer(frame.payload.len())
+        errdefer storage.destroy()
         let mut fields = ConfirmFields { data: frame.payload, pos: 4 }
         let code = (try fields.number(2)) as u16
-        let message = fields.owned_string(storage) catch |e| {
-            storage.destroy()
-            return Err(e)
-        }
-        let exchange = fields.owned_string(storage) catch |e| {
-            storage.destroy()
-            return Err(e)
-        }
-        let routing_key = fields.owned_string(storage) catch |e| {
-            storage.destroy()
-            return Err(e)
-        }
-        fields.done() catch |e| {
-            storage.destroy()
-            return Err(e)
-        }
+        let message = try fields.owned_string(storage)
+        let exchange = try fields.owned_string(storage)
+        let routing_key = try fields.owned_string(storage)
+        try fields.done()
         return Ok(OwnedReturn {
             storage: storage, reply_code: code, reply_text: message, exchange: exchange,
             routing_key: routing_key, body_size: 0,
